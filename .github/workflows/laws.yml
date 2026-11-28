@@ -1,0 +1,44 @@
+name: Package laws
+on:
+  schedule:
+    - cron: '41 5 * * *'
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  HIRSEL_VERSION: v0.4.0-pre
+  HIRSEL_TARGET_ARCHIVE: hirsel-v0.4.0-pre-x86_64-unknown-linux-gnu.tar.gz
+  HIRSEL_TARGET_ARCHIVE_SHA256: f55c94f7089c8ee80e4be72e56b2bd5ce746c0623057b4f8aaea37624f62fb7b
+
+jobs:
+  laws:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install the pinned Hirsel toolchain
+        run: |
+          set -eu
+          dist="$RUNNER_TEMP/hirsel-dist"
+          mkdir -p "$dist"
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            "https://github.com/hirsel-lang/hirsel/releases/download/$HIRSEL_VERSION/$HIRSEL_TARGET_ARCHIVE" \
+            -o "$dist/$HIRSEL_TARGET_ARCHIVE"
+          echo "$HIRSEL_TARGET_ARCHIVE_SHA256  $dist/$HIRSEL_TARGET_ARCHIVE" | sha256sum --check --strict -
+          printf '%s  %s\n' "$HIRSEL_TARGET_ARCHIVE_SHA256" "$HIRSEL_TARGET_ARCHIVE" > "$dist/SHA256SUMS"
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            "https://github.com/hirsel-lang/hirsel/releases/download/$HIRSEL_VERSION/install.sh" \
+            -o "$dist/install.sh"
+          HIRSEL_VERSION="$HIRSEL_VERSION" HIRSEL_INSTALL_DIR="$RUNNER_TEMP/hirsel" \
+            HIRSEL_DOWNLOAD_BASE="file://$dist" sh "$dist/install.sh" --no-modify-path
+          echo "$RUNNER_TEMP/hirsel/bin" >> "$GITHUB_PATH"
+      - name: Run the hybrid laws
+        run: |
+          hirsel test hybrid --locked --rerun --test-timeout 300
+          hirsel laws check hybrid
