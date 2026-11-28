@@ -1,7 +1,7 @@
 # Hybrid retrieval, exact
 
-`hybrid@1/hybrid` fuses ranked result lists into one ranking by reciprocal
-rank fusion. A typical use fuses a `search` query and a `vector` query over
+The `hybrid` module in `hirsel.ai/hybrid` fuses ranked result lists by
+reciprocal rank fusion. A typical use fuses a `search` query and a `vector` query over
 the same `store` table. It is a pure library: it reads no store and depends
 only on `std`.
 
