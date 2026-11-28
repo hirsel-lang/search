@@ -25,19 +25,16 @@ jobs:
       - name: Install the pinned Hirsel toolchain
         run: |
           set -eu
-          dist="$RUNNER_TEMP/hirsel-dist"
-          mkdir -p "$dist"
+          archive="$RUNNER_TEMP/$HIRSEL_TARGET_ARCHIVE"
+          prefix="$RUNNER_TEMP/hirsel"
           curl --proto '=https' --tlsv1.2 -fsSL \
             "https://github.com/hirsel-lang/hirsel/releases/download/$HIRSEL_VERSION/$HIRSEL_TARGET_ARCHIVE" \
-            -o "$dist/$HIRSEL_TARGET_ARCHIVE"
-          echo "$HIRSEL_TARGET_ARCHIVE_SHA256  $dist/$HIRSEL_TARGET_ARCHIVE" | sha256sum --check --strict -
-          printf '%s  %s\n' "$HIRSEL_TARGET_ARCHIVE_SHA256" "$HIRSEL_TARGET_ARCHIVE" > "$dist/SHA256SUMS"
-          curl --proto '=https' --tlsv1.2 -fsSL \
-            "https://github.com/hirsel-lang/hirsel/releases/download/$HIRSEL_VERSION/install.sh" \
-            -o "$dist/install.sh"
-          HIRSEL_VERSION="$HIRSEL_VERSION" HIRSEL_INSTALL_DIR="$RUNNER_TEMP/hirsel" \
-            HIRSEL_DOWNLOAD_BASE="file://$dist" sh "$dist/install.sh" --no-modify-path
-          echo "$RUNNER_TEMP/hirsel/bin" >> "$GITHUB_PATH"
+            -o "$archive"
+          printf '%s  %s\n' "$HIRSEL_TARGET_ARCHIVE_SHA256" "$archive" | sha256sum --check --strict -
+          mkdir "$prefix"
+          tar -xzf "$archive" -C "$prefix"
+          test -x "$prefix/hirsel"
+          echo "$prefix" >> "$GITHUB_PATH"
       - name: Run the hybrid laws
         run: |
           hirsel test hybrid --locked --rerun --test-timeout 300
