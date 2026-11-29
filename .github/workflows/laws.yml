@@ -10,9 +10,9 @@ permissions:
   contents: read
 
 env:
-  HIRSEL_VERSION: v0.4.0-pre
-  HIRSEL_TARGET_ARCHIVE: hirsel-v0.4.0-pre-x86_64-unknown-linux-gnu.tar.gz
-  HIRSEL_TARGET_ARCHIVE_SHA256: f55c94f7089c8ee80e4be72e56b2bd5ce746c0623057b4f8aaea37624f62fb7b
+  HIRSEL_VERSION: v0.4.2-pre
+  HIRSEL_TARGET_ARCHIVE: hirsel-v0.4.2-pre-x86_64-unknown-linux-gnu.tar.gz
+  HIRSEL_TARGET_ARCHIVE_SHA256: 13c8f8901449d49c1cb628b9911444247d2eb418ab15bc5c08c4446557246272
 
 jobs:
   laws:
