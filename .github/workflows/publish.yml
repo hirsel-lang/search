@@ -66,6 +66,7 @@ jobs:
           DESCRIPTION: "Search libraries written in Hirsel"
         run: |
           hirsel registry publish --workspace \
+            --generation 2 \
             --oidc-subject subject.json \
             --oidc-token-command ./oidc-token.sh \
             --description "$DESCRIPTION" \
