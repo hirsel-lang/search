@@ -64,11 +64,8 @@ jobs:
       - name: Run the package tests
         run: hirsel test hybrid --locked --rerun --test-timeout 300 -j 2
       - name: Publish the release
-        env:
-          DESCRIPTION: "Search libraries written in Hirsel"
         run: |
           hirsel registry publish --workspace \
             --oidc-subject subject.json \
             --oidc-token-command ./oidc-token.sh \
-            --description "$DESCRIPTION" \
             --source-commit "$GITHUB_SHA"
