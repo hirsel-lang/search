@@ -185,7 +185,7 @@ pub fn fuse[K](key: std.codec.Key[K], c: u64, take lists: List[List[K]], k: u64)
         for take row in take entries {
             rank += 1
             let mut encoded: Bytes = list.new()
-            std.codec.encode_key(key, row, mut encoded)
+            std.codec.encode_key(key, mut encoded, row)
             let known: Option[u64] = option.copied(map.get(slots, encoded))
             let slot = match known {
                 Some(found) => found,

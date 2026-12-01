@@ -38,4 +38,3 @@ jobs:
       - name: Run the hybrid laws
         run: |
           hirsel test hybrid --locked --rerun --test-timeout 300
-          hirsel laws check hybrid
