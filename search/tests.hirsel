@@ -1665,3 +1665,31 @@ fn hybrid_fuses_exact_vectors_inside_the_lexical_window(clock: Clock, random: Ra
     }
     Ok(())
 }
+
+@test
+fn projected_score_varint_refuses_tenth_octet_overflow(clock: Clock, random: Random) -> Result[(),
+    store.Error] waits {
+    let (take opened, docs, text) = open_docs(clock, random, list.new())
+    let mut db = take opened
+    put_search_batch(mut db, docs, 0, 1)?
+    project_idle(mut db)
+    let params = search.defaults()
+    let original = look_query(db, store.snapshot(db), docs, text, "red", 1, params, Anyone)?
+    if list.len(original) != 1 || original[0].key != 0 {
+        fail("projected document must be searchable")
+    }
+    for prefix in[b"\x00\x00", b"\xff", b"\xff\x00"] {
+        for last in[2u8, 3u8, 127u8] {
+            let mut packed: Bytes = clone(prefix)
+            list.fill(mut packed, 9, 0x80u8)
+            list.push(mut packed, last)
+            list.push(mut packed, 1u8)
+            search.replace_score_bytes(mut db, text, take packed)?
+            if let Error(MigrationFault) = look_query(db, store.snapshot(db), docs, text, "red", 1,
+                params, Anyone) {} else {
+                fail("query accepted a score varint exceeding 64 bits")
+            }
+        }
+    }
+    Ok(())
+}

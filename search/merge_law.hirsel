@@ -99,3 +99,29 @@ pub fn block_reads[K, V](s: Text[K, V], reads: List[store.Read], g: u32) -> (u64
     }
     counts
 }
+
+pub fn replace_score_bytes[K, V](mut db: store.Db, s: Text[K, V], take packed: Bytes) -> Result[(),
+    store.Error] waits {
+    let Committed(_) = store.run(mut db, None, (store.copy_env(s), take packed), fn(mut tx,
+        input) -> Result[(), store.Error] {
+        let scores = view input.0 .derived.scores
+        let key = {
+            let mut rows = store.range(tx, scores, Unbounded, Unbounded)?
+            let mut found: Option[(u32, String, Bytes)] = None
+            while let Some((take key, _)) = store.next_in(tx, mut rows)? {
+                if key.1 == "red" {
+                    found = Some(take key)
+                    break
+                }
+            }
+            let Some(take key) = take found else {
+                fail("projector left no red score block")
+            }
+            take key
+        }
+        store.put(mut tx, scores, take key, Scores(packed: clone(input.1)))
+    })? else {
+        fail("score fixture write did not commit")
+    }
+    Ok(())
+}

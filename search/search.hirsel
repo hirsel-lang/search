@@ -70,38 +70,15 @@ fn low_mask(width: u64) -> u64 {
     }
 }
 
+const SCORE_VARINT: bitpack.VarintPolicy = bitpack.VarintPolicy(max_octets: 10,
+    max_value: 0xffffffffffffffffu64, minimal: false)
+
 fn varint_size(x: u64) -> u64 {
-    if x == 0 {
-        1
-    } else {
-        (bit_width(x) + 6) / 7
-    }
+    result.unwrap(bitpack.uleb128_len(x, SCORE_VARINT))
 }
 
 fn put_varint(mut out: Bytes, x: u64) {
-    let mut rest = x
-    while rest >= 128 {
-        list.push(mut out, int.truncate((rest & 127) | 128))
-        rest = rest >> 7
-    }
-    list.push(mut out, int.truncate(rest))
-}
-
-fn take_varint(b: Bytes, mut at: u64) -> Result[u64, store.Error] {
-    let mut value = 0u64
-    let mut shift = 0u32
-    loop {
-        if at >= list.len(b) || shift > 63 {
-            return Error(MigrationFault)
-        }
-        let byte: u64 = int.widen(b[at])
-        at += 1
-        value = value | int.wrapping_shl(byte & 127, shift)
-        if byte < 128 {
-            return Ok(value)
-        }
-        shift += 7
-    }
+    result.unwrap(bitpack.put_uleb128(mut out, x, SCORE_VARINT))
 }
 
 // Appends the low `width` bits of `value` to the bitstream whose last
@@ -212,26 +189,26 @@ fn encode_scores(n: u64, tfs: Inline[u64, 64], lengths: Inline[u64, 64]) -> Scor
 fn decode_scores(s: Scores, n: u64, mut tfs: Inline[u64, 64], mut lengths: Inline[u64, 64]) ->
     Result[(), store.Error] {
     let b = view s.packed
-    if n > BLOCK_POSTINGS || list.len(b) == 0 {
+    if n > BLOCK_POSTINGS {
         return Error(MigrationFault)
     }
-    if b[0] == ESCAPED {
-        let mut at = 1u64
+    let mut r = bitpack.cursor(b, 0, list.len(b)) ?=> |_| MigrationFault
+    let first: u8 = bitpack.take_be(mut r) ?=> |_| MigrationFault
+    if first == ESCAPED {
         for i in 0u64 .. n {
-            tfs[i] = int.wrapping_add(take_varint(b, mut at)?, 1u64)
+            let tf_less = bitpack.take_uleb128(mut r, SCORE_VARINT) ?=> |_| MigrationFault
+            tfs[i] = int.wrapping_add(tf_less, 1u64)
         }
         for i in 0u64 .. n {
-            lengths[i] = take_varint(b, mut at)?
+            lengths[i] = bitpack.take_uleb128(mut r, SCORE_VARINT) ?=> |_| MigrationFault
         }
         return Ok(())
     }
-    if list.len(b) < 2 {
-        return Error(MigrationFault)
-    }
-    let b_tf: u64 = int.widen(b[0])
-    let b_len: u64 = int.widen(b[1])
-    let mut at = 2u64
-    let base = take_varint(b, mut at)?
+    let second: u8 = bitpack.take_be(mut r) ?=> |_| MigrationFault
+    let b_tf: u64 = int.widen(first)
+    let b_len: u64 = int.widen(second)
+    let base = bitpack.take_uleb128(mut r, SCORE_VARINT) ?=> |_| MigrationFault
+    let at = bitpack.position(r)
     if b_tf > 64 || b_len > 64 || list.len(b) < at + (n * (b_tf + b_len) + 7) / 8 {
         return Error(MigrationFault)
     }
