@@ -830,7 +830,7 @@ fn scalars_to(text: String, mut byte_at: u64, mut scalar_at: u64, to: u64) -> u6
 /// A qualifying row can rank by itself or represent a group with one retained hit.
 pub type Membership = Excluded | Individual | Group(String)
 
-/// A prefilter, as vector@1's: Every row, or Only the rows whose ordinal is
+/// A prefilter, as hirsel.ai/vector@1's: Every row, or Only the rows whose ordinal is
 /// a set bit.
 pub type Filter = Every | Only(std.bitset.BitSet)
 

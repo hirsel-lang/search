@@ -1,46 +1,54 @@
 name: Package laws
+
 on:
   pull_request:
   push:
     branches: [main]
-    tags: ['v*']
-  workflow_dispatch:
 
 permissions:
   contents: read
 
-env:
-  HIRSEL_VERSION: v0.4.2-pre
-  HIRSEL_TARGET_ARCHIVE: hirsel-v0.4.2-pre-x86_64-unknown-linux-gnu.tar.gz
-  HIRSEL_TARGET_ARCHIVE_SHA256: 13c8f8901449d49c1cb628b9911444247d2eb418ab15bc5c08c4446557246272
-
 jobs:
-  released-toolchain:
-    uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@main
-    with:
-      package-paths: |-
-        hybrid
-
   laws:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 90
+    env:
+      HIRSEL_JOBS: 2
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Install the pinned Hirsel toolchain
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: hirsel-lang/hirsel
+          ref: 1827038d7c83038a4d8fb3879efccf4d62fb4b79
+          path: .ci-toolchain
+          persist-credentials: false
+      - name: Build Hirsel with Store
         run: |
-          set -eu
-          archive="$RUNNER_TEMP/$HIRSEL_TARGET_ARCHIVE"
+          mv .ci-toolchain "$RUNNER_TEMP/hirsel-source"
+          cd "$RUNNER_TEMP/hirsel-source"
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap lld zstd
+          rustup toolchain install --no-self-update
+          cargo fetch --locked
+          python3 tools/buck2/prepare.py --local
+          .buck2/bin/buck2 build -j4 --show-json-output \
+            //:hirsel-toolchain-base //:toolchain-package-store > "$RUNNER_TEMP/hirsel-artifacts.json"
           prefix="$RUNNER_TEMP/hirsel"
-          curl --proto '=https' --tlsv1.2 -fsSL \
-            "https://github.com/hirsel-lang/hirsel/releases/download/$HIRSEL_VERSION/$HIRSEL_TARGET_ARCHIVE" \
-            -o "$archive"
-          printf '%s  %s\n' "$HIRSEL_TARGET_ARCHIVE_SHA256" "$archive" | sha256sum --check --strict -
           mkdir "$prefix"
-          tar -xzf "$archive" -C "$prefix"
-          test -x "$prefix/hirsel"
-          echo "$prefix" >> "$GITHUB_PATH"
-      - name: Run the hybrid laws
+          tar -xf "$(jq -er '."root//:hirsel-toolchain-base"' "$RUNNER_TEMP/hirsel-artifacts.json")" -C "$prefix"
+          cp "$(jq -er '."root//:toolchain-package-store"' "$RUNNER_TEMP/hirsel-artifacts.json")" "$prefix/core-packages/"
+          printf '%s\n' "$prefix" >> "$GITHUB_PATH"
+      - name: Fetch locked dependencies
+        run: hirsel fetch . --locked
+      - name: Check packages and run laws
         run: |
-          hirsel test hybrid --locked --rerun --test-timeout 300
+          hirsel fmt --check hybrid hirsel.hcfg hybrid/hirsel.hcfg
+          hirsel check hybrid --frozen
+          hirsel audit hybrid --frozen
+          hirsel test hybrid --locked --backend cranelift,llvm --rerun --test-timeout 300 -j 2
+          hirsel fmt --check search search/hirsel.hcfg
+          hirsel check search --frozen
+          hirsel audit search --frozen
+          hirsel test search --locked --backend cranelift,llvm --rerun --test-timeout 300 -j 2

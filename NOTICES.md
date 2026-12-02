@@ -1,4 +1,6 @@
 # Notices
 
-The packages in this repository are under the repository's MIT license. No
-third-party source or test vectors are vendored here.
+The packages in this repository are distributed under the MIT license.
+Search's generated Unicode Character Database tables in
+`search/unicode.hirsel` use the Unicode License v3. See
+[the Unicode license](search/LICENSE.unicode).

@@ -8,6 +8,24 @@ source = "member:hybrid"
 edges = ["std@1"]
 
 [[package]]
+id = "hirsel.ai/search@1"
+version = "1.0.0"
+source = "member:search"
+edges = ["hirsel.ai/vector@1", "std@1", "store@1"]
+
+[[package]]
+id = "hirsel.ai/vector@1"
+version = "1.0.0"
+root = "sha256:95091bfbfa0b430d2819997ecb8fcac48aaba94c214141c00874ba4cd3daca50"
+source = "git:https://github.com/hirsel-lang/vector#44649cae9c903a9a69e6b90812020ca8ea2cd455"
+edges = ["std@1", "store@1"]
+
+[[package]]
 id = "std@1"
 source = "toolchain"
 edges = []
+
+[[package]]
+id = "store@1"
+source = "toolchain"
+edges = ["std@1"]

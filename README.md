@@ -1,15 +1,11 @@
 # Search
 
-Search libraries written in Hirsel.
+- [Search](search/) (`hirsel.ai/search`) ranks Store table rows with BM25 and supports fuzzy matching and exact vector reranking.
+- [Hybrid](hybrid/) (`hirsel.ai/hybrid`) fuses ranked result lists with reciprocal rank fusion.
 
-## Packages
-
-- [hybrid](hybrid/) (`hirsel.ai/hybrid`) — exact reciprocal rank fusion of ranked lists, such as `search` and `vector` results.
-
-The packages depend on an installed Hirsel toolchain. Run the hybrid law from
-the repository root:
+Run both packages' laws with Hirsel 0.4.4 or later.
 
 ```sh
-hirsel test hybrid --locked --rerun
-hirsel laws check hybrid
+hirsel test hybrid --locked --backend cranelift,llvm -j 2
+hirsel test search --locked --backend cranelift,llvm -j 2
 ```

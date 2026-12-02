@@ -1,6 +1,8 @@
 pkg_v1.Package(
-    name: "search",
+    name: "hirsel.ai/search",
     version: "1.0.0",
+    min_hirsel: "0.4.4",
+    description: Some("BM25, fuzzy matching, and hybrid reranking over Store tables."),
     charge: ChargeV1,
     sources: [
         ("search.hirsel", "search"),
@@ -12,11 +14,23 @@ pkg_v1.Package(
     ],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
-        ("store", Path(package: "store", major: 1, path: "../store", authority: [Dir, Clock, Random, Telemetry, Tasks])),
-        ("vector", Path(package: "vector", major: 1, path: "../vector", authority: [Dir, Clock, Random])),
+        ("store", Toolchain(package: "store", major: 1, authority: [])),
+        ("vector", Published(
+            package: "hirsel.ai/vector",
+            major: 1,
+            root: "sha256:95091bfbfa0b430d2819997ecb8fcac48aaba94c214141c00874ba4cd3daca50",
+            locator: Git(
+                url: "https://github.com/hirsel-lang/vector",
+                rev: "44649cae9c903a9a69e6b90812020ca8ea2cd455",
+                reference: None,
+                dir: None,
+            ),
+            authority: [Dir, Clock, Random],
+        )),
     ],
     tests: Some(Tests(
-        sources: [("merge_law.hirsel", "search"), ("tests.hirsel", "tests"), ("example.hirsel", "example")],
+        sources: [("merge_law.hirsel", "search"), ("tests.hirsel", "tests"), ("example.hirsel",
+            "example")],
         root_limit: Some(67108864),
         grants: [Clock, Random, Tasks, Dir(".")],
         runs: [],

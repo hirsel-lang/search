@@ -1,6 +1,9 @@
 # Lexical search
 
-`search@1/search` ranks the rows of a `store` table by BM25. This is form B
+Install this package with `hirsel add github:hirsel-lang/search/search`.
+Hirsel 0.4.4 or later supplies `std@1` and `store@1`.
+
+`hirsel.ai/search@1/search` ranks the rows of a `store` table by BM25. This is form B
 of a search index (STORE-SPEC §1.2 "Search form B"): a store aggregate of
 statistics on the table, and a store projector that folds the table's rows
 into generations of block postings, which a query reads document at a time
@@ -81,7 +84,7 @@ contribute nothing, and repeated query terms score once.
 
 `search.query_filtered(tx, s, text, k, params, filter, ordinal, allows)` ranks
 only the rows a `search.Filter` holds: `Every` row, or `Only(bits)`, the rows
-whose `ordinal(key)` is a set bit, as vector@1's prefilter. An ordinal at or
+whose `ordinal(key)` is a set bit, as `hirsel.ai/vector@1`'s prefilter. An ordinal at or
 past the bitset's length is not in the filter. Statistics stay those of the
 whole corpus. A row outside the filter is never scored or passed to `allows`,
 and a posting block with no row in the filter is passed after its keys are
@@ -131,7 +134,7 @@ by the supplied key codec. Input list order does not affect the result.
 
 `search.hybrid_rrf` takes an existing BM25 ranking and adds a vector ranking
 of its first `window` candidates. It fetches the source rows in one
-batch and uses the supplied `vector@1` extractor and metric for exact
+batch and uses the supplied `hirsel.ai/vector@1` extractor and metric for exact
 scores. Pass the lexical weight first and the vector weight second.
 
 ## Snippets

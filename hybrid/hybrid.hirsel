@@ -1,5 +1,5 @@
 // Hybrid retrieval (OPTIMAL-STORE-ENDSTATE §III.3, Store 3.4): reciprocal
-// rank fusion of ranked result lists, such as a search@1 and a vector@1
+// rank fusion of ranked result lists, such as a hirsel.ai/search@1 and a hirsel.ai/vector@1
 // query over the same table. Scores are sums of 1 / (c + rank) compared as
 // exact fractions, so the fused order never depends on rounding.
 /// One fused row: its key and its rank in each input list, 1 for the
