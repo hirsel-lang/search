@@ -1,7 +1,7 @@
 const LAST_ID: u64 = 18446744073709551615u64
 
 // Ranked by the independent Python oracle, with whole-corpus statistics.
-const INITIAL: Inline[(u64, f64), 5] =[(1u64, 1.007225464450901), (3u64, 0.8406763719039017), (
+const INITIAL: Inline[(u64, f64), 5] = [(1u64, 1.007225464450901), (3u64, 0.8406763719039017), (
     LAST_ID, 0.8406763719039017), (2u64, 0.6881642867354947), (4u64, 0.4203381859519508)]
 
 type Doc: codec + send {
@@ -25,13 +25,13 @@ fn doc_terms(_id: u64, row: Doc) -> Result[search.Terms, Capacity] {
 
 fn open_docs(clock: Clock, random: Random, take stop_words: List[String]) -> (store.Db, Docs,
     search.Text[u64, Doc]) waits {
-    let mut db = result.unwrap(store.memory(clock, random, store.writer_opening(Memory,
-        1074790400u64, store.default_settings())))
+    let mut db = result.unwrap(store.memory(clock, random,
+        store.writer_opening(Memory, 1074790400u64, store.default_settings())))
     let mut d = result.unwrap(store.declare(db, Migrate))
     let doc_codec: std.codec.Codec[Doc] = std.codec.of()
     let mut decl = result.unwrap(store.declare_table(mut d, "docs", std.codec.key_u64(), doc_codec))
-    let text = result.unwrap(search.declare(mut d, mut decl, "body", take stop_words, code.describe(
-        doc_terms)))
+    let text = result.unwrap(
+        search.declare(mut d, mut decl, "body", take stop_words, code.describe(doc_terms)))
     let docs = result.unwrap(store.finish(mut d, take decl))
     let _ = result.unwrap(store.seal(mut db, take d))
     (take db, docs, take text)
@@ -242,7 +242,7 @@ fn snapshot_bm25(clock: Clock, random: Random) -> Result[(), ()] waits {
     list.push(mut stop_words, string.from("THE"))
     let analyzer = search.tokenizer(clone(stop_words))
     let tokens = search.tokenize(analyzer, "THE Straße ΟΣ İ can't 3.14 中日 カタカナ foo_bar ___")
-    let expected: Inline[String, 9] =[string.from("strasse"), string.from("οσ"), string.from(
+    let expected: Inline[String, 9] = [string.from("strasse"), string.from("οσ"), string.from(
         "i\u{307}"), string.from("can't"), string.from("3.14"), string.from("中"), string.from("日"),
         string.from("カタカナ"), string.from("foo_bar")]
     if list.len(tokens) != 9 {
@@ -272,7 +272,7 @@ fn snapshot_bm25(clock: Clock, random: Random) -> Result[(), ()] waits {
     let custom = option.unwrap(search.bm25(0.0, 1.0))
     let infinity = float.from_bits64(0x7ff0000000000000u64)
     let nan = float.from_bits64(0x7ff8000000000000u64)
-    let invalid: Inline[(f64, f64), 6] =[(-1.0, 0.0), (infinity, 0.5), (nan, 0.5), (1.0, -0.1), (
+    let invalid: Inline[(f64, f64), 6] = [(-1.0, 0.0), (infinity, 0.5), (nan, 0.5), (1.0, -0.1), (
         1.0, 1.1), (1.0, nan)]
     for (k1, b) in invalid {
         if let Some(_) = search.bm25(k1, b) {
@@ -314,8 +314,9 @@ fn snapshot_bm25(clock: Clock, random: Random) -> Result[(), ()] waits {
     expect_hit(after, 1, LAST_ID, 1.330714006884092)
     expect_hit(after, 2, 3, 0.7103824848366291)
     expect_hit(after, 3, 4, 0.507082234241936)
-    let after_allowed = expect_found(look_query(db, current, docs, text, query, 2, params, Among(3,
-        4)), 2, "precomputed allowed set")
+    let after_allowed = expect_found(
+        look_query(db, current, docs, text, query, 2, params, Among(3, 4)), 2,
+        "precomputed allowed set")
     expect_hit(after_allowed, 0, 3, 0.7103824848366291)
     expect_hit(after_allowed, 1, 4, 0.507082234241936)
     let prior = expect_found(look_query(db, before, docs, text, query, 2, params, Published), 2,
@@ -344,8 +345,8 @@ fn filtered_top_k(clock: Clock, random: Random) -> Result[(), ()] waits {
     let read_handle = result.unwrap(store.reader(db, 0u64))
     for mask in 0u64 .. 64u64 {
         for k in 0u64 .. 8u64 {
-            let looked = result.unwrap(store.look(read_handle, snapshot, None, (store.copy_env(
-                text), mask, k), fn(tx, input) -> Found {
+            let looked = result.unwrap(store.look(read_handle, snapshot, None,
+                (store.copy_env(text), mask, k), fn(tx, input) -> Found {
                 search.query(tx, input.0, "red blue red", input.2, search.defaults(), scoped fn(
                     id: u64) -> bool {
                     mask_contains(input.1, id)
@@ -521,7 +522,7 @@ fn draw(mut state: u64) -> u64 {
 // A body of zero to four words over a small vocabulary with a stop word,
 // so scores tie often and some rows have no terms.
 fn draw_body(mut state: u64) -> String {
-    let words: Inline[String, 4] =[string.from("red"), string.from("blue"), string.from("green"),
+    let words: Inline[String, 4] = [string.from("red"), string.from("blue"), string.from("green"),
         string.from("the")]
     let mut body = string.from("")
     for i in 0u64 .. draw(mut state) % 5 {
@@ -682,7 +683,7 @@ fn step_body(mut db: store.Db, mut state: u64, rounds: u64, mut tally: Diff) wai
 // term holds hundreds of postings across several blocks, lengths vary and
 // scores tie often.
 fn draw_long(mut state: u64) -> String {
-    let words: Inline[String, 8] =[string.from("red"), string.from("red"), string.from("red"),
+    let words: Inline[String, 8] = [string.from("red"), string.from("red"), string.from("red"),
         string.from("blue"), string.from("blue"), string.from("green"), string.from("gold"),
         string.from("the")]
     let mut body = string.from("")
@@ -696,7 +697,7 @@ fn draw_long(mut state: u64) -> String {
 }
 
 fn draw_query(mut state: u64) -> String {
-    let words: Inline[String, 5] =[string.from("red"), string.from("blue"), string.from("green"),
+    let words: Inline[String, 5] = [string.from("red"), string.from("blue"), string.from("green"),
         string.from("gold"), string.from("the")]
     let mut q = string.from("")
     for i in 0u64 .. 1 + draw(mut state) % 3 {
@@ -739,8 +740,8 @@ fn diff_run(mut db: store.Db, docs: Docs, text: search.Text[u64, Doc], take step
 
 fn diff_look(db: store.Db, text: search.Text[u64, Doc], q: String, k: u64, m: u64) -> Found waits {
     let read_handle = result.unwrap(store.reader(db, 0u64))
-    let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None, (store.copy_env(
-        text), store.copy_env(q), k, m), fn(tx, input) -> Found {
+    let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None,
+        (store.copy_env(text), store.copy_env(q), k, m), fn(tx, input) -> Found {
         search.query(tx, input.0, input.1, input.2, search.defaults(), scoped fn(id: u64) -> bool {
             admits(input.3, id)
         })
@@ -810,7 +811,7 @@ fn diff_history(clock: Clock, random: Random, seed: u64, mut tally: Diff) waits 
         // The keys span two adjacent posting blocks. Move their
         // boundary keys between terms after the first generation publishes.
         if round == 0 || round == 4 {
-            for key in[62u64, 63u64, 64u64, 65u64] {
+            for key in [62u64, 63u64, 64u64, 65u64] {
                 if round == 4 && key == 63 {
                     list.push(mut steps, Delete(key))
                     model[key] = None
@@ -972,13 +973,13 @@ fn analyzed_terms(_id: u64, row: Analyzed) -> Result[search.Terms, Capacity] {
 
 fn open_analyzed(clock: Clock, random: Random) -> (store.Db, store.Table[u64, Analyzed],
     search.Text[u64, Analyzed]) waits {
-    let mut db = result.unwrap(store.memory(clock, random, store.writer_opening(Memory,
-        1074790400u64, store.default_settings())))
+    let mut db = result.unwrap(store.memory(clock, random,
+        store.writer_opening(Memory, 1074790400u64, store.default_settings())))
     let mut d = result.unwrap(store.declare(db, Migrate))
     let row_codec: std.codec.Codec[Analyzed] = std.codec.of()
     let mut decl = result.unwrap(store.declare_table(mut d, "docs", std.codec.key_u64(), row_codec))
-    let text = result.unwrap(search.declare(mut d, mut decl, "body", list.new(), code.describe(
-        analyzed_terms)))
+    let text = result.unwrap(
+        search.declare(mut d, mut decl, "body", list.new(), code.describe(analyzed_terms)))
     let docs = result.unwrap(store.finish(mut d, take decl))
     let _ = result.unwrap(store.seal(mut db, take d))
     (take db, docs, take text)
@@ -1121,7 +1122,7 @@ fn packed_scores_rank_parity(clock: Clock, random: Random) -> Result[(), ()] wai
         fail("search parity: the rows did not commit")
     }
     project_idle(mut db)
-    let queries: Inline[String, 5] =[string.from("alpha"), string.from("alpha beta"), string.from(
+    let queries: Inline[String, 5] = [string.from("alpha"), string.from("alpha beta"), string.from(
         "gamma alpha"), string.from("beta gamma alpha"), string.from("delta beta")]
     for q in queries {
         let mut terms: List[String] = list.new()
@@ -1129,7 +1130,7 @@ fn packed_scores_rank_parity(clock: Clock, random: Random) -> Result[(), ()] wai
             list.push(mut terms, take word)
         }
         let ranking = analyzed_ranking(rows, terms)
-        for k in[1u64, 7u64, 64u64, 200u64] {
+        for k in [1u64, 7u64, 64u64, 200u64] {
             let read_handle = result.unwrap(store.reader(db, 0u64))
             let q_text: String = clone(q)
             let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None, (
@@ -1158,7 +1159,7 @@ fn packed_scores_rank_parity(clock: Clock, random: Random) -> Result[(), ()] wai
 // Text over a 400-word vocabulary drawn with a skew toward its head, 8 to
 // 160 words long, so frequencies are small and lengths spread.
 fn draw_prose(mut state: u64) -> String {
-    let letters: Inline[String, 20] =[string.from("a"), string.from("b"), string.from("c"),
+    let letters: Inline[String, 20] = [string.from("a"), string.from("b"), string.from("c"),
         string.from("d"), string.from("e"), string.from("f"), string.from("g"), string.from("h"),
         string.from("i"), string.from("j"), string.from("k"), string.from("l"), string.from("m"),
         string.from("n"), string.from("o"), string.from("p"), string.from("q"), string.from("r"),
@@ -1236,8 +1237,8 @@ fn fold_batch(mut db: store.Db, docs: store.Table[u64, Analyzed], first: u64, ro
         fail("search law: a batch did not commit")
     }
     loop {
-        match store.project_fold_step(mut db, "body", store.Limits(rows: 4096,
-            byte_limit: 16777216)) {
+        match store.project_fold_step(mut db, "body",
+            store.Limits(rows: 4096, byte_limit: 16777216)) {
             Ok(Idle) => break,
             Ok(_) => {},
             Error(_) => fail("search law: a fold step failed"),
@@ -1346,7 +1347,7 @@ fn sparse_filter_skips_scores(clock: Clock, random: Random) -> Result[(), ()] wa
         fail("search filter: the tail did not commit")
     }
     // 10 of 2,048 folded keys (0.5%) and one tail key.
-    let chosen: Inline[u64, 11] =[5u64, 300u64, 301u64, 777u64, 1024u64, 1500u64, 1501u64, 1502u64,
+    let chosen: Inline[u64, 11] = [5u64, 300u64, 301u64, 777u64, 1024u64, 1500u64, 1501u64, 1502u64,
         1999u64, 2047u64, 2049u64]
     let mut bits = std.bitset.new(2052)
     let mut bases: std.set.Set[u64] = std.set.new()
@@ -1367,8 +1368,8 @@ fn sparse_filter_skips_scores(clock: Clock, random: Random) -> Result[(), ()] wa
     let held: std.bitset.BitSet = clone(bits)
     let ran = result.unwrap(store.run(mut db, None, (store.copy_env(text), take held), fn(mut tx,
         input) -> Result[(List[search.Hit[u64]], List[u32]), store.Error] {
-        let hits = search.query_filtered(tx, input.0, "zeta", 20, search.defaults(), Only(clone(
-            input.1)), scoped fn(key: u64) -> u64 {
+        let hits = search.query_filtered(tx, input.0, "zeta", 20, search.defaults(),
+            Only(clone(input.1)), scoped fn(key: u64) -> u64 {
             key
         }, scoped fn(_id: u64) -> bool {
             true
@@ -1402,7 +1403,7 @@ fn singleton_hit(key: u64) -> List[search.Hit[u64]] {
 @test
 fn rrf_list_order_does_not_change_fused_ranks() -> Result[(), ()] {
     for large_at in 0u64 .. 3 {
-        for first_tie in[2u64, 3u64] {
+        for first_tie in [2u64, 3u64] {
             let mut lists: List[(List[search.Hit[u64]], f64)] = list.new()
             list.push(mut lists, (singleton_hit(first_tie), 1.0))
             for i in 0u64 .. 3 {
@@ -1511,7 +1512,7 @@ fn fuzzy_prefix_seeks_match_full_osa_matrix(clock: Clock, random: Random) -> Res
     let (take opened, docs, text) = open_docs(clock, random, stop_the())
     let mut db = take opened
     let mut terms: List[String] = list.new()
-    for word in["a", "ab", "abd", "ac", "az", "ba", "baa", "bac", "bad", "bca", "bcd", "caa", "ca",
+    for word in ["a", "ab", "abd", "ac", "az", "ba", "baa", "bac", "bad", "bca", "bcd", "caa", "ca",
         "cab", "cba", "da", "dab", "zzzzzz", "éa", "éab", "éba", "ça", "èab"] {
         list.push(mut terms, string.from(word))
     }
@@ -1536,10 +1537,10 @@ fn fuzzy_prefix_seeks_match_full_osa_matrix(clock: Clock, random: Random) -> Res
         fail("fuzzy law: fixture write did not commit")
     }
     project_idle(mut db)
-    for query in["abc", "cab", "cbaaa", "bbaca", "éab"] {
+    for query in ["abc", "cab", "cbaaa", "bbaca", "éab"] {
         let q = oracle_scalars(query)
         for edits in 0u64 .. 3 {
-            for prefix in[0u64, 1u64, 2u64] {
+            for prefix in [0u64, 1u64, 2u64] {
                 let mut expected: List[u64] = list.new()
                 for key in 0u64 .. list.len(terms) {
                     if let Some(distance) = oracle_osa(q, oracle_scalars(terms[key]), prefix) {
@@ -1548,8 +1549,8 @@ fn fuzzy_prefix_seeks_match_full_osa_matrix(clock: Clock, random: Random) -> Res
                         }
                     }
                 }
-                let hits = result.unwrap(fuzzy_look(db, text, query, list.len(terms), edits, prefix,
-                    1024))
+                let hits = result.unwrap(
+                    fuzzy_look(db, text, query, list.len(terms), edits, prefix, 1024))
                 let mut actual: List[u64] = list.new()
                 for hit in hits {
                     list.push(mut actual, hit.key)
@@ -1648,7 +1649,7 @@ fn hybrid_fuses_exact_vectors_inside_the_lexical_window(clock: Clock, random: Ra
     }
     let answer: Result[List[search.Hit[u64]], search.HybridError] = clone(found.value)
     let fused = result.unwrap(take answer)
-    let expected: Inline[(u64, f64), 5] =[(3u64, 1.0 + 1.0 / 3.0), (1u64, 1.0), (LAST_ID, 1.0 /
+    let expected: Inline[(u64, f64), 5] = [(3u64, 1.0 + 1.0 / 3.0), (1u64, 1.0), (LAST_ID, 1.0 /
         4.0 + 2.0 / 3.0), (2u64, 1.0 / 5.0), (4u64, 1.0 / 6.0)]
     let mut actual_keys: List[u64] = list.new()
     let mut expected_keys: List[u64] = list.new()
@@ -1678,8 +1679,8 @@ fn projected_score_varint_refuses_tenth_octet_overflow(clock: Clock, random: Ran
     if list.len(original) != 1 || original[0].key != 0 {
         fail("projected document must be searchable")
     }
-    for prefix in[b"\x00\x00", b"\xff", b"\xff\x00"] {
-        for last in[2u8, 3u8, 127u8] {
+    for prefix in [b"\x00\x00", b"\xff", b"\xff\x00"] {
+        for last in [2u8, 3u8, 127u8] {
             let mut packed: Bytes = clone(prefix)
             list.fill(mut packed, 9, 0x80u8)
             list.push(mut packed, last)

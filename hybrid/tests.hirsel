@@ -53,14 +53,14 @@ fn prefix_ranks(xs: List[List[u64]], n: u64) -> List[List[u64]] {
 fn small_c() {
     let mut search: List[u64] = list.new()
     let mut vector: List[u64] = list.new()
-    for x in[30u64, 10u64, 40u64, 50u64, 1u64] {
+    for x in [30u64, 10u64, 40u64, 50u64, 1u64] {
         list.push(mut search, x)
     }
-    for x in[20u64, 5u64, 35u64, 45u64, 10u64] {
+    for x in [20u64, 5u64, 35u64, 45u64, 10u64] {
         list.push(mut vector, x)
     }
     let mut order: List[u64] = list.new()
-    for x in[10u64, 20u64, 30u64, 5u64, 35u64, 40u64, 45u64, 50u64, 1u64] {
+    for x in [10u64, 20u64, 30u64, 5u64, 35u64, 40u64, 45u64, 50u64, 1u64] {
         list.push(mut order, x)
     }
     let mut ranks: List[List[u64]] = list.new()
@@ -73,7 +73,7 @@ fn small_c() {
     list.push(mut ranks, ranks2(0, 4))
     list.push(mut ranks, ranks2(4, 0))
     list.push(mut ranks, ranks2(5, 0))
-    for k in[100u64, 9u64, 4u64, 2u64, 0u64] {
+    for k in [100u64, 9u64, 4u64, 2u64, 0u64] {
         let mut lists: List[List[u64]] = list.new()
         list.push(mut lists, clone(search))
         list.push(mut lists, clone(vector))
@@ -83,8 +83,8 @@ fn small_c() {
         } else {
             9u64
         }
-        expect("hybrid law: c = 1 fusion differs from the hand-computed order", take got, prefix(
-            order, n), prefix_ranks(ranks, n))
+        expect("hybrid law: c = 1 fusion differs from the hand-computed order", take got,
+            prefix(order, n), prefix_ranks(ranks, n))
     }
 }
 
@@ -105,11 +105,11 @@ fn small_c() {
 fn crossed(c: u64) {
     let mut lists: List[List[u64]] = list.new()
     let mut search: List[u64] = list.new()
-    for x in[2u64, 1u64, 3u64] {
+    for x in [2u64, 1u64, 3u64] {
         list.push(mut search, x)
     }
     let mut vector: List[u64] = list.new()
-    for x in[6u64, 4u64, 1u64, 2u64] {
+    for x in [6u64, 4u64, 1u64, 2u64] {
         list.push(mut vector, x)
     }
     let mut third: List[u64] = list.new()
@@ -118,7 +118,7 @@ fn crossed(c: u64) {
     list.push(mut lists, take vector)
     list.push(mut lists, take third)
     let mut order: List[u64] = list.new()
-    for x in[2u64, 1u64, 5u64, 6u64, 4u64, 3u64] {
+    for x in [2u64, 1u64, 5u64, 6u64, 4u64, 3u64] {
         list.push(mut order, x)
     }
     let mut ranks: List[List[u64]] = list.new()
@@ -140,7 +140,7 @@ fn crossed(c: u64) {
 fn repeats() {
     let mut lists: List[List[u64]] = list.new()
     let mut search: List[u64] = list.new()
-    for x in[7u64, 8u64, 7u64] {
+    for x in [7u64, 8u64, 7u64] {
         list.push(mut search, x)
     }
     list.push(mut lists, take search)
@@ -151,8 +151,8 @@ fn repeats() {
     let mut ranks: List[List[u64]] = list.new()
     list.push(mut ranks, ranks2(1, 0))
     list.push(mut ranks, ranks2(2, 0))
-    expect("hybrid law: a repeated key must count once, at its first rank", hybrid.fuse(
-        std.codec.key_u64(), 60, take lists, 5), order, ranks)
+    expect("hybrid law: a repeated key must count once, at its first rank",
+        hybrid.fuse(std.codec.key_u64(), 60, take lists, 5), order, ranks)
     let none: List[List[u64]] = list.new()
     if list.len(hybrid.fuse(std.codec.key_u64(), 60, take none, 5)) != 0 {
         fail("hybrid law: no lists must fuse to nothing")

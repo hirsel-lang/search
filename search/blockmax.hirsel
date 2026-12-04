@@ -452,8 +452,8 @@ fn block_max_generation[K, V](mut best: List[RankedHit[K]], k: u64, tx: store.Tx
                         // this one, so they lose a tie to the worst hit
                         // exactly when this key is not less than its key.
                         let tie_key: Bytes = clone(key)
-                        keep_hit(mut best, k, RankedHit(raw: take key, hit: Hit(key: take decoded,
-                            score: score), member: take member))
+                        keep_hit(mut best, k, RankedHit(raw: take key,
+                            hit: Hit(key: take decoded, score: score), member: take member))
                         if list.len(best) == k {
                             ties_lose = list.compare_bytes(tie_key, best[0].raw) != Less
                         }

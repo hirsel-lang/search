@@ -23,8 +23,8 @@ fn lesser(a: u64, b: u64) -> u64 {
 // uses the row two scalars back and the same diagonal.
 fn fuzzy_match(needle: List[char], term: String, start: u64, edits: u64) -> FuzzyMatch {
     let over = edits + 1
-    let mut previous: Inline[u64, 5] =[over; 5]
-    let mut older: Inline[u64, 5] =[over; 5]
+    let mut previous: Inline[u64, 5] = [over; 5]
+    let mut older: Inline[u64, 5] = [over; 5]
     let width = list.len(needle)
     for j in 0u64 .. lesser(width, edits) + 1 {
         previous[edits + j] = j
@@ -34,7 +34,7 @@ fn fuzzy_match(needle: List[char], term: String, start: u64, edits: u64) -> Fuzz
     let mut prior = '\0'
     while let Some((c, next)) = string.next_scalar(term, at) {
         i += 1
-        let mut current: Inline[u64, 5] =[over; 5]
+        let mut current: Inline[u64, 5] = [over; 5]
         let lo = if i > edits {
             i - edits
         } else {
@@ -143,8 +143,8 @@ fn expand_token(tx: store.Tx, stats: store.Aggregate[Term], token: String, edits
     }
     let mut lower = string.from(prefix)
     loop {
-        let mut terms = store.group_range(tx, stats, Included(Posting(take lower, 0, 0)), clone(
-            upper)) ?=> |e| Store(e)
+        let mut terms = store.group_range(tx, stats, Included(Posting(take lower, 0, 0)),
+            clone(upper)) ?=> |e| Store(e)
         loop {
             let Some((take group, totals)) = store.next_group(mut terms) ?=> |e| Store(e) else {
                 return Ok(())
@@ -173,8 +173,8 @@ fn expand_token(tx: store.Tx, stats: store.Aggregate[Term], token: String, edits
                         return Error(TooManyExpansions(limit))
                     }
                     map.insert(mut indices, clone(term), slot)
-                    list.push(mut expansions, Expansion(term: take term, distance: distance,
-                        df: totals.count))
+                    list.push(mut expansions,
+                        Expansion(term: take term, distance: distance, df: totals.count))
                 },
                 Outside => {},
             }

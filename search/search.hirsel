@@ -336,8 +336,8 @@ fn group_schema(mut s: std.codec.Schema) -> Result[(), std.codec.EncodeError] {
 }
 
 fn group_key() -> std.codec.Key[Term] {
-    std.codec.key_make(code.describe(encode_group), code.describe(decode_group), code.describe(
-        group_schema))
+    std.codec.key_make(code.describe(encode_group), code.describe(decode_group),
+        code.describe(group_schema))
 }
 
 fn suffixed(name: String, suffix: String) -> String {
@@ -513,8 +513,8 @@ fn append_score[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, term: String
     if count >= BLOCK_POSTINGS {
         return Error(MigrationFault)
     }
-    let mut tfs: Inline[u64, 64] =[0u64; 64]
-    let mut lengths: Inline[u64, 64] =[0u64; 64]
+    let mut tfs: Inline[u64, 64] = [0u64; 64]
+    let mut lengths: Inline[u64, 64] = [0u64; 64]
     if count > 0 {
         let Some(held) = store.fetch(tx, env.scores, key)? else {
             return Error(MigrationFault)
@@ -536,8 +536,8 @@ fn append_score[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, term: String
             store.put(mut tx, env.ceilings, at, Ceiling(frontier: with_ceiling(held, tf, length)))?
         }
     }
-    store.put(mut tx, env.headers, key, Block(last: clone(raw), count: count + 1,
-        frontier: with_pair(take frontier, tf, length)))
+    store.put(mut tx, env.headers, key,
+        Block(last: clone(raw), count: count + 1, frontier: with_pair(take frontier, tf, length)))
 }
 
 // Writes a row's mention into generation `g`, and a present row's postings.
@@ -1039,8 +1039,8 @@ fn scoring_of[K, V](tx: store.Tx, s: Text[K, V], text: String, params: Bm25) -> 
         }
         let df = store.totals(tx, s.stats, Posting(clone(term), 0, 0))?.count
         if df != 0 {
-            list.push(mut terms, Weighted(term: take term, weight: inverse_frequency(corpus.count,
-                df)))
+            list.push(mut terms,
+                Weighted(term: take term, weight: inverse_frequency(corpus.count, df)))
         }
     }
     if list.len(terms) == 0 {
@@ -1099,8 +1099,8 @@ fn generation_ceiling[K, V](tx: store.Tx, s: Text[K, V], scoring: Scoring, g: u3
     let mut sum: f64 = 0.0
     let mut held = false
     for weighted in scoring.terms {
-        let Some(Ceiling(frontier: take pairs)) = store.fetch(tx, s.derived.ceilings, (g, clone(
-            weighted.term)))? else {
+        let Some(Ceiling(frontier: take pairs)) = store.fetch(tx, s.derived.ceilings,
+            (g, clone(weighted.term)))? else {
             continue
         }
         let mut most: f64 = 0.0

@@ -104,7 +104,7 @@ pub fn replace_score_bytes[K, V](mut db: store.Db, s: Text[K, V], take packed: B
     store.Error] waits {
     let Committed(_) = store.run(mut db, None, (store.copy_env(s), take packed), fn(mut tx,
         input) -> Result[(), store.Error] {
-        let scores = view input.0 .derived.scores
+        let scores = view input.0.derived.scores
         let key = {
             let mut rows = store.range(tx, scores, Unbounded, Unbounded)?
             let mut found: Option[(u32, String, Bytes)] = None

@@ -99,14 +99,14 @@ pub fn hybrid_rrf[K, V](tx: store.Tx, s: Text[K, V], take lexical: List[Hit[K]],
         let mut i = 0u64
         for take key in take keys {
             if let Some(row) = view rows[i] {
-                let code = (code.callable(extract))(key, row) ?=> |c| Vector(Store(Full(Allocation(
-                    c))))
+                let code = (code.callable(extract))(key, row) ?=> |c| Vector(
+                    Store(Full(Allocation(c))))
                 if list.len(code) != list.len(q) {
                     return Error(Vector(Dimensions(list.len(q), list.len(code))))
                 }
                 let raw = key_bytes(primary, key)
-                list.push(mut ranked_vectors, VectorRank(key: take key, raw: take raw,
-                    score: vector.score(metric, q, code)))
+                list.push(mut ranked_vectors,
+                    VectorRank(key: take key, raw: take raw, score: vector.score(metric, q, code)))
             }
             i += 1
         }
