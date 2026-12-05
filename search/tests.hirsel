@@ -19,8 +19,29 @@ fn stop_the() -> List[String] {
     take stop_words
 }
 
+// A body's lines as its passages: line i has ordinal i * i, so ordinals
+// leave gaps.
+fn body_lines(body: String) -> List[(u64, String)] {
+    let size = list.len(string.as_bytes(body))
+    let mut lines: List[(u64, String)] = list.new()
+    let mut start = 0u64
+    let mut i = 0u64
+    loop {
+        let end = match std.string.find(body, start, "\n") {
+            Some(at) => at,
+            None => size,
+        }
+        list.push(mut lines, (i * i, string.from(string.slice(body, start, end))))
+        if end == size {
+            return take lines
+        }
+        start = end + 1
+        i += 1
+    }
+}
+
 fn doc_terms(_id: u64, row: Doc) -> Result[search.Terms, Capacity] {
-    Ok(search.analyze(search.tokenizer(stop_the()), row.body))
+    Ok(search.passages(search.tokenizer(stop_the()), body_lines(row.body)))
 }
 
 fn open_docs(clock: Clock, random: Random, take stop_words: List[String]) -> (store.Db, Docs,
@@ -185,16 +206,18 @@ fn check_read_only_search(source: store.ReadOnly, expected: List[search.Hit[u64]
         } else {
             PROJECTED_DOCS + i
         }
-        if hits[i].key != key || hits[i].key != expected[i].key || float.to_bits64(hits[i].score) !=
-            float.to_bits64(expected[i].score) {
+        if hits[i].key != key || hits[i].key != expected[i].key || hits[i].passage !=
+            expected[i].passage || float.to_bits64(hits[i].score) != float.to_bits64(
+            expected[i].score) {
             fail("read-only ranking or score differs from the writer")
         }
     }
     Ok(())
 }
 
-/// bug: a read-only declaration refuses a local projector, or its snapshot
-/// loses the published base and search spends its step budget on a full scan.
+/// bug: a read-only declaration refuses a local projector, its snapshot
+/// loses the published base and search spends its step budget on a full scan,
+/// or a reopened index's blocks no longer decode to a fresh fold (O2).
 /// oracle: term frequencies and key order fix the winners in both fixture
 /// states. The writer query supplies the exact score bits for each state.
 @test
@@ -229,6 +252,12 @@ fn read_only_search_form_b_law(d: Dir, clock: Clock, random: Random, tasks: Task
     let mut reopened = store.open(tasks, directory, clock, random, options)?
     let (reopened_docs, reopened_text, _) = store.bind_declaration(mut reopened, Open,
         disk_search_schema)?
+    let Committed(_) = store.run(mut reopened, None, store.copy_env(reopened_text), fn(mut tx, t) ->
+        Result[(), store.Error] {
+        search.check_integrity(tx, t)
+    })? else {
+        fail("the reopened index's integrity check did not commit")
+    }
     put_search_batch(mut reopened, reopened_docs, PROJECTED_DOCS, PROJECTED_DOCS + TAIL_DOCS)?
     let with_tail = look_query(reopened, store.snapshot(reopened), reopened_docs, reopened_text,
         "red", 10, search.defaults(), Anyone)?
@@ -411,11 +440,13 @@ fn run_query(mut db: store.Db, docs: Docs, text: search.Text[u64, Doc], take ste
     }
 }
 
-// The model's brute force: tokenize every present row, count N, the token
-// sum and each query term's document frequency over the rows, score each
-// row that holds a query term (terms in first-appearance order, k1 = 1.2,
-// b = 0.75), and sort by score descending, then key.
-fn model_ranking(model: List[Option[String]], q: String) -> List[(u64, f64)] {
+// The model's brute force over passages: split every present row into its
+// lines, line i being passage i * i, tokenize each, count N (the passages),
+// the token sum and each query term's document frequency (the passages that
+// hold it), score each passage that holds a query term (terms in
+// first-appearance order, k1 = 1.2, b = 0.75), and sort by score
+// descending, then key, then passage.
+fn model_ranking(model: List[Option[String]], q: String) -> List[(u64, u64, f64)] {
     let analyzer = search.tokenizer(stop_the())
     let mut terms: List[String] = list.new()
     for take term in search.tokenize(analyzer, q) {
@@ -429,26 +460,28 @@ fn model_ranking(model: List[Option[String]], q: String) -> List[(u64, f64)] {
             list.push(mut terms, take term)
         }
     }
-    let mut rows: List[(u64, List[String])] = list.new()
+    let mut spans: List[(u64, u64, List[String])] = list.new()
     let mut total = 0u64
     for key in 0u64 .. list.len(model) {
         if let Some(body) = view model[key] {
-            let tokens = search.tokenize(analyzer, body)
-            total += list.len(tokens)
-            list.push(mut rows, (key, take tokens))
+            for (ordinal, line) in body_lines(body) {
+                let tokens = search.tokenize(analyzer, line)
+                total += list.len(tokens)
+                list.push(mut spans, (key, ordinal, take tokens))
+            }
         }
     }
-    let mut ranking: List[(u64, f64)] = list.new()
+    let mut ranking: List[(u64, u64, f64)] = list.new()
     if total == 0 {
         return take ranking
     }
-    let n: f64 = float.from_int(list.len(rows))
+    let n: f64 = float.from_int(list.len(spans))
     let sum: f64 = float.from_int(total)
     let mean = sum / n
     let mut weights: List[f64] = list.new()
     for term in terms {
         let mut df = 0u64
-        for (_, tokens) in rows {
+        for (_, _, tokens) in spans {
             let mut holds = false
             for token in tokens {
                 if token == term {
@@ -460,10 +493,10 @@ fn model_ranking(model: List[Option[String]], q: String) -> List[(u64, f64)] {
             }
         }
         let found: f64 = float.from_int(df)
-        let absent: f64 = float.from_int(list.len(rows) - df)
+        let absent: f64 = float.from_int(list.len(spans) - df)
         list.push(mut weights, float.log1p((absent + 0.5) / (found + 0.5)))
     }
-    for (key, tokens) in rows {
+    for (key, ordinal, tokens) in spans {
         let size: f64 = float.from_int(list.len(tokens))
         let norm = 1.0 - 0.75 + 0.75 * (size / mean)
         let mut score: f64 = 0.0
@@ -482,22 +515,39 @@ fn model_ranking(model: List[Option[String]], q: String) -> List[(u64, f64)] {
             }
         }
         if matched {
-            list.push(mut ranking, (key, score))
+            list.push(mut ranking, (key, ordinal, score))
         }
     }
-    std.list.sort(mut ranking, scoped fn(a: (u64, f64), b: (u64, f64)) -> Order {
-        if float.gt(a.1, b.1) || (float.eq(a.1, b.1) && a.0 < b.0) {
-            Less
-        } else if float.eq(a.1, b.1) && a.0 == b.0 {
-            Equal
-        } else {
-            Greater
-        }
-    })
+    sort_ranking(mut ranking)
     take ranking
 }
 
-fn exact(hits: List[search.Hit[u64]], ranking: List[(u64, f64)], k: u64) -> bool {
+// Score descending, then key, then passage.
+fn sort_ranking(mut ranking: List[(u64, u64, f64)]) {
+    std.list.sort(mut ranking, scoped fn(a: (u64, u64, f64), b: (u64, u64, f64)) -> Order {
+        if float.gt(a.2, b.2) {
+            Less
+        } else if float.lt(a.2, b.2) {
+            Greater
+        } else if a.0 != b.0 {
+            if a.0 < b.0 {
+                Less
+            } else {
+                Greater
+            }
+        } else if a.1 < b.1 {
+            Less
+        } else if a.1 > b.1 {
+            Greater
+        } else {
+            Equal
+        }
+    })
+}
+
+// The hits are the ranking's first k: the same keys, passages and score
+// bits.
+fn exact(hits: List[search.Hit[u64]], ranking: List[(u64, u64, f64)], k: u64) -> bool {
     let want = if k < list.len(ranking) {
         k
     } else {
@@ -507,11 +557,18 @@ fn exact(hits: List[search.Hit[u64]], ranking: List[(u64, f64)], k: u64) -> bool
         return false
     }
     for i in 0u64 .. want {
-        if hits[i].key != ranking[i].0 || !float.eq(hits[i].score, ranking[i].1) {
+        if hits[i].key != ranking[i].0 || hits[i].passage != ranking[i].1 || float.to_bits64(
+            hits[i].score) != float.to_bits64(ranking[i].2) {
             return false
         }
     }
     true
+}
+
+// Whether the ranking's k-th and (k+1)-th passages tie, so the cut at k
+// falls inside a tie.
+fn straddles(ranking: List[(u64, u64, f64)], k: u64) -> bool {
+    k > 0 && list.len(ranking) > k && float.eq(ranking[k - 1].2, ranking[k].2)
 }
 
 fn draw(mut state: u64) -> u64 {
@@ -527,7 +584,11 @@ fn draw_body(mut state: u64) -> String {
     let mut body = string.from("")
     for i in 0u64 .. draw(mut state) % 5 {
         if i > 0 {
-            string.push(mut body, " ")
+            string.push(mut body, if draw(mut state) % 4 == 0 {
+                "\n"
+            } else {
+                " "
+            })
         }
         string.push(mut body, words[draw(mut state) % 4])
     }
@@ -599,7 +660,7 @@ fn history(clock: Clock, random: Random, seed: u64, mut tally: Tally) waits {
             look_query(db, store.snapshot(db), docs, text, q, k, search.defaults(), Anyone)
         }
         let ranking = model_ranking(model, q)
-        if k > 0 && list.len(ranking) > k && float.eq(ranking[k - 1].1, ranking[k].1) {
+        if straddles(ranking, k) {
             tally.straddles += 1
         }
         tally.queries += 1
@@ -658,91 +719,22 @@ type Diff {
     deep: u64,
     straddles: u64,
     filtered: u64,
-    ranged: u64
-}
-
-// A scan's range over the keys: each end is 0 for Unbounded, 1 for
-// Included(key) or 2 for Excluded(key).
-type Span {
-    low: (u64, u64),
-    high: (u64, u64)
-}
-
-fn bound(end: (u64, u64)) -> store.Bound[u64] {
-    match end.0 {
-        0 => Unbounded,
-        1 => Included(end.1),
-        _ => Excluded(end.1),
-    }
-}
-
-fn in_span(span: Span, id: u64) -> bool {
-    let above = match span.low.0 {
-        0 => true,
-        1 => id >= span.low.1,
-        _ => id > span.low.1,
-    }
-    let below = match span.high.0 {
-        0 => true,
-        1 => id <= span.high.1,
-        _ => id < span.high.1,
-    }
-    above && below
-}
-
-fn draw_span(mut state: u64) -> Span {
-    let a = draw(mut state) % KEYS
-    let b = a + draw(mut state) % (KEYS - a)
-    let low = (draw(mut state) % 3, a)
-    let high = (draw(mut state) % 3, b)
-    Span(low: low, high: high)
-}
-
-// The rows that `query_scan` over `span` with the filter `m` may rank, in
-// the whole-table ranking's order.
-fn spanned(ranking: List[(u64, f64)], span: Span) -> List[(u64, f64)] {
-    let mut kept: List[(u64, f64)] = list.new()
-    for (key, score) in ranking {
-        if in_span(span, key) {
-            list.push(mut kept, (key, score))
-        }
-    }
-    take kept
-}
-
-// `query_scan` over `span`, keeping the rows `admits(m, id)` holds.
-fn scan_query(tx: store.Tx, scan: search.Scan[u64, Doc], q: String, k: u64, m: u64, span: Span) ->
-    Found {
-    search.query_scan(tx, scan, q, k, search.defaults(), bound(span.low), bound(span.high),
-        scoped fn(id: u64, _row: Doc) -> Result[search.Membership, store.Error] {
-        Ok(if admits(m, id) {
-            Individual
-        } else {
-            Excluded
-        })
-    })
-}
-
-fn open_scanned(clock: Clock, random: Random) -> (store.Db, Docs, search.Text[u64, Doc],
-    search.Scan[u64, Doc]) waits {
-    let mut db = result.unwrap(store.memory(clock, random,
-        store.writer_opening(Memory, 1074790400u64, store.default_settings())))
-    let mut d = result.unwrap(store.declare(db, Migrate))
-    let doc_codec: std.codec.Codec[Doc] = std.codec.of()
-    let mut decl = result.unwrap(store.declare_table(mut d, "docs", std.codec.key_u64(), doc_codec))
-    let text = result.unwrap(
-        search.declare(mut d, mut decl, "body", stop_the(), code.describe(doc_terms)))
-    let scan = result.unwrap(
-        search.declare_scan(mut d, mut decl, "scan", stop_the(), code.describe(doc_terms)))
-    let docs = result.unwrap(store.finish(mut d, take decl))
-    let _ = result.unwrap(store.seal(mut db, take d))
-    (take db, docs, take text, take scan)
+    unit_ties: u64,
+    idle: u64,
+    merge_replays: u64,
+    replays: u64
 }
 
 // Steps the projector up to `rounds` times with pages of 1 to 300 rows, so
-// passes and merges stop between pages.
-fn step_body(mut db: store.Db, mut state: u64, rounds: u64, mut tally: Diff) waits {
+// passes and merges stop between pages, and replays the written pages after
+// a quarter of the steps, while a pass or merge is open; true when it
+// reached idle.
+fn step_body(mut db: store.Db, text: search.Text[u64, Doc], mut state: u64, rounds: u64,
+    mut tally: Diff) -> bool waits {
     for _ in 0u64 .. rounds {
+        if draw(mut state) % 4 == 0 {
+            replay(mut db, text, 1 + draw(mut state) % 300, mut tally)
+        }
         let rows = 1 + draw(mut state) % 300
         match store.project_step(mut db, "body", store.Limits(rows: rows, byte_limit: 1048576)) {
             Ok(Published(_)) => {
@@ -751,11 +743,12 @@ fn step_body(mut db: store.Db, mut state: u64, rounds: u64, mut tally: Diff) wai
             Ok(Merged(_)) => {
                 tally.merged += 1
             },
-            Ok(Idle) => break,
+            Ok(Idle) => return true,
             Ok(_) => {},
             Error(_) => fail("search differential: a projector step failed"),
         }
     }
+    false
 }
 
 // One to six words over a skewed vocabulary with a stop word, so a common
@@ -768,7 +761,11 @@ fn draw_long(mut state: u64) -> String {
     let mut body = string.from("")
     for i in 0u64 .. 1 + draw(mut state) % 6 {
         if i > 0 {
-            string.push(mut body, " ")
+            string.push(mut body, if draw(mut state) % 5 == 0 {
+                "\n"
+            } else {
+                " "
+            })
         }
         string.push(mut body, words[draw(mut state) % 8])
     }
@@ -794,11 +791,10 @@ fn admits(m: u64, id: u64) -> bool {
 
 // Runs the steps, then the query, in one transaction, so the query sees its
 // own writes in the tail.
-fn diff_run(mut db: store.Db, docs: Docs, text: search.Text[u64, Doc], scan: search.Scan[u64, Doc],
-    take steps: List[Step], q: String, k: u64, m: u64, span: Span) -> (Found, Found) waits {
+fn diff_run(mut db: store.Db, docs: Docs, text: search.Text[u64, Doc], take steps: List[Step],
+    q: String, k: u64, m: u64) -> Found waits {
     let ran = result.unwrap(store.run(mut db, None, (store.copy_env(docs), store.copy_env(text),
-        take steps, store.copy_env(q), k, m, store.copy_env(scan), store.copy_env(span)), fn(mut tx,
-        input) -> Result[(Found, Found), store.Error] {
+        take steps, store.copy_env(q), k, m), fn(mut tx, input) -> Result[Found, store.Error] {
         for step in input.2 {
             match step {
                 Put(key, body) => store.put(mut tx, input.0, key, doc(body, true))?,
@@ -807,11 +803,10 @@ fn diff_run(mut db: store.Db, docs: Docs, text: search.Text[u64, Doc], scan: sea
                 },
             }
         }
-        let found = search.query(tx, input.1, input.3, input.4, search.defaults(), scoped fn(
-            id: u64) -> bool {
+        Ok(search.query(tx, input.1, input.3, input.4, search.defaults(), scoped fn(id: u64) ->
+            bool {
             admits(input.5, id)
-        })
-        Ok((take found, scan_query(tx, input.6, input.3, input.4, input.5, input.7)))
+        }))
     }))
     match take ran {
         Committed(take done) => clone(done.value),
@@ -819,17 +814,13 @@ fn diff_run(mut db: store.Db, docs: Docs, text: search.Text[u64, Doc], scan: sea
     }
 }
 
-fn diff_look(db: store.Db, text: search.Text[u64, Doc], scan: search.Scan[u64, Doc], q: String,
-    k: u64, m: u64, span: Span) -> (Found, Found) waits {
+fn diff_look(db: store.Db, text: search.Text[u64, Doc], q: String, k: u64, m: u64) -> Found waits {
     let read_handle = result.unwrap(store.reader(db, 0u64))
     let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None,
-        (store.copy_env(text), store.copy_env(q), k, m, store.copy_env(scan), store.copy_env(span)),
-        fn(tx, input) -> (Found, Found) {
-        let found = search.query(tx, input.0, input.1, input.2, search.defaults(), scoped fn(
-            id: u64) -> bool {
+        (store.copy_env(text), store.copy_env(q), k, m), fn(tx, input) -> Found {
+        search.query(tx, input.0, input.1, input.2, search.defaults(), scoped fn(id: u64) -> bool {
             admits(input.3, id)
         })
-        (take found, scan_query(tx, input.4, input.1, input.2, input.3, input.5))
     }))
     match take looked {
         Seen(take seen) => clone(seen.value),
@@ -837,11 +828,11 @@ fn diff_look(db: store.Db, text: search.Text[u64, Doc], scan: search.Scan[u64, D
     }
 }
 
-fn admitted(take ranking: List[(u64, f64)], m: u64) -> List[(u64, f64)] {
-    let mut kept: List[(u64, f64)] = list.new()
-    for (key, score) in ranking {
+fn admitted(take ranking: List[(u64, u64, f64)], m: u64) -> List[(u64, u64, f64)] {
+    let mut kept: List[(u64, u64, f64)] = list.new()
+    for (key, passage, score) in ranking {
         if admits(m, key) {
-            list.push(mut kept, (key, score))
+            list.push(mut kept, (key, passage, score))
         }
     }
     take kept
@@ -862,12 +853,47 @@ fn most_postings(model: List[Option[String]]) -> u64 {
     red
 }
 
+// Replays the projector's written pages (`search.replay_pages`).
+fn replay(mut db: store.Db, text: search.Text[u64, Doc], limit: u64, mut tally: Diff) waits {
+    let ran = result.unwrap(store.run(mut db, None, (store.copy_env(text), limit), fn(mut tx,
+        input) -> Result[(u64, u64), store.Error] {
+        search.replay_pages(mut tx, input.0, input.1)
+    }))
+    let Committed(take done) = take ran else {
+        fail("search differential: a replay did not commit")
+    }
+    tally.merge_replays += done.value.0
+    tally.replays += done.value.1
+}
+
+// At idle: O2's integrity recompute (`search.check_integrity`), and the
+// merge cadence's bound on live generations. Store merges the oldest
+// generation whose rows are at most ratio 1 times the rows of the
+// generations after it, so at rest each generation holds more rows than all
+// newer ones together: G generations hold at least 2^G - 1 rows, and
+// G <= floor(log2(R + 1)) for R rows folded, unless one generation stands.
+fn check_index(mut db: store.Db, text: search.Text[u64, Doc]) waits {
+    let ran = result.unwrap(store.run(mut db, None, store.copy_env(text), fn(mut tx, t) -> Result[(
+        u64, u64), store.Error] {
+        search.check_integrity(tx, t)?
+        Ok((list.len(search.generation_ids(tx, t)?), search.folded_rows(tx, t)?))
+    }))
+    let Committed(take done) = take ran else {
+        fail("search differential: the integrity check did not commit")
+    }
+    let live = done.value.0
+    let rows = done.value.1
+    if live > 1 && (live >= 64 || (1u64 << live) - 1 > rows) {
+        fail("search differential: more live generations than the merge cadence allows")
+    }
+}
+
 // One seeded history over KEYS rows: a bulk load, then rounds that write a
 // batch of puts and deletes, step the projector a few pages or to idle,
 // sometimes request a rebuild of its generations, and query inside the
 // writing transaction or through a look after it, with or without a filter.
 fn diff_history(clock: Clock, random: Random, seed: u64, mut tally: Diff) waits {
-    let (take opened, docs, text, scan) = open_scanned(clock, random)
+    let (take opened, docs, text) = open_docs(clock, random, stop_the())
     let mut db = take opened
     let mut model: List[Option[String]] = list.new()
     for _ in 0u64 .. KEYS {
@@ -922,26 +948,14 @@ fn diff_history(clock: Clock, random: Random, seed: u64, mut tally: Diff) waits 
             0 => 3u64,
             _ => 0u64,
         }
-        let span = draw_span(mut state)
         let inside = draw(mut state) % 2 == 0
-        let (take found, take scanned) = if inside {
-            diff_run(mut db, docs, text, scan, take steps, q, k, m, span)
+        let found = if inside {
+            diff_run(mut db, docs, text, take steps, q, k, m)
         } else {
-            let _ = diff_run(mut db, docs, text, scan, take steps, q, 0, 0, span)
-            diff_look(db, text, scan, q, k, m, span)
+            let _ = diff_run(mut db, docs, text, take steps, q, 0, 0)
+            diff_look(db, text, q, k, m)
         }
         let ranking = admitted(model_ranking(model, q), m)
-        let in_range = spanned(ranking, span)
-        if list.len(in_range) > 0 && list.len(in_range) < list.len(ranking) {
-            tally.ranged += 1
-        }
-        let Ok(scan_hits) = take scanned else {
-            fail("search differential: a scan failed")
-        }
-        if !exact(scan_hits, in_range, k) {
-            fail(
-                "search differential: the scan's top k differs from the exhaustive BM25 ranking over its range")
-        }
         if !based {
             tally.no_base += 1
         } else if inside && writes > 0 {
@@ -953,8 +967,15 @@ fn diff_history(clock: Clock, random: Random, seed: u64, mut tally: Diff) waits 
         if most_postings(model) > 2 * 128 {
             tally.deep += 1
         }
-        if k > 0 && list.len(ranking) > k && float.eq(ranking[k - 1].1, ranking[k].1) {
+        if straddles(ranking, k) {
             tally.straddles += 1
+        }
+        for i in 1u64 .. list.len(ranking) {
+            if i < k && ranking[i - 1].0 == ranking[i].0 && float.eq(ranking[i - 1].2,
+                ranking[i].2) {
+                tally.unit_ties += 1
+                break
+            }
         }
         let Ok(hits) = take found else {
             fail("search differential: a query failed")
@@ -973,7 +994,10 @@ fn diff_history(clock: Clock, random: Random, seed: u64, mut tally: Diff) waits 
             } else {
                 1 + draw(mut state) % 4
             }
-            step_body(mut db, mut state, pages, mut tally)
+            if step_body(mut db, text, mut state, pages, mut tally) {
+                check_index(mut db, text)
+                tally.idle += 1
+            }
             if tally.published > before {
                 based = true
             }
@@ -989,23 +1013,25 @@ fn diff_history(clock: Clock, random: Random, seed: u64, mut tally: Diff) waits 
 /// generation or the tail rewrote or deleted scored from an older generation,
 /// a merge that drops a mask over an older generation or keeps an older
 /// mention, or a tail that leaves out the transaction's own writes, rank
-/// differently from the exhaustive BM25 ranking over every row. A scan that
-/// takes its statistics from its range rather than the whole table, misses
-/// a bound's end key or the transaction's own writes, or ranks a row its
-/// predicate excludes, differs from that ranking cut to the scan's range.
-/// oracle: brute-force BM25 over the test's model rows, with ties broken in key order.
+/// differently from the exhaustive BM25 ranking over every row. At
+/// idle, a block, TermMeta or mention that a fold page, a replayed page or a
+/// merge wrote wrong fails O2's recompute, and a cadence that lets
+/// generations pile up fails their bound.
+/// oracle: brute-force BM25 over the test's model rows' passages, ties broken
+/// in key then passage order; O2's fresh fold of the rows; the cadence's
+/// stated bound G <= floor(log2(R + 1)) over Store's own folded rows.
 @test
 fn block_max_differential(clock: Clock, random: Random) -> Result[(), ()] waits {
     let mut tally = Diff(published: 0, merged: 0, rebuilt: 0, no_base: 0, own_writes: 0, deep: 0,
-        straddles: 0, filtered: 0, ranged: 0)
+        straddles: 0, filtered: 0, unit_ties: 0, idle: 0, merge_replays: 0, replays: 0)
     for seed in 0u64 .. 3 {
         diff_history(clock, random, seed * 104729 + 17, mut tally)
     }
     if tally.published < 6 || tally.merged == 0 || tally.rebuilt == 0 || tally.no_base == 0 ||
         tally.own_writes == 0 || tally.deep == 0 || tally.straddles == 0 || tally.filtered == 0 ||
-        tally.ranged == 0 {
+        tally.unit_ties == 0 || tally.idle == 0 || tally.merge_replays == 0 || tally.replays == 0 {
         fail(
-            "search differential: a history never published, merged, rebuilt, queried without a base, queried its own writes, held a deep term, tied at k, filtered or scanned a proper range")
+            "search differential: a history never published, merged, rebuilt, queried without a base, queried its own writes, held a deep term, tied at k, filtered, tied two passages of a row, reached idle or replayed a merge and a generation")
     }
     Ok(())
 }
@@ -1063,11 +1089,18 @@ type Analyzed: codec + send {
     terms: List[(String, u64)]
 }
 
+// A row as one passage, ordinal 0, of `length` tokens.
 fn analyzed_terms(_id: u64, row: Analyzed) -> Result[search.Terms, Capacity] {
-    let mut parts: search.Terms = list.new()
-    list.push(mut parts, (Corpus, row.length))
+    let mut spans: List[(u64, u64)] = list.new()
+    list.push(mut spans, (0u64, row.length))
+    let mut terms: List[(String, List[(u64, u64)])] = list.new()
     for (term, tf) in row.terms {
-        list.push(mut parts, (Posting(clone(term), tf, row.length), 1u64))
+        let mut occurs: List[(u64, u64)] = list.new()
+        list.push(mut occurs, (0u64, tf))
+        list.push(mut terms, (clone(term), take occurs))
+    }
+    let Some(take parts) = search.counted(take spans, take terms) else {
+        fail("search law: an analyzed row does not count")
     }
     Ok(take parts)
 }
@@ -1099,7 +1132,7 @@ fn project_idle(mut db: store.Db) waits {
 // Brute-force BM25 (k1 = 1.2, b = 0.75) over analyzed rows: N, the length
 // sum and each query term's document frequency over the rows, each row's
 // terms in query order, then score descending and key ascending.
-fn analyzed_ranking(rows: List[Analyzed], query: List[String]) -> List[(u64, f64)] {
+fn analyzed_ranking(rows: List[Analyzed], query: List[String]) -> List[(u64, u64, f64)] {
     let mut total = 0u64
     for row in rows {
         total += row.length
@@ -1121,7 +1154,7 @@ fn analyzed_ranking(rows: List[Analyzed], query: List[String]) -> List[(u64, f64
         let absent: f64 = float.from_int(list.len(rows) - df)
         list.push(mut weights, float.log1p((absent + 0.5) / (found + 0.5)))
     }
-    let mut ranking: List[(u64, f64)] = list.new()
+    let mut ranking: List[(u64, u64, f64)] = list.new()
     for key in 0u64 .. list.len(rows) {
         let row = view rows[key]
         let size: f64 = float.from_int(row.length)
@@ -1138,18 +1171,10 @@ fn analyzed_ranking(rows: List[Analyzed], query: List[String]) -> List[(u64, f64
             }
         }
         if matched {
-            list.push(mut ranking, (key, score))
+            list.push(mut ranking, (key, 0u64, score))
         }
     }
-    std.list.sort(mut ranking, scoped fn(a: (u64, f64), b: (u64, f64)) -> Order {
-        if float.gt(a.1, b.1) || (float.eq(a.1, b.1) && a.0 < b.0) {
-            Less
-        } else if float.eq(a.1, b.1) && a.0 == b.0 {
-            Equal
-        } else {
-            Greater
-        }
-    })
+    sort_ranking(mut ranking)
     take ranking
 }
 
@@ -1257,71 +1282,6 @@ fn packed_scores_rank_parity(clock: Clock, random: Random) -> Result[(), ()] wai
     Ok(())
 }
 
-// Text over a 400-word vocabulary drawn with a skew toward its head, 8 to
-// 160 words long, so frequencies are small and lengths spread.
-fn draw_prose(mut state: u64) -> String {
-    let letters: Inline[String, 20] = [string.from("a"), string.from("b"), string.from("c"),
-        string.from("d"), string.from("e"), string.from("f"), string.from("g"), string.from("h"),
-        string.from("i"), string.from("j"), string.from("k"), string.from("l"), string.from("m"),
-        string.from("n"), string.from("o"), string.from("p"), string.from("q"), string.from("r"),
-        string.from("s"), string.from("u")]
-    let mut body = string.from("")
-    for i in 0u64 .. 8 + draw(mut state) % 153 {
-        if i > 0 {
-            string.push(mut body, " ")
-        }
-        let rank = (draw(mut state) % 400) * (draw(mut state) % 400) / 400
-        string.push(mut body, letters[rank / 20])
-        string.push(mut body, letters[rank % 20])
-    }
-    take body
-}
-
-/// bug: posting scores stored as raw 8-byte frequency and length words
-/// (16 bytes a posting) instead of packed per posting block.
-/// oracle: the corpus's posting count, from the law's own analysis; the
-/// raw layout costs 16 bytes per posting, and packed blocks a quarter of
-/// that at most.
-@test
-fn packed_scores_size(clock: Clock, random: Random) -> Result[(), ()] waits {
-    let (take opened, docs, text) = open_docs(clock, random, stop_the())
-    let mut db = take opened
-    let mut state = 7u64
-    let mut postings = 0u64
-    for batch in 0u64 .. 32 {
-        let mut bodies: List[String] = list.new()
-        for _ in 0u64 .. 128 {
-            let body = draw_prose(mut state)
-            postings += list.len(search.analyze(search.tokenizer(stop_the()), body)) - 1
-            list.push(mut bodies, take body)
-        }
-        let wrote = result.unwrap(store.run(mut db, None, (store.copy_env(docs), take bodies,
-            batch), fn(mut tx, input) -> Result[(), store.Error] {
-            for i in 0u64 .. list.len(input.1) {
-                store.put(mut tx, input.0, input.2 * 128 + i, doc(input.1[i], true))?
-            }
-            Ok(())
-        }))
-        if let Committed(_) = wrote {} else {
-            fail("search size: a batch did not commit")
-        }
-    }
-    project_idle(mut db)
-    let counted = result.unwrap(store.run(mut db, None, store.copy_env(text), fn(mut tx, t) ->
-        Result[u64, store.Error] {
-        search.score_bytes(tx, t)
-    }))
-    let Committed(take done) = take counted else {
-        fail("search size: the count did not commit")
-    }
-    let stored = done.value
-    if stored == 0 || stored * 4 > postings * 16 {
-        fail("search size: posting scores take more than a quarter of the raw 16 bytes per posting")
-    }
-    result.unwrap(store.close(take db))
-    Ok(())
-}
-
 // Commits `rows` at keys from `first` on, then folds the tail into one new
 // generation without merging.
 fn fold_batch(mut db: store.Db, docs: store.Table[u64, Analyzed], first: u64, rows: List[
@@ -1353,10 +1313,10 @@ fn one_term(take term: String, tf: u64, length: u64) -> Analyzed {
     Analyzed(length: length, terms: take terms)
 }
 
-/// bug: a query that opens every generation's headers, postings and scores
-/// even when the heap is full and the generation's ceiling cannot reach its
-/// floor, or a ceiling that stands below a posting it bounds, so a skipped
-/// generation loses a row of the top k.
+/// bug: a query that opens every generation's posting blocks even when the
+/// heap is full and the generation's ceiling cannot reach its floor, or a
+/// ceiling that stands below a posting it bounds, so a skipped generation
+/// loses a row of the top k.
 /// oracle: brute-force BM25 over the rows' own analyses; the low
 /// generations' rows score below every row of the high one by construction.
 @test
@@ -1365,14 +1325,15 @@ fn ceiling_skips_generations(clock: Clock, random: Random) -> Result[(), ()] wai
     let mut db = take opened
     let mut rows: List[Analyzed] = list.new()
     for batch in 0u64 .. 16 {
+        // 200 rows, past BLOCK_UNITS, so the term splits into blocks.
         let mut low: List[Analyzed] = list.new()
-        for i in 0u64 .. 70 {
-            let row = one_term(string.from("zeta"), 1 + (batch + i) % 2, 880 + (batch * 70 + i) %
+        for i in 0u64 .. 200 {
+            let row = one_term(string.from("zeta"), 1 + (batch + i) % 2, 880 + (batch * 200 + i) %
                 41)
             list.push(mut rows, clone(row))
             list.push(mut low, take row)
         }
-        fold_batch(mut db, docs, batch * 70, low)
+        fold_batch(mut db, docs, batch * 200, low)
     }
     let mut high: List[Analyzed] = list.new()
     for i in 0u64 .. 8 {
@@ -1380,7 +1341,7 @@ fn ceiling_skips_generations(clock: Clock, random: Random) -> Result[(), ()] wai
         list.push(mut rows, clone(row))
         list.push(mut high, take row)
     }
-    fold_batch(mut db, docs, 16 * 70, high)
+    fold_batch(mut db, docs, 16 * 200, high)
     let mut query: List[String] = list.new()
     list.push(mut query, string.from("zeta"))
     let ranking = analyzed_ranking(rows, query)
@@ -1402,24 +1363,22 @@ fn ceiling_skips_generations(clock: Clock, random: Random) -> Result[(), ()] wai
         fail("search ceilings: the top five differ from brute-force BM25")
     }
     for at in 0u64 .. 16 {
-        let (headers, postings, scores) = search.block_reads(text, done.reads, ids[at])
-        if headers + postings + scores != 0 {
-            fail(
-                "search ceilings: a generation below the floor read its headers, postings or scores")
+        let (_, blocks) = search.block_reads(text, done.reads, ids[at])
+        if blocks != 0 {
+            fail("search ceilings: a generation below the floor read its posting blocks")
         }
     }
     result.unwrap(store.close(take db))
     Ok(())
 }
 
-/// bug: a filtered query that reads a posting block's scores although no
-/// row of the block is in the filter, or scores a row outside the filter,
-/// in a generation or in the tail.
+/// bug: a filtered query that ranks a row outside the filter, in a
+/// generation or in the tail, or reads a posting block more than once.
 /// oracle: brute-force BM25 over every row (statistics stay whole-corpus),
-/// restricted to the filter's keys; the blocks holding a filtered key are
-/// the keys' distinct 64-key bases, counted by the law.
+/// restricted to the filter's keys; the term's block rows, counted from the
+/// store.
 @test
-fn sparse_filter_skips_scores(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn sparse_filter_ranks_filtered_rows(clock: Clock, random: Random) -> Result[(), ()] waits {
     let (take opened, docs, text) = open_analyzed(clock, random)
     let mut db = take opened
     let mut rows: List[Analyzed] = list.new()
@@ -1451,19 +1410,15 @@ fn sparse_filter_skips_scores(clock: Clock, random: Random) -> Result[(), ()] wa
     let chosen: Inline[u64, 11] = [5u64, 300u64, 301u64, 777u64, 1024u64, 1500u64, 1501u64, 1502u64,
         1999u64, 2047u64, 2049u64]
     let mut bits = std.bitset.new(2052)
-    let mut bases: std.set.Set[u64] = std.set.new()
     for key in chosen {
         std.bitset.set(mut bits, key)
-        if key < 2048 {
-            let _ = std.set.insert(mut bases, key / 64)
-        }
     }
     let mut query: List[String] = list.new()
     list.push(mut query, string.from("zeta"))
-    let mut restricted: List[(u64, f64)] = list.new()
-    for (key, score) in analyzed_ranking(rows, query) {
+    let mut restricted: List[(u64, u64, f64)] = list.new()
+    for (key, passage, score) in analyzed_ranking(rows, query) {
         if std.bitset.get(bits, key) {
-            list.push(mut restricted, (key, score))
+            list.push(mut restricted, (key, passage, score))
         }
     }
     let held: std.bitset.BitSet = clone(bits)
@@ -1481,12 +1436,20 @@ fn sparse_filter_skips_scores(clock: Clock, random: Random) -> Result[(), ()] wa
         fail("search filter: the query did not commit")
     }
     let (hits, ids) = view done.value
+    let counted = result.unwrap(store.run(mut db, None, (store.copy_env(text), ids[0]), fn(mut tx,
+        input) -> Result[(u64, u64), store.Error] {
+        search.term_rows(tx, input.0, input.1, "zeta")
+    }))
+    let Committed(take tallied) = take counted else {
+        fail("search filter: the count did not commit")
+    }
+    let blocks = tallied.value.1
     if !exact(hits, restricted, 20) {
         fail("search filter: hits differ from brute-force BM25 over the filter's rows")
     }
-    let (_, _, scores) = search.block_reads(text, done.reads, ids[0])
-    if scores != std.set.len(bases) {
-        fail("search filter: scores were read for a block with no row in the filter")
+    let (_, read) = search.block_reads(text, done.reads, ids[0])
+    if blocks < 2 || read > blocks {
+        fail("search filter: the query read a posting block twice")
     }
     result.unwrap(store.close(take db))
     Ok(())
@@ -1494,7 +1457,7 @@ fn sparse_filter_skips_scores(clock: Clock, random: Random) -> Result[(), ()] wa
 
 fn singleton_hit(key: u64) -> List[search.Hit[u64]] {
     let mut hits: List[search.Hit[u64]] = list.new()
-    list.push(mut hits, search.Hit(key: key, score: 0.0))
+    list.push(mut hits, search.Hit(key: key, passage: 0, score: 0.0))
     take hits
 }
 
@@ -1768,8 +1731,12 @@ fn hybrid_fuses_exact_vectors_inside_the_lexical_window(clock: Clock, random: Ra
     Ok(())
 }
 
+/// bug: a block decoder that accepts a LEB128 varint past 64 bits in a
+/// block's unit count, posting count or key length, so a corrupt block
+/// scores from wrapped values instead of refusing.
+/// oracle: LEB128 bounds a u64 at ten octets, the tenth at most 1.
 @test
-fn projected_score_varint_refuses_tenth_octet_overflow(clock: Clock, random: Random) -> Result[(),
+fn posting_block_varint_refuses_tenth_octet_overflow(clock: Clock, random: Random) -> Result[(),
     store.Error] waits {
     let (take opened, docs, text) = open_docs(clock, random, list.new())
     let mut db = take opened
@@ -1780,18 +1747,212 @@ fn projected_score_varint_refuses_tenth_octet_overflow(clock: Clock, random: Ran
     if list.len(original) != 1 || original[0].key != 0 {
         fail("projected document must be searchable")
     }
-    for prefix in [b"\x00\x00", b"\xff", b"\xff\x00"] {
+    for prefix in [b"", b"\x01", b"\x01\x01\x00"] {
         for last in [2u8, 3u8, 127u8] {
             let mut packed: Bytes = clone(prefix)
             list.fill(mut packed, 9, 0x80u8)
             list.push(mut packed, last)
             list.push(mut packed, 1u8)
-            search.replace_score_bytes(mut db, text, take packed)?
+            search.replace_packed(mut db, text, "red", take packed)?
             if let Error(MigrationFault) = look_query(db, store.snapshot(db), docs, text, "red", 1,
                 params, Anyone) {} else {
-                fail("query accepted a score varint exceeding 64 bits")
+                fail("query accepted a block varint exceeding 64 bits")
             }
         }
     }
+    Ok(())
+}
+
+type Notes = store.Table[String, Doc]
+
+fn note_terms(_id: String, row: Doc) -> Result[search.Terms, Capacity] {
+    Ok(search.passages(search.tokenizer(stop_the()), body_lines(row.body)))
+}
+
+fn open_notes(clock: Clock, random: Random) -> (store.Db, Notes, search.Text[String, Doc]) waits {
+    let mut db = result.unwrap(store.memory(clock, random,
+        store.writer_opening(Memory, 1074790400u64, store.default_settings())))
+    let mut d = result.unwrap(store.declare(db, Migrate))
+    let doc_codec: std.codec.Codec[Doc] = std.codec.of()
+    let mut decl = result.unwrap(
+        store.declare_table(mut d, "notes", std.codec.key_string(), doc_codec))
+    let text = result.unwrap(
+        search.declare(mut d, mut decl, "body", stop_the(), code.describe(note_terms)))
+    let notes = result.unwrap(store.finish(mut d, take decl))
+    let _ = result.unwrap(store.seal(mut db, take d))
+    (take db, notes, take text)
+}
+
+// Row i's key: i as four hex digits, then 400 drawn hex digits, so keys
+// sort as their rows do, share no long prefix, and a posting block holds
+// about ten of them.
+fn long_key(i: u64) -> String {
+    let digits: Inline[String, 16] = [string.from("0"), string.from("1"), string.from("2"),
+        string.from("3"), string.from("4"), string.from("5"), string.from("6"), string.from("7"),
+        string.from("8"), string.from("9"), string.from("a"), string.from("b"), string.from("c"),
+        string.from("d"), string.from("e"), string.from("f")]
+    let mut key = string.from("")
+    for shift in [12u64, 8u64, 4u64, 0u64] {
+        string.push(mut key, digits[(i >> shift) & 15])
+    }
+    let mut state = i + 1
+    for _ in 0u64 .. 400 {
+        string.push(mut key, digits[draw(mut state) % 16])
+    }
+    take key
+}
+
+// Commits the steps over long keys: Some(body) puts row i, None deletes it.
+fn write_notes(mut db: store.Db, notes: Notes, take steps: List[(u64, Option[String])]) waits {
+    let wrote = result.unwrap(store.run(mut db, None, (store.copy_env(notes), take steps), fn(
+        mut tx, input) -> Result[(), store.Error] {
+        for (i, body) in input.1 {
+            match body {
+                Some(text) => store.put(mut tx, input.0, long_key(i), doc(text, true))?,
+                None => {
+                    let _ = store.delete(mut tx, input.0, long_key(i))?
+                },
+            }
+        }
+        Ok(())
+    }))
+    if let Committed(_) = wrote {} else {
+        fail("search crossings: a write did not commit")
+    }
+}
+
+// Checks O2 and the queries' top k against the model's brute force, keys
+// mapped to their long keys; returns the live generations' ids.
+fn check_notes(mut db: store.Db, text: search.Text[String, Doc], model: List[Option[String]]) ->
+    List[u32] waits {
+    let queries: Inline[String, 5] = [string.from("red"), string.from("shrink"), string.from(
+        "solo7 red"), string.from("shrink solo299 red"), string.from("solo650")]
+    let mut ids: List[u32] = list.new()
+    for q in queries {
+        let ranking = model_ranking(model, q)
+        for k in [1u64, 13u64, 400u64] {
+            let q_text: String = clone(q)
+            let ran = result.unwrap(store.run(mut db, None, (store.copy_env(text), take q_text, k),
+                fn(mut tx, input) -> Result[(List[search.Hit[String]], List[u32]), store.Error] {
+                search.check_integrity(tx, input.0)?
+                let hits = search.query(tx, input.0, input.1, input.2, search.defaults(), scoped fn(
+                    _id: String) -> bool {
+                    true
+                })?
+                Ok((take hits, search.generation_ids(tx, input.0)?))
+            }))
+            let Committed(take done) = take ran else {
+                fail("search crossings: a query did not commit")
+            }
+            let (hits, held) = view done.value
+            let want = if k < list.len(ranking) {
+                k
+            } else {
+                list.len(ranking)
+            }
+            if list.len(hits) != want {
+                fail("search crossings: the top k differs in length from brute-force BM25")
+            }
+            for i in 0u64 .. want {
+                if hits[i].key != long_key(ranking[i].0) || hits[i].passage != ranking[i].1 ||
+                    float.to_bits64(hits[i].score) != float.to_bits64(ranking[i].2) {
+                    fail("search crossings: the top k differs from brute-force BM25")
+                }
+            }
+            ids = clone(held)
+        }
+    }
+    take ids
+}
+
+fn note_rows(mut db: store.Db, text: search.Text[String, Doc], g: u32, term: String) -> (u64,
+    u64) waits {
+    let ran = result.unwrap(store.run(mut db, None, (store.copy_env(text), g, string.from(term)),
+        fn(mut tx, input) -> Result[(u64, u64), store.Error] {
+        search.term_rows(tx, input.0, input.1, input.2)
+    }))
+    let Committed(take done) = take ran else {
+        fail("search crossings: a count did not commit")
+    }
+    done.value
+}
+
+/// bug: a term that stays inline past one block's caps, a split whose open
+/// block loses or repeats postings when a fold page re-keys it, a TermMeta
+/// past its page that keeps every fence, a merge that leaves a term split
+/// though one block holds it, or a term of one row that writes a `blocks`
+/// row, ranks differently from brute-force BM25 or fails O2's recompute.
+/// oracle: brute-force BM25 over the model rows and O2's fresh fold; the
+/// write script: 300 long keys hold `red` and `shrink` (thirty blocks of
+/// about ten keys, past the nine fences a TermMeta page holds), each `soloI`
+/// is one row's, and the deletes leave `shrink` two rows.
+@test
+fn inline_split_crossings(clock: Clock, random: Random) -> Result[(), ()] waits {
+    let (take opened, notes, text) = open_notes(clock, random)
+    let mut db = take opened
+    let mut model: List[Option[String]] = list.new()
+    for _ in 0u64 .. 700 {
+        list.push(mut model, None)
+    }
+    let mut steps: List[(u64, Option[String])] = list.new()
+    for i in 0u64 .. 300 {
+        let mut body = string.from("red shrink\nsolo")
+        string.push_u64(mut body, i)
+        if i % 3 == 0 {
+            string.push(mut body, " red")
+        }
+        list.push(mut steps, (i, Some(clone(body))))
+        model[i] = Some(take body)
+    }
+    write_notes(mut db, notes, take steps)
+    // One row a page, so `red` and `shrink` grow inline, then split, in one
+    // generation.
+    loop {
+        match store.project_fold_step(mut db, "body", store.Limits(rows: 1, byte_limit: 1048576)) {
+            Ok(Idle) => break,
+            Ok(_) => {},
+            Error(_) => fail("search crossings: a fold step failed"),
+        }
+    }
+    let first = check_notes(mut db, text, model)
+    if list.len(first) != 1 {
+        fail("search crossings: the first fold left other than one generation")
+    }
+    let (fences, blocks) = note_rows(mut db, text, first[0], "red")
+    if blocks < 20 || fences == 0 || fences >= blocks {
+        fail("search crossings: red did not split into coarsened fences")
+    }
+    for i in 0u64 .. 300 {
+        let mut solo = string.from("solo")
+        string.push_u64(mut solo, i)
+        if note_rows(mut db, text, first[0], solo) != (0u64, 0u64) {
+            fail("search crossings: a term of one row owns more than its TermMeta row")
+        }
+    }
+    let mut more: List[(u64, Option[String])] = list.new()
+    for i in 0u64 .. 298 {
+        list.push(mut more, (i, None))
+        model[i] = None
+    }
+    for i in 300u64 .. 700 {
+        let mut body = string.from("red\nsolo")
+        string.push_u64(mut body, i)
+        list.push(mut more, (i, Some(clone(body))))
+        model[i] = Some(take body)
+    }
+    write_notes(mut db, notes, take more)
+    project_idle(mut db)
+    let last = check_notes(mut db, text, model)
+    if list.len(last) != 1 || last[0] == first[0] {
+        fail("search crossings: the second fold did not merge into one generation")
+    }
+    if note_rows(mut db, text, last[0], "shrink") != (0u64, 0u64) {
+        fail("search crossings: a merge left shrink split though one block holds it")
+    }
+    let (_, red_blocks) = note_rows(mut db, text, last[0], "red")
+    if red_blocks < 20 {
+        fail("search crossings: red did not stay split")
+    }
+    result.unwrap(store.close(take db))
     Ok(())
 }

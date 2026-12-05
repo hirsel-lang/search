@@ -6,8 +6,9 @@ Hirsel 0.4.4 or later supplies `std@1` and `store@1`.
 `hirsel.ai/search@1/search` ranks the rows of a `store` table by BM25. This is form B
 of a search index (STORE-SPEC §1.2 "Search form B"): a store aggregate of
 statistics on the table, and a store projector that folds the table's rows
-into generations of block postings, which a query reads document at a time
-with block-max bounds.
+into generations of packed posting blocks, which a query reads passage at a
+time with block-max bounds. A row is one or more passages; a hit is one
+passage of one row.
 
 ## Declaring
 
@@ -29,18 +30,78 @@ fn body_terms(_id: u64, doc: Doc) -> Result[search.Terms, Capacity] {
 }
 ```
 
+`search.analyze` makes the whole text one passage, ordinal 0.
+`search.passages(analyzer, texts)` takes `(ordinal, text)` pairs in
+increasing ordinal (a text whose ordinal does not increase joins the
+passage before it) and makes each one a passage; ordinals may leave gaps,
+such as a line number or a section id. `search.counted(spans, terms)` builds
+the analysis of a row its caller counted itself, and answers `None` for an
+analysis no tokenizer could produce. `search.Term` is opaque, so these are
+the only ways to make `Terms`. `search.postings(terms)` counts the postings
+a row's analysis writes, one per distinct term per passage that holds it.
+
 Its analyzer must use the same `stop_words` that `declare` receives, because
 `query` tokenizes query text with them.
 
 `declare` puts these records on the table:
 
-- `name.stats`, an aggregate with one group for the corpus and one per
-  term. The corpus group counts the rows and sums their token counts; a
-  term's group counts the rows that hold it, its document frequency. It
-  changes in the same transaction as the row. The store records the
-  revision of `terms`, so a changed analyzer, row codec or default rebuilds
-  it at the next `Migrate`.
-- `name`, a projector over the table, with `name.mentions` recording each generation's row analyses and delete masks. Its Store posting index `name.postings` groups member keys by generation and term. For integer keys it packs up to 64 keys under one base. `name.headers` stores the last key, count and scoring frontier at each base. `name.ceilings` stores, per generation and term, the Pareto frontier of its blocks' frontiers: the few (tf, least token count) pairs that no other pair beats on both. `name.scores` stores each member's term frequency and token count in key order, one bitpacked entry per block (about 1.7 bytes a posting on prose, against 16 for raw words). A query reads the header before deciding whether it needs that block's keys and scores.
+- `name.stats`, an aggregate with a corpus group, a passages group and one
+  group per term, each a plain count sum. The corpus group sums the rows'
+  tokens, the passages group their passages (`N`), and a term's group the
+  passages that hold it, its document frequency. It changes in the same
+  transaction as the row. The store records the revision of `terms`, so a
+  changed analyzer, row codec or default rebuilds it at the next `Migrate`.
+- `name`, a projector over the table, with three plain Store tables:
+  `name.terms`, one TermMeta row per generation and term; `name.blocks`,
+  the posting blocks of the terms too large to hold inline, keyed by
+  generation, term, and the block's last key and passage; and
+  `name.mentions`, each generation's packed row analyses and delete masks.
+
+An index written by an earlier version of this package is not read: its
+tables are undeclared, so declare the projector under a new name (or drop
+the old records) and let it rebuild.
+
+### Posting blocks
+
+A term's postings in a generation are in (key, passage) order, packed in
+blocks of at most 128 keys and 1,024 postings whose encoded value fits a
+4,096-byte leaf page (a block of one posting may exceed it). A block holds:
+LEB128 counts of its keys and postings; each key as the bytes it shares
+with the previous key, its remaining bytes and its posting count; then
+three bitpacked columns, each a width byte, a LEB128 base and the values
+less the base at that width. The columns are the passage (the ordinal where
+a posting opens its key, else its gap past the previous passage less one),
+the term frequency less one, and the passage's token count.
+
+A TermMeta row fits one 4,096-byte page. A term whose postings fit one
+block holds that block inline with its frontier: the few (tf, least token
+count) pairs, at most eight, such that every posting has a tf at most some
+pair's and a token count at least its. A term of one row therefore owns
+exactly one row. A larger term is split: its blocks go to `name.blocks`, and
+its TermMeta holds fences in posting order, each the last key and passage
+of a run of blocks, how many blocks the run holds and their frontier. When
+the fences outgrow the page, the neighbors covering the fewest blocks merge,
+their frontiers bounded together. A fold that grows a term past one block
+moves it from inline to split in the same transaction; a merge, which
+writes a fresh generation, writes a term that one block holds inline.
+
+### Mentions
+
+A mention is a mask over older generations or a row's packed analysis:
+LEB128 passage count; each passage's ordinal (the first absolute, then the
+gap past the previous one less one) and token count; LEB128 term count; each
+term's UTF-8 length and bytes, its passage count, and per passage the
+ordinal, coded as the passages', and tf less one.
+
+### Generations
+
+The projector folds any tail into a new generation and merges the oldest
+generation whose rows are at most once the rows of all newer ones
+(`store.Cadence(tail: 1, ratio: 1)`). At rest, each generation then holds
+more rows than every newer one together, so `G` live generations hold at
+least `2^G - 1` folded rows: `G <= floor(log2(R + 1))` for `R` folded rows,
+or one. Store's maintenance enforces it; a step can leave a due merge
+pending until the next.
 
 The application or the runner's head steps the projector with
 `store.project_step(mut db, name, limits)` (STORE-SPEC §1.14 "Driving").
@@ -76,10 +137,13 @@ Postings store term frequency. They omit positions.
 
 Call `search.query(tx, s, text, k, params, allows)` with a `store.Tx` from
 `store.run` or `store.look`, so entry and query bodies can call it. It needs
-no `waits`. Only allowed rows rank. To filter on the row's value, fetch the row in `allows` through the
+no `waits`. A `search.Hit` is a row's `key`, the `passage` ordinal and its
+`score`; a row may place several passages. Only allowed rows rank. To filter on the row's value, fetch the row in `allows` through the
 same `tx`. `allows` is asked only for rows that would enter the top `k`, so
 it may be asked fewer times than there are matches. The query returns at
-most `k` hits, best first. Missing query terms
+most `k` hits, best first. `allows` answers for a key, so all its passages
+share the answer; `search.query_groups` and `search.query_rarest` ask
+`qualify(key, passage)` for each passage. Missing query terms
 contribute nothing, and repeated query terms score once.
 
 `search.query_filtered(tx, s, text, k, params, filter, ordinal, allows)` ranks
@@ -87,8 +151,7 @@ only the rows a `search.Filter` holds: `Every` row, or `Only(bits)`, the rows
 whose `ordinal(key)` is a set bit, as `hirsel.ai/vector@1`'s prefilter. An ordinal at or
 past the bitset's length is not in the filter. Statistics stay those of the
 whole corpus. A row outside the filter is never scored or passed to `allows`,
-and a posting block with no row in the filter is passed after its keys are
-read, without reading its scores.
+though a posting block is read whole, keys and scores together.
 
 Each term contributes
 
@@ -97,13 +160,15 @@ log(1 + (N - df + 0.5) / (df + 0.5)) *
 tf * (k1 + 1) / (tf + k1 * (1 - b + b * dl / avgdl))
 ```
 
-`N`, `df` and `avgdl` come from every row the transaction sees, rows with no
-terms included. Eligibility changes which rows can rank. It does not change
+`N` is the passages and `avgdl` their mean token count, `df` the passages
+holding the term, and `dl` and `tf` the passage's, all over every row the
+transaction sees, passages with no terms included. Eligibility changes which rows can rank. It does not change
 their scores. Defaults are `k1 = 1.2` and `b = 0.75`. The `bm25` constructor
 accepts finite `k1 >= 0` and `0 <= b <= 1`.
 
 Equal scores rank in increasing primary key order, the order of the table's
-key codec bytes. One store state therefore gives one result.
+key codec bytes, then in increasing passage. One store state therefore gives
+one result.
 
 While the statistics build, a query answers `NotReady` with their name.
 Before the projector first publishes, a query scores every row.
@@ -115,23 +180,6 @@ order. The caller's predicate still verifies each candidate that can rank.
 
 `search.rank(texts, text, params)` ranks a list of strings without a store. A hit's
 key is the string's position.
-
-## Scanning without postings
-
-`search.declare_scan(mut d, mut t, name, stop_words, terms)` declares only
-the `name.stats` aggregate, as `declare` does, with no projector and no
-derived tables. It returns a `search.Scan[K, V]`.
-
-`search.query_scan(tx, s, text, k, params, low, high, qualify)` reads the
-table's rows from `low` to `high` (`store.Bound`s) in key order and asks
-`qualify(key, value)` about every one of them before analyzing it. Unlike
-`query`'s `allows`, which is asked only for rows that would enter the top
-`k`, `qualify` decides which rows are analyzed at all. An `Excluded` row is
-not analyzed or scored, and a `Group` keeps only its best row, as in
-`query_groups`. The kept rows are scored as `query` scores them, with `N`,
-`df` and the mean length of every row the transaction sees, inside the range
-or not. Equal scores rank in increasing primary key order. The cost is one
-`qualify` call per row in the range and one analysis per kept row.
 
 ## Fuzzy and hybrid queries
 
@@ -188,27 +236,28 @@ A write analyzes the old and the new row and changes the groups of the
 terms that differ. The corpus group is one row, so every insert, delete and change of
 a token count rewrites it, and the store's one writer serializes those
 writes. A projector step folds a page of changed rows into a generation,
-recording each row's membership and appending its scores at the block base.
-A merge writes the newest mention of each key into one generation.
+recording each row's mention and appending its postings to each term's
+inline block or open last block, which it rewrites. A merge writes the
+newest mention of each key into one generation.
 
 A query reads one group per distinct query term and scores the tail's rows.
-Then it reads each live generation's ceiling row for each query term, and
+Then it reads each live generation's TermMeta row for each query term, and
 takes the generation's ceiling: per term the greatest contribution over its
-frontier, raised by 2^-48 to cover the rounding between a frontier pair and
+inline frontier or its fences' frontiers, raised by 2^-48 to cover the rounding between a frontier pair and
 the pairs it dominates, summed in query order. It visits the generations by
 ceiling, highest first, so the `k`-th score rises early; once the heap is
 full, a generation whose ceiling is below the `k`-th score, and every one
-after it, is passed without reading its headers, postings or scores. In each
+after it, is passed without reading its blocks. In each
 generation it visits, it reads the query terms'
-postings in windows, each ending at the least last key of the blocks the
-terms stand in (block-max, as Lucene's MaxScoreBulkScorer reads it). A
+postings in windows, each ending at the least last key and passage of the
+fences the terms stand in (block-max, as Lucene's MaxScoreBulkScorer reads it). A
 window whose blocks' bounds, summed in query order, cannot reach the `k`-th
-score is passed without reading a posting. Otherwise the terms split as
+score is passed without reading a block. Otherwise the terms split as
 MaxScore splits them: those whose bounds together cannot place a row are
 read only at rows the others hold, and only when the row can still enter.
 Bounds are exact: a block's bound is the greatest contribution over its
 frontier of term frequencies and least token counts, and a bound equal to
-the `k`-th score prunes only rows whose keys rank after its key, so pruning
+the `k`-th score prunes only passages that rank after its key and passage, so pruning
 never drops a row that form A would rank. A row that would enter the top
 `k` is checked against the tail's keys and every newer generation's
 mentions before `allows`.
@@ -224,36 +273,52 @@ Each query scores every row in the unprojected tail. Projector steps move those 
 - `filtered_top_k` checks every eligibility mask for the six-row fixture and
   every limit from zero to seven against the Python ranking.
 - `bm25_histories` runs seeded histories of puts, overwrites with the same
-  body, deletes of present and absent rows, rebuilds and build steps. Each
-  query runs inside the writing transaction or through a look after it, and
-  must equal the model's brute force: every present row tokenized and scored
-  with arithmetic written in the test, sorted by score and then key, and cut
-  at `k`. The law fails if no query had a tie across the `k` boundary, none
-  met a build, or no row had zero terms.
+  body, deletes of present and absent rows, rebuilds and build steps over
+  rows of one or more lines, each line a passage. Each query runs inside the
+  writing transaction or through a look after it, and must equal the
+  model's brute force: every present row's lines tokenized and scored with
+  arithmetic written in the test over passages, sorted by score, key and
+  passage, and cut at `k`, with the same keys, passages and score bits. The
+  law fails if no query had a tie across the `k` boundary, none met a build,
+  or no row had zero terms.
 - `snippet_best_window`, `snippet_multibyte`, `snippet_no_match` and
   `snippet_stop_words` check hand-counted snippets: a later window with more
   distinct terms beats an earlier match, scalars rather than bytes bound the
   window across Greek and emoji, an unmatched document gives its head with
   `…`, and stop words never count toward the window.
-- `block_max_differential` runs seeded histories over 2,400 rows with a
-  skewed vocabulary, so a term spans several blocks, with projector steps
-  that stop mid-pass and mid-merge, rebuilds, filters and `k` from 0 to 129.
-  Each query, inside the writing transaction or through a look, must equal
-  the same brute-force ranking exactly. Each round also runs `query_scan`
-  over a drawn range with `Included`, `Excluded` and unbounded ends and must
-  equal that ranking cut to the range. The law fails if no scan's range cut
-  the ranking.
+- `block_max_differential` runs seeded histories over 2,400 multi-line rows
+  with a skewed vocabulary, so a term spans several blocks, with projector
+  pages of 1 to 300 rows that stop mid-pass and mid-merge, replayed pages
+  (an open merge's output again from its start, and every mentioned row
+  folded again), rebuilds, filters and `k` from 0 to 129. Each query, inside
+  the writing transaction or through a look, must equal the same
+  brute-force ranking exactly. At each idle,
+  `check_integrity` recomputes the index (O2): every generation's TermMeta
+  rows and blocks decode, within the page caps, fence counts and frontiers,
+  to exactly its mentions' postings; each key's newest mention is its row's
+  fresh analysis; the live postings are a fresh fold's, as many as
+  `search.postings` counts for the rows; and the statistics'
+  sums are the live passages, tokens and each term's postings. The live
+  generations must also meet the cadence's bound. The law fails if no
+  history published, merged, rebuilt, tied two passages of a row, reached
+  idle, or replayed a merge and a generation.
+- `inline_split_crossings` folds 300 rows under 404-byte keys a page at a
+  time, so `red` and `shrink` grow inline, split, and coarsen past the
+  fences a TermMeta page holds, and each `soloI`, a term of one row, owns
+  exactly its TermMeta row. Deleting all but two `shrink` rows and merging
+  must leave `shrink` inline again. Each stage must pass `check_integrity`
+  and equal brute-force BM25.
 - `packed_scores_rank_parity` projects 150 rows that carry their own
   analyses, with term frequencies 1 to 10^6, token counts 1 to 10^9, ties
   and a partial last block for every term, and checks each query against a
   brute-force BM25 over those analyses, scores and key order exactly.
-- `ceiling_skips_generations` folds sixteen low-scoring generations and
-  then one high-scoring generation, and requires the top five to equal
-  brute-force BM25 with zero header, posting and score reads in the
-  sixteen low generations.
-- `sparse_filter_skips_scores` filters 2,048 projected rows and four tail
-  rows to 0.5% of their keys, requires the hits to equal brute-force BM25
-  over the filter's rows, and counts exactly one score read per 64-key
-  block holding a filtered key.
-- `packed_scores_size` projects 4,096 prose rows and requires `name.scores`
-  to take at most a quarter of the raw layout's 16 bytes per posting.
+- `ceiling_skips_generations` folds sixteen low-scoring generations of
+  split terms and then one high-scoring generation, and requires the top
+  five to equal brute-force BM25 with no block read in the sixteen low
+  generations.
+- `sparse_filter_ranks_filtered_rows` filters 2,048 projected rows and four
+  tail rows to 0.5% of their keys, requires the hits to equal brute-force
+  BM25 over the filter's rows, and reads each block at most once.
+- `posting_block_varint_refuses_tenth_octet_overflow` corrupts a block's
+  unit count, posting count and key length with a varint past 64 bits, and
+  requires the query to refuse it.

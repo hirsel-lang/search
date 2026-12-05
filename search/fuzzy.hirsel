@@ -138,19 +138,19 @@ fn expand_token(tx: store.Tx, stats: store.Aggregate[Term], token: String, edits
     }
     let prefix = string.slice(token, 0, start)
     let upper: store.Bound[Term] = match after_prefix(token, start) {
-        Some(take end) => Excluded(Posting(take end, 0, 0)),
+        Some(take end) => Excluded(Posting(take end, list.new())),
         None => Unbounded,
     }
     let mut lower = string.from(prefix)
     loop {
-        let mut terms = store.group_range(tx, stats, Included(Posting(take lower, 0, 0)),
+        let mut terms = store.group_range(tx, stats, Included(Posting(take lower, list.new())),
             clone(upper)) ?=> |e| Store(e)
         loop {
             let Some((take group, totals)) = store.next_group(mut terms) ?=> |e| Store(e) else {
                 return Ok(())
             }
-            let Posting(take term, _, _) = take group else {
-                fail("search: a posting range returned a corpus group")
+            let Posting(take term, _) = take group else {
+                fail("search: a posting range returned a corpus or passage group")
             }
             match fuzzy_match(needle, term, start, edits) {
                 SkipPrefix(end) => {
@@ -174,7 +174,7 @@ fn expand_token(tx: store.Tx, stats: store.Aggregate[Term], token: String, edits
                     }
                     map.insert(mut indices, clone(term), slot)
                     list.push(mut expansions,
-                        Expansion(term: take term, distance: distance, df: totals.count))
+                        Expansion(term: take term, distance: distance, df: totals.sum))
                 },
                 Outside => {},
             }
@@ -202,8 +202,7 @@ pub fn query_fuzzy[K, V](tx: store.Tx, s: Text[K, V], text: String, k: u64, max_
     if k == 0 {
         return Ok(take hits)
     }
-    let corpus = store.totals(tx, s.stats, Corpus) ?=> |e| Store(e)
-    if corpus.sum == 0 {
+    let Some((documents, mean)) = corpus_of(tx, s.stats) ?=> |e| Store(e) else {
         return Ok(take hits)
     }
     let mut indices: Map[String, u64] = map.new()
@@ -215,34 +214,34 @@ pub fn query_fuzzy[K, V](tx: store.Tx, s: Text[K, V], text: String, k: u64, max_
                 mut expansions)?
         }
     }
-    let tokens: f64 = float.from_int(corpus.sum)
-    let n: f64 = float.from_int(corpus.count)
     let mut asked: std.set.Set[Bytes] = std.set.new()
     for distance in 0u64 .. max_edits + 1 {
         let mut terms: List[Weighted] = list.new()
         for expansion in expansions {
             if expansion.distance == distance {
                 list.push(mut terms, Weighted(term: clone(expansion.term),
-                    weight: inverse_frequency(corpus.count, expansion.df)))
+                    weight: inverse_frequency(documents, expansion.df)))
             }
         }
         if list.len(terms) == 0 {
             continue
         }
-        let scoring = Scoring(terms: take terms, params: params, mean: tokens / n)
+        let scoring = Scoring(terms: take terms, params: params, mean: mean)
         let found = query_ranked(tx, s, k - list.len(hits), scoring, Every, scoped fn(_key: K) ->
             u64 {
             0
-        }, scoped fn(key: K) -> Result[Membership, store.Error] {
-            if std.set.insert(mut asked, key_bytes(s.derived.primary, key)) && allows(key) {
+        }, scoped fn(key: K, passage: u64) -> Result[Membership, store.Error] {
+            if std.set.insert(mut asked, identity(key_bytes(s.derived.primary, key), passage)) &&
+                allows(key) {
                 Ok(Individual)
             } else {
                 Ok(Excluded)
             }
         }) ?=> |e| Store(e)
         let tier: f64 = float.from_int(max_edits - distance)
-        for take Hit(key: take key, score: score) in take found {
-            list.push(mut hits, Hit(key: take key, score: tier + 0.5 * (score / (1.0 + score))))
+        for take Hit(key: take key, passage: passage, score: score) in take found {
+            list.push(mut hits, Hit(key: take key, passage: passage, score: tier + 0.5 * (score /
+                (1.0 + score))))
         }
         if list.len(hits) == k {
             break

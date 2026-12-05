@@ -1,18 +1,31 @@
 pub type RrfError = InvalidWeight | Overflow
 
-fn by_key_then_contribution[K](a: RankedHit[K], b: RankedHit[K]) -> Order {
+fn by_position_then_contribution[K](a: RankedHit[K], b: RankedHit[K]) -> Order {
     let order = list.compare_bytes(a.raw, b.raw)
-    if order == Equal {
-        float.total_order(a.hit.score, b.hit.score)
-    } else {
+    if order != Equal {
         order
+    } else if a.hit.passage != b.hit.passage {
+        compare_u64(a.hit.passage, b.hit.passage)
+    } else {
+        float.total_order(a.hit.score, b.hit.score)
     }
 }
 
+// A hit's identity in a fusion: its key bytes, then its passage as eight
+// big-endian bytes.
+fn identity(raw: Bytes, passage: u64) -> Bytes {
+    let mut out: Bytes = clone(raw)
+    for i in 0u64 .. 8 {
+        list.push(mut out, int.truncate(passage >> (56 - 8 * i)))
+    }
+    take out
+}
+
 /// Reciprocal rank fusion, best first. Each list contributes its nonnegative
-/// finite weight divided by the rank constant plus the one-based rank. A key
-/// contributes at most once per list, at its first rank. Equal fused scores
-/// rank in the supplied key codec's order. Overflow refuses ranks whose
+/// finite weight divided by the rank constant plus the one-based rank. A hit
+/// is its key and passage, and contributes at most once per list, at its
+/// first rank. Equal fused scores rank in the supplied key codec's order,
+/// then by passage. Overflow refuses ranks whose
 /// denominator exceeds u64 or fused scores outside the finite f64 range.
 pub fn rrf[K](primary: std.codec.Key[K], take lists: List[(List[Hit[K]], f64)],
     rank_constant: u64) -> Result[List[Hit[K]], RrfError] {
@@ -23,27 +36,27 @@ pub fn rrf[K](primary: std.codec.Key[K], take lists: List[(List[Hit[K]], f64)],
         }
         let mut position = 0u64
         let mut seen: std.set.Set[Bytes] = std.set.new()
-        for take Hit(key: take key, ..) in take hits {
+        for take Hit(key: take key, passage: passage, ..) in take hits {
             position += 1
             let raw = key_bytes(primary, key)
-            if std.set.insert(mut seen, clone(raw)) {
+            if std.set.insert(mut seen, identity(raw, passage)) {
                 let Some(denominator) = int.checked_add(rank_constant, position) else {
                     return Error(Overflow)
                 }
                 let divisor: f64 = float.from_int(denominator)
                 let part = (weight + 0.0) / divisor
-                list.push(mut parts, RankedHit(raw: take raw, hit: Hit(key: take key, score: part),
-                    member: Individual))
+                list.push(mut parts, RankedHit(raw: take raw,
+                    hit: Hit(key: take key, passage: passage, score: part), member: Individual))
             }
         }
     }
-    // Sort contributions within each key before adding them. The addition
+    // Sort contributions within each hit before adding them. The addition
     // order must be independent of the order of the input lists.
-    std.list.sort(mut parts, by_key_then_contribution)
+    std.list.sort(mut parts, by_position_then_contribution)
     let mut fused: List[RankedHit[K]] = list.new()
     for take part in take parts {
         let n = list.len(fused)
-        if n != 0 && fused[n - 1].raw == part.raw {
+        if n != 0 && fused[n - 1].raw == part.raw && fused[n - 1].hit.passage == part.hit.passage {
             let score = fused[n - 1].hit.score + part.hit.score
             if !std.float.is_finite(score) {
                 return Error(Overflow)
@@ -61,6 +74,7 @@ pub type HybridError = Vector(vector.Error) | Fusion(RrfError)
 type VectorRank[K] {
     key: K,
     raw: Bytes,
+    passage: u64,
     score: i64
 }
 
@@ -70,13 +84,20 @@ fn by_vector_rank[K](a: VectorRank[K], b: VectorRank[K]) -> Order {
     } else if a.score < b.score {
         Greater
     } else {
-        list.compare_bytes(a.raw, b.raw)
+        let order = list.compare_bytes(a.raw, b.raw)
+        if order != Equal {
+            order
+        } else {
+            compare_u64(a.passage, b.passage)
+        }
     }
 }
 
 /// Fuse the supplied BM25 ranking with an exact vector ranking of its first
 /// `window` hits. Read the candidate rows from `tx` in a single batch. A
-/// candidate absent from the transaction contributes only its BM25 rank.
+/// candidate absent from the transaction contributes only its BM25 rank. A
+/// passage's vector is its row's, so the passages of one row tie in the
+/// vector ranking and rank there by passage.
 /// The weights are in lexical, vector order.
 pub fn hybrid_rrf[K, V](tx: store.Tx, s: Text[K, V], take lexical: List[Hit[K]], q: List[i8],
     window: u64, metric: vector.Metric, extract: StaticFn[fn(K, V) -> Result[List[i8], Capacity]],
@@ -98,6 +119,7 @@ pub fn hybrid_rrf[K, V](tx: store.Tx, s: Text[K, V], take lexical: List[Hit[K]],
         let rows = store.fetch_many(tx, s.docs, keys) ?=> |e| Vector(Store(e))
         let mut i = 0u64
         for take key in take keys {
+            let passage = lexical[i].passage
             if let Some(row) = view rows[i] {
                 let code = (code.callable(extract))(key, row) ?=> |c| Vector(
                     Store(Full(Allocation(c))))
@@ -105,16 +127,16 @@ pub fn hybrid_rrf[K, V](tx: store.Tx, s: Text[K, V], take lexical: List[Hit[K]],
                     return Error(Vector(Dimensions(list.len(q), list.len(code))))
                 }
                 let raw = key_bytes(primary, key)
-                list.push(mut ranked_vectors,
-                    VectorRank(key: take key, raw: take raw, score: vector.score(metric, q, code)))
+                list.push(mut ranked_vectors, VectorRank(key: take key, raw: take raw,
+                    passage: passage, score: vector.score(metric, q, code)))
             }
             i += 1
         }
     }
     std.list.sort(mut ranked_vectors, by_vector_rank)
     let mut vectors: List[Hit[K]] = list.with_capacity(list.len(ranked_vectors))
-    for take VectorRank(key: take key, ..) in take ranked_vectors {
-        list.push(mut vectors, Hit(key: take key, score: 0.0))
+    for take VectorRank(key: take key, passage: passage, ..) in take ranked_vectors {
+        list.push(mut vectors, Hit(key: take key, passage: passage, score: 0.0))
     }
     let mut lists: List[(List[Hit[K]], f64)] = list.new()
     list.push(mut lists, (take lexical, weights.0))

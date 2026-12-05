@@ -1,61 +1,77 @@
 // Search form B (OPTIMAL-STORE-ENDSTATE §III.3, Store 2.4): BM25 read
-// document at a time with block-max bounds over a store table. Corpus and
-// term statistics are one aggregate on the table, written in the row's own
-// transaction. Postings live in a projector's immutable generations, in
-// Store posting blocks per term with exact score bounds; a query reads each
-// generation in block-max windows with a MaxScore split, masks every key a
-// newer generation or the exact tail mentions, and scores the tail's rows
-// from the rows themselves.
+// passage at a time with block-max bounds over a store table. Corpus,
+// passage and term statistics are one aggregate on the table, written in the
+// row's own transaction. Postings live in a projector's immutable
+// generations: per term, packed posting blocks in (key, passage) order and
+// one TermMeta row whose inline fences bound the blocks' scores. A query
+// reads each generation in block-max windows with a MaxScore split, masks
+// every key a newer generation or the exact tail mentions, and scores the
+// tail's rows from the rows themselves.
 // A query is a plain function of a store.Tx.
-/// One part of a row's analysis. `Corpus` puts the row in the corpus with
-/// its token count; `Posting` is one distinct term with its frequency in
-/// the row and the row's token count.
-pub type Term: shareable + send = Corpus | Posting(String, u64, u64)
+/// One part of a row's analysis, built only by `analyze` and `passages`.
+/// `Corpus` stands for the row's tokens, `Passages` for its passages, each an
+/// ordinal and a token count, and `Posting` for one distinct term with the
+/// ordinal and term frequency of each passage that holds it.
+pub opaque type Term: shareable + send =
+    Corpus
+    | Passages(List[(u64, u64)])
+    | Posting(String, List[(u64, u64)])
 
-/// A row's analysis: one `(Corpus, length)` part, then one
-/// `(Posting(term, tf, length), 1)` part per distinct term.
+/// A row's analysis: `(Corpus, tokens)`, `(Passages(..), passages)`, then
+/// `(Posting(term, ..), passages holding term)` for each distinct term. The
+/// statistics aggregate sums each group's values over the rows.
 pub type Terms = List[(Term, u64)]
 
-// One term's ceiling in one generation: the Pareto frontier of its blocks'
-// frontiers, in increasing tf and increasing length, so no pair holds both a
-// tf at most another's and a length at least its. Every posting of the term
-// in the generation has a tf at most some pair's and a length at least it.
-type Ceiling: codec + send {
-    frontier: List[(u64, u64)]
+// A row as a generation holds it: its passages, each (ordinal, tokens) in
+// increasing ordinal, and per distinct term the (ordinal, tf) of each passage
+// that holds it, in increasing ordinal.
+type Analysis {
+    passages: List[(u64, u64)],
+    terms: List[(String, List[(u64, u64)])]
 }
 
-// A row as a generation holds it: its token count and its distinct terms
-// with their frequencies, or a mask over every older generation's row.
-type Mention: codec + send = Present(u64, List[(String, u64)]) | Masked
+// A row's analysis packed as README "Mentions" lays out, or a mask over
+// every older generation's row.
+type Mention: codec + send = Present(Bytes) | Masked
 
-// The header of one posting block of a term in a
-// generation, in key order: its last key bytes, its size, and per distinct
-// tf the least length of a posting with it, from which a query bounds the
-// block exactly.
-type Block: codec + send {
+// The blocks of one term in one generation from the previous fence's end
+// through `last` and `passage`, the last block's last posting: how many there
+// are, and pairs (tf, least length) such that every posting of those blocks
+// has a tf at most some pair's and a length at least its.
+type Fence: codec + send {
     last: Bytes,
-    count: u64,
+    passage: u64,
+    blocks: u64,
     frontier: List[(u64, u64)]
 }
 
-// One posting block's (tf, length) pairs in key order, frame-of-reference
-// bitpacked after Kosha's bitpack.rs. The posting index gives the block's
-// posting count, at most BLOCK_POSTINGS, so it is not stored. Either
-//   b_tf: u8, b_len: u8 (each 0 to 64), base: varint, then one little-endian
-//   bitstream of every tf - 1 at b_tf bits followed by every length - base
-//   at b_len bits, where base is the block's least length,
-// or, when it is smaller (short blocks, outliers), the escape
-//   ESCAPED, then every tf - 1 and then every length as LEB128 varints.
-// tf - 1 wraps, so every u64 pair round-trips. Length stays in the block
-// rather than once per (generation, row): a row's length lives in its
-// mention, and reading it there costs a lookup per scored posting.
-type Scores: codec + send {
+// One term in one generation. A term of one block holds it inline with its
+// frontier and owns no `blocks` row; a split term's fences cover its blocks
+// in posting order, the last ending at the open block, the only one a fold
+// still appends to.
+type TermMeta: codec + send = Inline(List[(u64, u64)], Bytes) | Split(List[Fence])
+
+// One term's postings in one generation, in (key, passage) order, packed as
+// README "Posting blocks" lays out.
+type PostingBlock: codec + send {
     packed: Bytes
 }
 
-const BLOCK_POSTINGS: u64 = 64
+// A block's encoded value fits Store's leaf page target unless it holds one
+// posting; `packed` leaves room for the codec's length prefix.
+const BLOCK_BYTES: u64 = 4096
 
-const ESCAPED: u8 = 255u8
+const PACKED_BYTES: u64 = 4086
+
+const BLOCK_UNITS: u64 = 128
+
+const BLOCK_POSTINGS: u64 = 1024
+
+// A TermMeta's encoded value fits Store's leaf page target unless it holds
+// one fence.
+const TERM_BYTES: u64 = 4096
+
+const FRONTIER_PAIRS: u64 = 8
 
 fn bit_width(x: u64) -> u64 {
     let zeros: u64 = int.widen(int.leading_zeros(x))
@@ -70,15 +86,46 @@ fn low_mask(width: u64) -> u64 {
     }
 }
 
-const SCORE_VARINT: bitpack.VarintPolicy = bitpack.VarintPolicy(max_octets: 10,
+const VARINT: bitpack.VarintPolicy = bitpack.VarintPolicy(max_octets: 10,
     max_value: 0xffffffffffffffffu64, minimal: false)
 
 fn varint_size(x: u64) -> u64 {
-    result.unwrap(bitpack.uleb128_len(x, SCORE_VARINT))
+    result.unwrap(bitpack.uleb128_len(x, VARINT))
 }
 
+// bitpack writes only into spare capacity, so room is reserved first,
+// doubling so a run of varints copies the buffer O(log n) times.
 fn put_varint(mut out: Bytes, x: u64) {
-    result.unwrap(bitpack.put_uleb128(mut out, x, SCORE_VARINT))
+    let n = varint_size(x)
+    if list.capacity(out) - list.len(out) < n {
+        list.reserve(mut out, if list.len(out) > n {
+            list.len(out)
+        } else {
+            n
+        })
+    }
+    result.unwrap(bitpack.put_uleb128(mut out, x, VARINT))
+}
+
+// The LEB128 varint at `at`, which moves past it.
+fn take_varint(b: Bytes, mut at: u64) -> Result[u64, store.Error] {
+    let mut value = 0u64
+    let mut shift = 0u64
+    loop {
+        if at >= list.len(b) || shift > 63 {
+            return Error(MigrationFault)
+        }
+        let byte: u64 = int.widen(b[at])
+        at += 1
+        if shift == 63 && byte > 1 {
+            return Error(MigrationFault)
+        }
+        value = value | ((byte & 0x7f) << shift)
+        if byte < 0x80 {
+            return Ok(value)
+        }
+        shift += 7
+    }
 }
 
 // Appends the low `width` bits of `value` to the bitstream whose last
@@ -134,96 +181,6 @@ fn get_bits(b: Bytes, at: u64, bit: u64, width: u64) -> u64 {
     value
 }
 
-fn encode_scores(n: u64, tfs: Inline[u64, 64], lengths: Inline[u64, 64]) -> Scores {
-    let mut tf_bits = 0u64
-    let mut base = 0xffffffffffffffffu64
-    let mut escaped = 1u64
-    for i in 0u64 .. n {
-        let tf_less = int.wrapping_sub(tfs[i], 1u64)
-        tf_bits = tf_bits | tf_less
-        if lengths[i] < base {
-            base = lengths[i]
-        }
-        escaped += varint_size(tf_less) + varint_size(lengths[i])
-    }
-    let mut length_bits = 0u64
-    for i in 0u64 .. n {
-        length_bits = length_bits | (lengths[i] - base)
-    }
-    let b_tf = bit_width(tf_bits)
-    let b_len = bit_width(length_bits)
-    let packed = 2 + varint_size(base) + (n * (b_tf + b_len) + 7) / 8
-    let mut out: Bytes = list.with_capacity(if escaped < packed {
-        escaped
-    } else {
-        packed
-    })
-    if escaped < packed {
-        list.push(mut out, ESCAPED)
-        for i in 0u64 .. n {
-            put_varint(mut out, int.wrapping_sub(tfs[i], 1u64))
-        }
-        for i in 0u64 .. n {
-            put_varint(mut out, lengths[i])
-        }
-        return Scores(packed: take out)
-    }
-    list.push(mut out, int.truncate(b_tf))
-    list.push(mut out, int.truncate(b_len))
-    put_varint(mut out, base)
-    let mut acc = 0u64
-    let mut pending = 0u64
-    for i in 0u64 .. n {
-        put_bits(mut out, mut acc, mut pending, int.wrapping_sub(tfs[i], 1u64), b_tf)
-    }
-    for i in 0u64 .. n {
-        put_bits(mut out, mut acc, mut pending, lengths[i] - base, b_len)
-    }
-    if pending > 0 {
-        list.push(mut out, int.truncate(acc))
-    }
-    Scores(packed: take out)
-}
-
-// Decodes a block of `n` postings into the caller's buffers.
-fn decode_scores(s: Scores, n: u64, mut tfs: Inline[u64, 64], mut lengths: Inline[u64, 64]) ->
-    Result[(), store.Error] {
-    let b = view s.packed
-    if n > BLOCK_POSTINGS {
-        return Error(MigrationFault)
-    }
-    let mut r = bitpack.cursor(b, 0, list.len(b)) ?=> |_| MigrationFault
-    let first: u8 = bitpack.take_be(mut r) ?=> |_| MigrationFault
-    if first == ESCAPED {
-        for i in 0u64 .. n {
-            let tf_less = bitpack.take_uleb128(mut r, SCORE_VARINT) ?=> |_| MigrationFault
-            tfs[i] = int.wrapping_add(tf_less, 1u64)
-        }
-        for i in 0u64 .. n {
-            lengths[i] = bitpack.take_uleb128(mut r, SCORE_VARINT) ?=> |_| MigrationFault
-        }
-        return Ok(())
-    }
-    let second: u8 = bitpack.take_be(mut r) ?=> |_| MigrationFault
-    let b_tf: u64 = int.widen(first)
-    let b_len: u64 = int.widen(second)
-    let base = bitpack.take_uleb128(mut r, SCORE_VARINT) ?=> |_| MigrationFault
-    let at = bitpack.position(r)
-    if b_tf > 64 || b_len > 64 || list.len(b) < at + (n * (b_tf + b_len) + 7) / 8 {
-        return Error(MigrationFault)
-    }
-    let mut bit = 0u64
-    for i in 0u64 .. n {
-        tfs[i] = int.wrapping_add(get_bits(b, at, bit, b_tf), 1u64)
-        bit += b_tf
-    }
-    for i in 0u64 .. n {
-        lengths[i] = int.wrapping_add(base, get_bits(b, at, bit, b_len))
-        bit += b_len
-    }
-    Ok(())
-}
-
 // A key's first eight bytes as a big-endian word, zero-padded. Heads order
 // as their keys do wherever they differ, so a query compares most keys as
 // one integer and reads the bytes only when two heads are equal.
@@ -243,11 +200,470 @@ fn key_head(raw: Bytes) -> u64 {
     head
 }
 
+fn compare_u64(left: u64, right: u64) -> Order {
+    if left < right {
+        Less
+    } else if left > right {
+        Greater
+    } else {
+        Equal
+    }
+}
+
+// Whether (raw, passage) comes before (other, other_passage): key bytes
+// first, then passage.
+fn precedes(raw: Bytes, passage: u64, other: Bytes, other_passage: u64) -> bool {
+    let order = list.compare_bytes(raw, other)
+    order == Less || (order == Equal && passage < other_passage)
+}
+
+// Postings in (key, passage) order. Each run of postings of one key is a
+// unit, whose key `units` holds once; `unit_of[i]` names posting i's unit.
+type Run {
+    units: List[Bytes],
+    unit_of: List[u64],
+    passages: List[u64],
+    tfs: List[u64],
+    lengths: List[u64]
+}
+
+fn empty_run() -> Run {
+    Run(units: list.new(), unit_of: list.new(), passages: list.new(), tfs: list.new(),
+        lengths: list.new())
+}
+
+fn run_len(r: Run) -> u64 {
+    list.len(r.passages)
+}
+
+fn run_push(mut r: Run, raw: Bytes, passage: u64, tf: u64, length: u64) {
+    let units = list.len(r.units)
+    if units == 0 || r.units[units - 1] != raw {
+        list.push(mut r.units, clone(raw))
+    }
+    list.push(mut r.unit_of, list.len(r.units) - 1)
+    list.push(mut r.passages, passage)
+    list.push(mut r.tfs, tf)
+    list.push(mut r.lengths, length)
+}
+
+// Whether the run's last posting is (raw, passage).
+fn ends_with(r: Run, raw: Bytes, passage: u64) -> bool {
+    let n = run_len(r)
+    n > 0 && r.passages[n - 1] == passage && r.units[r.unit_of[n - 1]] == raw
+}
+
+// Whether posting `i` opens its unit in a block that starts at posting `s`.
+fn opens(r: Run, s: u64, i: u64) -> bool {
+    i == s || r.unit_of[i] != r.unit_of[i - 1]
+}
+
+// The packed columns' values of posting `i` in a block that starts at `s`:
+// the passage where the posting opens its unit, else its gap past the
+// previous passage less one; tf less one; the passage's token count.
+fn column_value(r: Run, s: u64, i: u64, column: u64) -> u64 {
+    if column == 0 {
+        if opens(r, s, i) {
+            r.passages[i]
+        } else {
+            r.passages[i] - r.passages[i - 1] - 1
+        }
+    } else if column == 1 {
+        int.wrapping_sub(r.tfs[i], 1u64)
+    } else {
+        r.lengths[i]
+    }
+}
+
+fn common_prefix(a: Bytes, b: Bytes) -> u64 {
+    let n = if list.len(a) < list.len(b) {
+        list.len(a)
+    } else {
+        list.len(b)
+    }
+    let mut i = 0u64
+    while i < n && a[i] == b[i] {
+        i += 1
+    }
+    i
+}
+
+// The least and greatest value of one packed column.
+type Column {
+    least: u64,
+    most: u64
+}
+
+fn widened(c: Column, value: u64) -> Column {
+    Column(least: if value < c.least {
+        value
+    } else {
+        c.least
+    }, most: if value > c.most {
+        value
+    } else {
+        c.most
+    })
+}
+
+fn column_bytes(c: Column, n: u64) -> u64 {
+    1 + varint_size(c.least) + (n * bit_width(c.most - c.least) + 7) / 8
+}
+
+// The packed size of a block that starts at posting `start`, grown one
+// posting at a time: `fixed` holds the units' key bytes and the closed
+// units' posting counts, `count` the open unit's.
+type Sizer {
+    start: u64,
+    units: u64,
+    postings: u64,
+    fixed: u64,
+    count: u64,
+    columns: List[Column]
+}
+
+fn sizer(start: u64) -> Sizer {
+    Sizer(start: start, units: 0, postings: 0, fixed: 0, count: 0, columns: list.new())
+}
+
+fn grow(mut z: Sizer, r: Run, i: u64) {
+    let s = z.start
+    for column in 0u64 .. 3 {
+        let value = column_value(r, s, i, column)
+        if z.postings == 0 {
+            list.push(mut z.columns, Column(least: value, most: value))
+        } else {
+            z.columns[column] = widened(z.columns[column], value)
+        }
+    }
+    if opens(r, s, i) {
+        let key = view r.units[r.unit_of[i]]
+        let shared = if i == s {
+            0u64
+        } else {
+            common_prefix(r.units[r.unit_of[i - 1]], key)
+        }
+        let suffix = list.len(key) - shared
+        if z.units > 0 {
+            z.fixed += varint_size(z.count)
+        }
+        z.fixed += varint_size(shared) + varint_size(suffix) + suffix
+        z.units += 1
+        z.count = 1
+    } else {
+        z.count += 1
+    }
+    z.postings += 1
+}
+
+fn sized(z: Sizer) -> u64 {
+    let mut size = varint_size(z.units) + varint_size(z.postings) + z.fixed + varint_size(z.count)
+    for column in z.columns {
+        size += column_bytes(column, z.postings)
+    }
+    size
+}
+
+fn fits(z: Sizer) -> bool {
+    z.units <= BLOCK_UNITS && z.postings <= BLOCK_POSTINGS && sized(z) <= PACKED_BYTES
+}
+
+// The ends of the blocks `r` packs into, greedily: a block takes postings
+// while it fits, and always at least one. The first takes at least the first
+// `keep`, the open block as it is stored, so a fold never repacks a closed
+// block.
+fn cut(r: Run, keep: u64) -> List[u64] {
+    let n = run_len(r)
+    let mut ends: List[u64] = list.new()
+    let mut s = 0u64
+    while s < n {
+        let mut z = sizer(s)
+        let mut e = s
+        while e < n {
+            grow(mut z, r, e)
+            if e > s && (s != 0 || e >= keep) && !fits(z) {
+                break
+            }
+            e += 1
+        }
+        list.push(mut ends, e)
+        s = e
+    }
+    take ends
+}
+
+fn pack_column(mut out: Bytes, c: Column, r: Run, s: u64, e: u64, column: u64) {
+    let width = bit_width(c.most - c.least)
+    list.push(mut out, int.truncate(width))
+    put_varint(mut out, c.least)
+    let mut acc = 0u64
+    let mut pending = 0u64
+    for i in s .. e {
+        put_bits(mut out, mut acc, mut pending, column_value(r, s, i, column) - c.least, width)
+    }
+    if pending > 0 {
+        list.push(mut out, int.truncate(acc))
+    }
+}
+
+// Packs postings [s, e) of `r` as one block.
+fn encode_block(r: Run, s: u64, e: u64) -> PostingBlock {
+    let mut z = sizer(s)
+    for i in s .. e {
+        grow(mut z, r, i)
+    }
+    let mut out: Bytes = list.with_capacity(sized(z))
+    put_varint(mut out, z.units)
+    put_varint(mut out, e - s)
+    let mut i = s
+    while i < e {
+        let unit = r.unit_of[i]
+        let mut j = i + 1
+        while j < e && r.unit_of[j] == unit {
+            j += 1
+        }
+        let key = view r.units[unit]
+        let shared = if i == s {
+            0u64
+        } else {
+            common_prefix(r.units[r.unit_of[i - 1]], key)
+        }
+        put_varint(mut out, shared)
+        put_varint(mut out, list.len(key) - shared)
+        list.append(mut out, list.slice(key, shared, list.len(key)))
+        put_varint(mut out, j - i)
+        i = j
+    }
+    for column in 0u64 .. 3 {
+        pack_column(mut out, z.columns[column], r, s, e, column)
+    }
+    PostingBlock(packed: take out)
+}
+
+// Appends `block`'s postings to `r`, refusing a block that does not decode
+// exactly.
+fn decode_block(block: PostingBlock, mut r: Run) -> Result[(), store.Error] {
+    let b = view block.packed
+    let mut at = 0u64
+    let units = take_varint(b, mut at)?
+    let n = take_varint(b, mut at)?
+    if units == 0 || units > n || n > BLOCK_POSTINGS || units > BLOCK_UNITS {
+        return Error(MigrationFault)
+    }
+    let first = run_len(r)
+    let mut previous: Bytes = list.new()
+    let mut total = 0u64
+    for u in 0u64 .. units {
+        let shared = take_varint(b, mut at)?
+        let suffix = take_varint(b, mut at)?
+        if shared > list.len(previous) || (u == 0 && shared != 0) || suffix > list.len(b) - at {
+            return Error(MigrationFault)
+        }
+        let mut key: Bytes = clone(list.slice(previous, 0, shared))
+        list.append(mut key, list.slice(b, at, at + suffix))
+        at += suffix
+        if u > 0 && list.compare_bytes(key, previous) != Greater {
+            return Error(MigrationFault)
+        }
+        let count = take_varint(b, mut at)?
+        if count == 0 || count > n - total {
+            return Error(MigrationFault)
+        }
+        total += count
+        list.push(mut r.units, clone(key))
+        let unit = list.len(r.units) - 1
+        for _ in 0u64 .. count {
+            list.push(mut r.unit_of, unit)
+        }
+        previous = take key
+    }
+    if total != n {
+        return Error(MigrationFault)
+    }
+    for column in 0u64 .. 3 {
+        if at >= list.len(b) {
+            return Error(MigrationFault)
+        }
+        let width: u64 = int.widen(b[at])
+        at += 1
+        let base = take_varint(b, mut at)?
+        let span = (n * width + 7) / 8
+        if width > 64 || list.len(b) - at < span {
+            return Error(MigrationFault)
+        }
+        for i in 0u64 .. n {
+            let Some(value) = int.checked_add(base, get_bits(b, at, i * width, width)) else {
+                return Error(MigrationFault)
+            }
+            if column == 0 {
+                list.push(mut r.passages, value)
+            } else if column == 1 {
+                list.push(mut r.tfs, int.wrapping_add(value, 1u64))
+            } else {
+                list.push(mut r.lengths, value)
+            }
+        }
+        at += span
+    }
+    if at != list.len(b) {
+        return Error(MigrationFault)
+    }
+    for i in first .. first + n {
+        if !opens(r, first, i) {
+            let Some(after) = int.checked_add(r.passages[i - 1], 1u64) else {
+                return Error(MigrationFault)
+            }
+            let Some(passage) = int.checked_add(after, r.passages[i]) else {
+                return Error(MigrationFault)
+            }
+            r.passages[i] = passage
+        }
+    }
+    Ok(())
+}
+
+// Ascending tf, then descending length.
+fn by_tf(left: (u64, u64), right: (u64, u64)) -> Order {
+    if left.0 != right.0 {
+        compare_u64(left.0, right.0)
+    } else {
+        compare_u64(right.1, left.1)
+    }
+}
+
+// What merging neighbors i and i + 1 of a frontier into (their tf, i's
+// length) loosens: the product of their tf and length ratios.
+fn merge_cost(left: (u64, u64), right: (u64, u64)) -> f64 {
+    let low_tf: f64 = float.from_int(left.0)
+    let high_tf: f64 = float.from_int(right.0)
+    let low_length: f64 = float.from_int(left.1)
+    let high_length: f64 = float.from_int(right.1)
+    (high_tf / (low_tf + 1.0)) * ((high_length + 1.0) / (low_length + 1.0))
+}
+
+// Pairs that bound `pairs`: their Pareto frontier in increasing tf and
+// length, no pair holding both a tf at most another's and a length at least
+// its, with neighbors merged into one pair that dominates both while more
+// than FRONTIER_PAIRS remain.
+fn bounding(take pairs: List[(u64, u64)]) -> List[(u64, u64)] {
+    let mut sorted = take pairs
+    std.list.sort(mut sorted, by_tf)
+    let mut descending: List[(u64, u64)] = list.new()
+    let mut i = list.len(sorted)
+    while i > 0 {
+        i -= 1
+        let (tf, length) = sorted[i]
+        let n = list.len(descending)
+        if n == 0 || length < descending[n - 1].1 {
+            list.push(mut descending, (tf, length))
+        }
+    }
+    let mut frontier: List[(u64, u64)] = list.with_capacity(list.len(descending))
+    let mut j = list.len(descending)
+    while j > 0 {
+        j -= 1
+        list.push(mut frontier, descending[j])
+    }
+    while list.len(frontier) > FRONTIER_PAIRS {
+        let n = list.len(frontier)
+        let mut pick = 0u64
+        let mut least = merge_cost(frontier[0], frontier[1])
+        for at in 1u64 .. n - 1 {
+            let cost = merge_cost(frontier[at], frontier[at + 1])
+            if float.lt(cost, least) {
+                least = cost
+                pick = at
+            }
+        }
+        let mut merged: List[(u64, u64)] = list.with_capacity(n - 1)
+        for at in 0u64 .. n {
+            if at == pick {
+                list.push(mut merged, (frontier[at + 1].0, frontier[at].1))
+            } else if at != pick + 1 {
+                list.push(mut merged, frontier[at])
+            }
+        }
+        frontier = take merged
+    }
+    take frontier
+}
+
+fn meta_bytes(m: TermMeta) -> Result[u64, store.Error] {
+    let codec: std.codec.Codec[TermMeta] = std.codec.of()
+    let mut out: Bytes = list.new()
+    std.codec.encode(codec, mut out, m) ?=> |_| MigrationFault
+    Ok(list.len(out))
+}
+
+// `fences` with the neighbors that cover the fewest blocks, the earliest such
+// pair, merged into one fence.
+fn merge_cheapest(fences: List[Fence]) -> List[Fence] {
+    let n = list.len(fences)
+    let mut pick = 0u64
+    for at in 1u64 .. n - 1 {
+        if fences[at].blocks + fences[at + 1].blocks < fences[pick].blocks + fences[pick +
+            1].blocks {
+            pick = at
+        }
+    }
+    let mut pairs: List[(u64, u64)] = clone(fences[pick].frontier)
+    list.append(mut pairs, fences[pick + 1].frontier)
+    let right = view fences[pick + 1]
+    let merged = Fence(last: clone(right.last), passage: right.passage,
+        blocks: fences[pick].blocks + right.blocks, frontier: bounding(take pairs))
+    let mut kept: List[Fence] = list.with_capacity(n - 1)
+    for at in 0u64 .. n {
+        if at == pick {
+            list.push(mut kept, clone(merged))
+        } else if at != pick + 1 {
+            list.push(mut kept, clone(fences[at]))
+        }
+    }
+    take kept
+}
+
+// A split term's row: its fences, merged pairwise, first the pair that
+// covers the fewest blocks, until the row fits TERM_BYTES or one fence is
+// left.
+fn coarsened(take fences: List[Fence]) -> Result[TermMeta, store.Error] {
+    let mut held = take fences
+    loop {
+        let meta = Split(take held)
+        if meta_bytes(meta)? <= TERM_BYTES {
+            return Ok(take meta)
+        }
+        let Split(take back) = take meta else {
+            return Error(MigrationFault)
+        }
+        if list.len(back) <= 1 {
+            return Ok(Split(take back))
+        }
+        held = merge_cheapest(back)
+    }
+}
+
+// The index of passage `ordinal` among `passages`, in increasing ordinal.
+fn passage_index(spans: List[(u64, u64)], ordinal: u64) -> Option[u64] {
+    let mut low = 0u64
+    let mut high = list.len(spans)
+    while low < high {
+        let middle = low + (high - low) / 2
+        let held = spans[middle].0
+        if held == ordinal {
+            return Some(middle)
+        }
+        if held < ordinal {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    None
+}
+
 type Derived[K, V]: shareable + send {
-    headers: store.Table[(u32, String, Bytes), Block],
-    ceilings: store.Table[(u32, String), Ceiling],
-    postings: store.Postings[(u32, String), K],
-    scores: store.Table[(u32, String, Bytes), Scores],
+    meta: store.Table[(u32, String), TermMeta],
+    blocks: store.Table[(u32, String, Bytes, u64), PostingBlock],
     mentions: store.Table[(u32, Bytes), Mention],
     primary: std.codec.Key[K],
     terms: StaticFn[fn(K, V) -> Result[Terms, Capacity]]
@@ -269,50 +685,171 @@ pub opaque type Bm25 {
     b: f64
 }
 
+/// A ranked passage: the row's key, the passage's ordinal in the row, and its
+/// score.
 pub type Hit[K] {
     key: K,
+    passage: u64,
     score: f64
 }
 
 const CORPUS_TAG: u8 = 0u8
 
-const POSTING_TAG: u8 = 1u8
+const PASSAGES_TAG: u8 = 1u8
+
+const POSTING_TAG: u8 = 2u8
+
+// The projector folds any tail into a new generation and merges the oldest
+// generation whose rows are at most once the rows of the generations after
+// it. At rest each generation then holds more rows than every newer one
+// together, so G live generations hold at least 2^G - 1 folded rows: G is
+// at most floor(log2(R + 1)) for R rows, or one.
+const CADENCE: store.Cadence = store.Cadence(tail: 1, ratio: 1)
 
 // Every commit of the fold is bounded at this many steps (STORE-SPEC §1.14
 // "Driving"); a page of `limits.rows` changes stays far below it.
 const FOLD_STEPS: u64 = 1099511627776u64
 
-/// The analysis of `text` under `analyzer`, in the form `declare`'s
-/// extractor returns. Terms are in first-appearance order.
+/// The analysis of `text` under `analyzer` as one passage, ordinal 0, in the
+/// form `declare`'s extractor returns.
 pub fn analyze(analyzer: Tokenizer, text: String) -> Terms {
-    let tokens = tokenize(analyzer, text)
-    let length = list.len(tokens)
-    let mut order: List[String] = list.new()
-    let mut counts: Map[String, u64] = map.new()
-    for take token in take tokens {
-        if !map.contains(counts, token) {
-            list.push(mut order, clone(token))
+    let mut texts: List[(u64, String)] = list.new()
+    list.push(mut texts, (0u64, string.from(text)))
+    passages(analyzer, texts)
+}
+
+/// The analysis of a row of passages under `analyzer`, in the form
+/// `declare`'s extractor returns. Each `(ordinal, text)` is a passage, and
+/// ordinals increase; a text whose ordinal is not greater than the one
+/// before it joins that passage. Every passage counts in the corpus, one
+/// with no token included. Terms are in first-appearance order.
+pub fn passages(analyzer: Tokenizer, texts: List[(u64, String)]) -> Terms {
+    let mut ordinals: List[u64] = list.new()
+    let mut tokens_of: List[List[String]] = list.new()
+    for (ordinal, text) in texts {
+        let n = list.len(ordinals)
+        if n == 0 || ordinal > ordinals[n - 1] {
+            list.push(mut ordinals, ordinal)
+            list.push(mut tokens_of, list.new())
         }
-        map.update_or_insert(mut counts, take token, 0u64, scoped fn(mut tf: u64) {
-            tf += 1
-        })
+        let at = list.len(tokens_of) - 1
+        for take word in tokenize(analyzer, text) {
+            list.push(mut tokens_of[at], take word)
+        }
     }
-    let mut parts: Terms = list.with_capacity(list.len(order) + 1)
-    list.push(mut parts, (Corpus, length))
+    let mut order: List[String] = list.new()
+    let mut slots: Map[String, u64] = map.new()
+    let mut occurs: List[List[(u64, u64)]] = list.new()
+    let mut tally: List[u64] = list.new()
+    let mut spans: List[(u64, u64)] = list.with_capacity(list.len(ordinals))
+    let mut tokens = 0u64
+    for at in 0u64 .. list.len(ordinals) {
+        let ordinal = ordinals[at]
+        let length = list.len(tokens_of[at])
+        tokens += length
+        list.push(mut spans, (ordinal, length))
+        let mut seen: List[u64] = list.new()
+        for word in tokens_of[at] {
+            let mut slot = list.len(order)
+            let mut fresh = true
+            if let Some(found) = map.get(slots, word) {
+                slot = found
+                fresh = false
+            }
+            if fresh {
+                map.insert(mut slots, clone(word), slot)
+                list.push(mut order, clone(word))
+                list.push(mut occurs, list.new())
+                list.push(mut tally, 0u64)
+            }
+            if tally[slot] == 0 {
+                list.push(mut seen, slot)
+            }
+            tally[slot] += 1
+        }
+        for slot in seen {
+            list.push(mut occurs[slot], (ordinal, tally[slot]))
+            tally[slot] = 0
+        }
+    }
+    let held = list.len(spans)
+    let mut parts: Terms = list.with_capacity(list.len(order) + 2)
+    list.push(mut parts, (Corpus, tokens))
+    list.push(mut parts, (Passages(take spans), held))
+    let mut slot = 0u64
     for take term in take order {
-        let tf = option.unwrap(map.get(counts, term))
-        list.push(mut parts, (Posting(take term, tf, length), 1u64))
+        let found = replace(mut occurs[slot], list.new())
+        let count = list.len(found)
+        list.push(mut parts, (Posting(take term, take found), count))
+        slot += 1
     }
     take parts
 }
 
-// A statistics group's key: tag 0 for the corpus, tag 1 and the term for
-// a term. The corpus group's totals are the row count and the token sum;
-// a term group's count is its document frequency.
+/// The analysis of a row whose caller counted it: `spans`, each passage's
+/// ordinal and token count in increasing ordinal, and per distinct term the
+/// ordinal and term frequency of each passage that holds it, in increasing
+/// ordinal. None when the passages are out of order, a term repeats or holds
+/// no passage, a term frequency is zero, or a term names a passage the row
+/// lacks.
+pub fn counted(take spans: List[(u64, u64)], take terms: List[(String, List[(u64, u64)])]) ->
+    Option[Terms] {
+    let mut tokens = 0u64
+    for i in 0u64 .. list.len(spans) {
+        if i > 0 && spans[i].0 <= spans[i - 1].0 {
+            return None
+        }
+        let Some(sum) = int.checked_add(tokens, spans[i].1) else {
+            return None
+        }
+        tokens = sum
+    }
+    let mut seen: std.set.Set[String] = std.set.new()
+    for (term, occurs) in terms {
+        if !std.set.insert(mut seen, clone(term)) || list.len(occurs) == 0 {
+            return None
+        }
+        for i in 0u64 .. list.len(occurs) {
+            let (ordinal, tf) = occurs[i]
+            if tf == 0 || (i > 0 && ordinal <= occurs[i - 1].0) {
+                return None
+            }
+            let Some(_) = passage_index(spans, ordinal) else {
+                return None
+            }
+        }
+    }
+    let held = list.len(spans)
+    let mut parts: Terms = list.with_capacity(list.len(terms) + 2)
+    list.push(mut parts, (Corpus, tokens))
+    list.push(mut parts, (Passages(take spans), held))
+    for take (take term, take occurs) in take terms {
+        let count = list.len(occurs)
+        list.push(mut parts, (Posting(take term, take occurs), count))
+    }
+    Some(take parts)
+}
+
+/// The postings a projector writes for a row of analysis `terms`: one per
+/// distinct term per passage that holds it.
+pub fn postings(terms: Terms) -> u64 {
+    let mut count = 0u64
+    for (part, _) in terms {
+        if let Posting(_, occurs) = view part {
+            count += list.len(occurs)
+        }
+    }
+    count
+}
+
+// A statistics group's key: tag 0 for the corpus, tag 1 for the passages,
+// tag 2 and the term for a term. The corpus group sums the rows' tokens, the
+// passages group their passages, and a term's group the passages holding it.
 fn encode_group(t: Term, out: std.codec.KeySink) {
     match t {
         Corpus => std.key_sink.write_u8(CORPUS_TAG, out),
-        Posting(term, _, _) => {
+        Passages(_) => std.key_sink.write_u8(PASSAGES_TAG, out),
+        Posting(term, _) => {
             std.key_sink.write_u8(POSTING_TAG, out)
             std.key_sink.write_string(term, out)
         },
@@ -323,7 +860,8 @@ fn decode_group(raw: Bytes, mut at: u64) -> Result[Term, std.codec.DecodeError] 
     let start = at
     match std.codec.take_key_u8(raw, mut at)? {
         0u8 => Ok(Corpus),
-        1u8 => Ok(Posting(std.codec.take_key_string(raw, mut at)?, 0, 0)),
+        1u8 => Ok(Passages(list.new())),
+        2u8 => Ok(Posting(std.codec.take_key_string(raw, mut at)?, list.new())),
         _ => Error(Invalid(start)),
     }
 }
@@ -352,11 +890,12 @@ fn sub_table[J, W](mut d: store.Declare, name: String, suffix: String, take key:
     store.finish(mut d, take decl)
 }
 
-/// Declares search on `t`: an aggregate `name.stats` of its corpus and term
-/// statistics, a projector `name` that folds the table into generations of
-/// block postings, the projector's tables `name.headers`, `name.ceilings`,
-/// `name.scores` and `name.mentions`, and the shared posting index `name.postings`. `terms` gives a row's analysis,
-/// normally `Ok(search.analyze(analyzer, text))`. Its analyzer must use
+/// Declares search on `t`: an aggregate `name.stats` of its corpus, passage
+/// and term statistics, a projector `name` that folds the table into
+/// generations of packed postings, and the projector's tables `name.terms`,
+/// `name.blocks` and `name.mentions`. `terms` gives a row's analysis,
+/// normally `Ok(search.analyze(analyzer, text))` or
+/// `Ok(search.passages(analyzer, texts))`. Its analyzer must use
 /// `stop_words`, which `query` applies to query text.
 pub fn declare[K, V](mut d: store.Declare, mut t: store.TableDecl[K, V], name: String,
     take stop_words: List[String], terms: StaticFn[fn(K, V) -> Result[Terms, Capacity]]) -> Result[
@@ -364,23 +903,17 @@ pub fn declare[K, V](mut d: store.Declare, mut t: store.TableDecl[K, V], name: S
     let docs = store.declared_table(t)?
     let stats = store.aggregate(mut d, mut t, suffixed(name, ".stats"), terms, group_key())?
     let projection = store.projection(mut d, name)?
-    let block_key: std.codec.Key[(u32, String, Bytes)] = std.codec.key_of()
-    let block_value: std.codec.Codec[Block] = std.codec.of()
-    let headers = sub_table(mut d, name, ".headers", block_key, take block_value)?
-    let ceiling_key: std.codec.Key[(u32, String)] = std.codec.key_of()
-    let ceiling_value: std.codec.Codec[Ceiling] = std.codec.of()
-    let ceilings = sub_table(mut d, name, ".ceilings", ceiling_key, take ceiling_value)?
-    let score_value: std.codec.Codec[Scores] = std.codec.of()
-    let scores = sub_table(mut d, name, ".scores", block_key, take score_value)?
+    let meta_key: std.codec.Key[(u32, String)] = std.codec.key_of()
+    let meta_value: std.codec.Codec[TermMeta] = std.codec.of()
+    let meta = sub_table(mut d, name, ".terms", take meta_key, take meta_value)?
+    let block_key: std.codec.Key[(u32, String, Bytes, u64)] = std.codec.key_of()
+    let block_value: std.codec.Codec[PostingBlock] = std.codec.of()
+    let blocks = sub_table(mut d, name, ".blocks", take block_key, take block_value)?
     let mention_key: std.codec.Key[(u32, Bytes)] = std.codec.key_of()
     let mention_value: std.codec.Codec[Mention] = std.codec.of()
-    let mut mentioned = store.declare_table(mut d, suffixed(name, ".mentions"), mention_key,
-        mention_value)?
-    let postings = store.generation_postings(mut d, mut mentioned, suffixed(name, ".postings"),
-        store.key_codec(docs), code.describe(mention_terms))?
-    let mentions = store.finish(mut d, take mentioned)?
-    let derived = Derived(headers: take headers, ceilings: take ceilings, postings: take postings,
-        scores: take scores, mentions: take mentions, primary: store.key_codec(docs), terms: terms)
+    let mentions = sub_table(mut d, name, ".mentions", take mention_key, take mention_value)?
+    let derived = Derived(meta: take meta, blocks: take blocks, mentions: take mentions,
+        primary: store.key_codec(docs), terms: terms)
     let applier: StaticFn[fn(mut store.Tx, Derived[K, V], store.Delta[K, V]) -> Result[(),
         store.Error]] = code.describe(fold_apply)
     let merger: StaticFn[fn(mut store.Tx, Derived[K, V], store.Merge, store.Limits) -> Result[
@@ -389,7 +922,7 @@ pub fn declare[K, V](mut d: store.Declare, mut t: store.TableDecl[K, V], name: S
         store.Error]] = code.describe(fold_drop)
     let fold: store.Fold[Derived[K, V], K, V, store.Error] = store.Fold(env: clone(derived),
         apply: applier, merge: merger, drop: dropper)
-    store.projector(mut d, projection, docs, Local, fold, store.cadence(), FOLD_STEPS)?
+    store.projector(mut d, projection, docs, Local, fold, CADENCE, FOLD_STEPS)?
     Ok(Text(docs: take docs, stats: take stats, projection: take projection, derived: take derived,
         name: string.from(name), stop_words: take stop_words))
 }
@@ -409,23 +942,162 @@ pub fn rebuild[K, V](mut db: store.Db, s: Text[K, V]) -> Result[(), store.Error]
     Ok(())
 }
 
-// The row's analysis as a generation holds it.
-fn mention_of(take parts: Result[Terms, Capacity]) -> Result[Mention, store.Error] {
+// Appends `ordinals`' LEB128 deltas: the first ordinal, then each one's gap
+// past the one before it less one.
+fn put_ordinal(mut out: Bytes, first: bool, before: u64, ordinal: u64) {
+    put_varint(mut out, if first {
+        ordinal
+    } else {
+        ordinal - before - 1
+    })
+}
+
+fn take_ordinal(b: Bytes, mut at: u64, first: bool, before: u64) -> Result[u64, store.Error] {
+    let delta = take_varint(b, mut at)?
+    if first {
+        return Ok(delta)
+    }
+    let Some(after) = int.checked_add(before, 1u64) else {
+        return Error(MigrationFault)
+    }
+    let Some(ordinal) = int.checked_add(after, delta) else {
+        return Error(MigrationFault)
+    }
+    Ok(ordinal)
+}
+
+// A row's analysis as a mention holds it (README "Mentions").
+fn pack_analysis(a: Analysis) -> Bytes {
+    let mut out: Bytes = list.new()
+    put_varint(mut out, list.len(a.passages))
+    let mut before = 0u64
+    let mut first = true
+    for (ordinal, length) in a.passages {
+        put_ordinal(mut out, first, before, ordinal)
+        put_varint(mut out, length)
+        before = ordinal
+        first = false
+    }
+    put_varint(mut out, list.len(a.terms))
+    for (term, occurs) in a.terms {
+        let text = string.as_bytes(term)
+        put_varint(mut out, list.len(text))
+        list.append(mut out, text)
+        put_varint(mut out, list.len(occurs))
+        let mut previous = 0u64
+        let mut opening = true
+        for (ordinal, tf) in occurs {
+            put_ordinal(mut out, opening, previous, ordinal)
+            put_varint(mut out, tf - 1)
+            previous = ordinal
+            opening = false
+        }
+    }
+    take out
+}
+
+// The analysis `pack_analysis` packed, refusing bytes it cannot have written.
+fn unpack_analysis(b: Bytes) -> Result[Analysis, store.Error] {
+    let mut at = 0u64
+    let count = take_varint(b, mut at)?
+    if count > list.len(b) {
+        return Error(MigrationFault)
+    }
+    let mut spans: List[(u64, u64)] = list.with_capacity(count)
+    let mut before = 0u64
+    for i in 0u64 .. count {
+        let ordinal = take_ordinal(b, mut at, i == 0, before)?
+        let length = take_varint(b, mut at)?
+        list.push(mut spans, (ordinal, length))
+        before = ordinal
+    }
+    let terms = take_varint(b, mut at)?
+    if terms > list.len(b) {
+        return Error(MigrationFault)
+    }
+    let mut held: List[(String, List[(u64, u64)])] = list.with_capacity(terms)
+    let mut seen: std.set.Set[String] = std.set.new()
+    for _ in 0u64 .. terms {
+        let size = take_varint(b, mut at)?
+        if size > list.len(b) - at {
+            return Error(MigrationFault)
+        }
+        let Ok(term) = string.from_utf8(clone(list.slice(b, at, at + size))) else {
+            return Error(MigrationFault)
+        }
+        at += size
+        if !std.set.insert(mut seen, clone(term)) {
+            return Error(MigrationFault)
+        }
+        let n = take_varint(b, mut at)?
+        if n == 0 || n > count {
+            return Error(MigrationFault)
+        }
+        let mut occurs: List[(u64, u64)] = list.with_capacity(n)
+        let mut previous = 0u64
+        for i in 0u64 .. n {
+            let ordinal = take_ordinal(b, mut at, i == 0, previous)?
+            let Some(tf) = int.checked_add(take_varint(b, mut at)?, 1u64) else {
+                return Error(MigrationFault)
+            }
+            let Some(_) = passage_index(spans, ordinal) else {
+                return Error(MigrationFault)
+            }
+            list.push(mut occurs, (ordinal, tf))
+            previous = ordinal
+        }
+        list.push(mut held, (take term, take occurs))
+    }
+    if at != list.len(b) {
+        return Error(MigrationFault)
+    }
+    Ok(Analysis(passages: take spans, terms: take held))
+}
+
+// A row's analysis from `terms`' result. Its passages and each term's
+// passages are in increasing ordinal, and a term's passages are the row's.
+fn analysis_of(take parts: Result[Terms, Capacity]) -> Result[Analysis, store.Error] {
     let terms = match take parts {
         Ok(take terms) => take terms,
         Error(c) => return Error(Full(Allocation(c))),
     }
-    let mut length = 0u64
-    let mut distinct: List[(String, u64)] = list.new()
-    for take (take part, count) in take terms {
+    let mut given: Option[List[(u64, u64)]] = None
+    let mut held: List[(String, List[(u64, u64)])] = list.new()
+    for take (take part, _) in take terms {
         match take part {
-            Corpus => {
-                length = count
+            Corpus => {},
+            Passages(take found) => {
+                if let Some(_) = view given {
+                    return Error(MigrationFault)
+                }
+                given = Some(take found)
             },
-            Posting(take term, tf, _) => list.push(mut distinct, (take term, tf)),
+            Posting(take term, take occurs) => list.push(mut held, (take term, take occurs)),
         }
     }
-    Ok(Present(length, take distinct))
+    let Some(take spans) = take given else {
+        return Error(MigrationFault)
+    }
+    for i in 1u64 .. list.len(spans) {
+        if spans[i].0 <= spans[i - 1].0 {
+            return Error(MigrationFault)
+        }
+    }
+    for (_, occurs) in held {
+        if list.len(occurs) == 0 {
+            return Error(MigrationFault)
+        }
+        for i in 0u64 .. list.len(occurs) {
+            let (ordinal, tf) = occurs[i]
+            if tf == 0 || (i > 0 && ordinal <= occurs[i - 1].0) {
+                return Error(MigrationFault)
+            }
+            let Some(_) = passage_index(spans, ordinal) else {
+                return Error(MigrationFault)
+            }
+        }
+    }
+    Ok(Analysis(passages: take spans, terms: take held))
 }
 
 fn key_bytes[K](primary: std.codec.Key[K], key: K) -> Bytes {
@@ -434,124 +1106,122 @@ fn key_bytes[K](primary: std.codec.Key[K], key: K) -> Bytes {
     take out
 }
 
-// `frontier` with (tf, length) added: one pair per distinct tf in the block,
-// holding that tf's least length. A contribution is monotone in length at a
-// fixed tf, rounding included, so the pair bounds every posting with its tf.
-fn with_pair(take frontier: List[(u64, u64)], tf: u64, length: u64) -> List[(u64, u64)] {
-    let mut out: List[(u64, u64)] = list.with_capacity(list.len(frontier) + 1)
-    let mut found = false
-    for (held_tf, held_length) in frontier {
-        if held_tf == tf {
-            found = true
-            list.push(mut out, (held_tf, if length < held_length {
-                length
-            } else {
-                held_length
-            }))
-        } else {
-            list.push(mut out, (held_tf, held_length))
-        }
+// Writes postings [s, e) of `run` as a block row of `term` in generation `g`
+// and returns its fence, whose frontier bounds `pairs` too.
+fn put_block[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, term: String, run: Run, s: u64,
+    e: u64, take pairs: List[(u64, u64)]) -> Result[Fence, store.Error] {
+    let mut bounded = take pairs
+    for i in s .. e {
+        list.push(mut bounded, (run.tfs[i], run.lengths[i]))
     }
-    if !found {
-        list.push(mut out, (tf, length))
-    }
-    take out
+    let last: Bytes = clone(run.units[run.unit_of[e - 1]])
+    let passage = run.passages[e - 1]
+    store.put(mut tx, env.blocks, (g, string.from(term), clone(last), passage),
+        encode_block(run, s, e))?
+    Ok(Fence(last: take last, passage: passage, blocks: 1, frontier: bounding(take bounded)))
 }
 
-// Whether `frontier` holds a pair with tf at least `tf` and length at most
-// `length`, so it bounds (tf, length) already.
-fn dominated(frontier: List[(u64, u64)], tf: u64, length: u64) -> bool {
-    for (held_tf, held_length) in frontier {
-        if held_tf >= tf && held_length <= length {
-            return true
-        }
+// Appends unit `raw`'s postings of `term` to generation `g`. A generation
+// receives its keys in increasing order, so they go after every posting it
+// holds. A term of one block stays inline in its TermMeta while the row fits
+// TERM_BYTES. Otherwise its postings move to `blocks` in the same
+// transaction: the open block, the last, takes them while it fits and new
+// blocks take the rest. A block that grows is re-keyed, a delete and a put;
+// only the last fence changes, new fences follow it, and the fences coarsen
+// to fit TERM_BYTES.
+fn append_postings[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, term: String, raw: Bytes,
+    occurs: List[(u64, u64)], spans: List[(u64, u64)]) -> Result[(), store.Error] {
+    let at = (g, string.from(term))
+    let mut run = empty_run()
+    let mut fences: List[Fence] = list.new()
+    let mut inline_pairs: List[(u64, u64)] = list.new()
+    match store.fetch(tx, env.meta, at)? {
+        None => {},
+        Some(Inline(take pairs, take packed)) => {
+            decode_block(PostingBlock(packed: take packed), mut run)?
+            inline_pairs = take pairs
+        },
+        Some(Split(take held)) => {
+            let n = list.len(held)
+            if n == 0 {
+                return Error(MigrationFault)
+            }
+            let last: Bytes = clone(held[n - 1].last)
+            let passage = held[n - 1].passage
+            let Some(block) = store.fetch(tx, env.blocks, (g, string.from(term), clone(last),
+                passage))? else {
+                return Error(MigrationFault)
+            }
+            decode_block(block, mut run)?
+            if !ends_with(run, last, passage) {
+                return Error(MigrationFault)
+            }
+            fences = take held
+        },
     }
-    false
-}
-
-// The Pareto frontier `frontier` with (tf, length) added, which no pair of it
-// dominates: the pairs it dominates leave, and the order stays by tf.
-fn with_ceiling(frontier: List[(u64, u64)], tf: u64, length: u64) -> List[(u64, u64)] {
-    let mut out: List[(u64, u64)] = list.with_capacity(list.len(frontier) + 1)
-    let mut placed = false
-    for (held_tf, held_length) in frontier {
-        if held_tf <= tf && held_length >= length {
-            continue
-        }
-        if !placed && held_tf > tf {
-            list.push(mut out, (tf, length))
-            placed = true
-        }
-        list.push(mut out, (held_tf, held_length))
-    }
-    if !placed {
-        list.push(mut out, (tf, length))
-    }
-    take out
-}
-
-fn mention_terms(m: Mention) -> List[String] {
-    let mut terms: List[String] = list.new()
-    if let Present(_, pairs) = m {
-        for (term, _) in pairs {
-            list.push(mut terms, clone(term))
-        }
-    }
-    take terms
-}
-
-// Projector runs visit distinct keys in order. Score pairs follow set bits
-// in that order, and the separate header can skip a block without loading them.
-// A block holds at most BLOCK_POSTINGS keys, so each append repacks a bounded block.
-fn append_score[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, term: String, raw: Bytes,
-    tf: u64, length: u64) -> Result[(), store.Error] {
-    let key = (g, string.from(term), store.posting_base(env.postings, raw)?)
-    let (count, frontier) = match store.fetch(tx, env.headers, key)? {
-        Some(Block(count: n, frontier: take pairs, ..)) => (n, take pairs),
-        None => (0u64, list.new()),
-    }
-    if count >= BLOCK_POSTINGS {
+    let keep = run_len(run)
+    if keep > 0 && list.compare_bytes(raw, run.units[run.unit_of[keep - 1]]) != Greater {
         return Error(MigrationFault)
     }
-    let mut tfs: Inline[u64, 64] = [0u64; 64]
-    let mut lengths: Inline[u64, 64] = [0u64; 64]
-    if count > 0 {
-        let Some(held) = store.fetch(tx, env.scores, key)? else {
+    for (passage, tf) in occurs {
+        let Some(index) = passage_index(spans, passage) else {
             return Error(MigrationFault)
         }
-        decode_scores(held, count, mut tfs, mut lengths)?
+        run_push(mut run, raw, passage, tf, spans[index].1)
     }
-    tfs[count] = tf
-    lengths[count] = length
-    store.put(mut tx, env.scores, key, encode_scores(count + 1, tfs, lengths))?
-    // A pair the block's frontier bounds is bounded by the ceiling, which
-    // bounds every block's frontier.
-    if !dominated(frontier, tf, length) {
-        let at = (g, string.from(term))
-        let held = match store.fetch(tx, env.ceilings, at)? {
-            Some(Ceiling(frontier: take pairs)) => take pairs,
-            None => list.new(),
+    let ends = cut(run, keep)
+    let split = list.len(fences) > 0
+    if !split && list.len(ends) == 1 {
+        let mut pairs = take inline_pairs
+        for i in keep .. run_len(run) {
+            list.push(mut pairs, (run.tfs[i], run.lengths[i]))
         }
-        if !dominated(held, tf, length) {
-            store.put(mut tx, env.ceilings, at, Ceiling(frontier: with_ceiling(held, tf, length)))?
+        let PostingBlock(packed: take packed) = encode_block(run, 0, run_len(run))
+        let meta = Inline(bounding(take pairs), take packed)
+        if meta_bytes(meta)? <= TERM_BYTES {
+            return store.put(mut tx, env.meta, at, meta)
         }
+        let Inline(take kept, _) = take meta else {
+            return Error(MigrationFault)
+        }
+        inline_pairs = take kept
     }
-    store.put(mut tx, env.headers, key,
-        Block(last: clone(raw), count: count + 1, frontier: with_pair(take frontier, tf, length)))
+    let mut s = 0u64
+    for e in ends {
+        if s == 0 && split {
+            if e > keep {
+                let i = list.len(fences) - 1
+                let _ = store.delete(mut tx, env.blocks,
+                    (g, string.from(term), clone(fences[i].last), fences[i].passage))?
+                let blocks = fences[i].blocks
+                let mut fence = put_block(mut tx, env, g, term, run, s, e,
+                    clone(fences[i].frontier))?
+                fence.blocks = blocks
+                fences[i] = take fence
+            }
+        } else if s == 0 {
+            let pairs = replace(mut inline_pairs, list.new())
+            list.push(mut fences, put_block(mut tx, env, g, term, run, s, e, take pairs)?)
+        } else {
+            list.push(mut fences, put_block(mut tx, env, g, term, run, s, e, list.new())?)
+        }
+        s = e
+    }
+    let meta = coarsened(take fences)?
+    store.put(mut tx, env.meta, at, meta)
 }
 
 // Writes a row's mention into generation `g`, and a present row's postings.
-fn write_present[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, raw: Bytes,
-    take mention: Mention) -> Result[(), store.Error] {
-    if let Present(length, terms) = view mention {
-        for (term, tf) in terms {
-            append_score(mut tx, env, g, term, raw, tf, length)?
-        }
+fn write_mention[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, raw: Bytes,
+    take mention: Mention, analysis: Analysis) -> Result[(), store.Error] {
+    for (term, occurs) in analysis.terms {
+        append_postings(mut tx, env, g, term, raw, occurs, analysis.passages)?
     }
     store.put(mut tx, env.mentions, (g, clone(raw)), mention)
 }
 
-// A put is the row's postings; a delete is a mask over older generations.
+// A put is the row's postings; a delete is a mask over older generations. A
+// key generation `g` mentions already is folded already.
 fn fold_apply[K, V](mut tx: store.Tx, env: Derived[K, V], delta: store.Delta[K, V]) -> Result[(),
     store.Error] {
     let raw = key_bytes(env.primary, delta.key)
@@ -562,13 +1232,15 @@ fn fold_apply[K, V](mut tx: store.Tx, env: Derived[K, V], delta: store.Delta[K, 
     match delta.value {
         None => store.put(mut tx, env.mentions, (g, take raw), Masked),
         Some(value) => {
-            let mention = mention_of((code.callable(env.terms))(delta.key, value))?
-            write_present(mut tx, env, g, raw, take mention)
+            let analysis = analysis_of((code.callable(env.terms))(delta.key, value))?
+            let packed = pack_analysis(analysis)
+            write_mention(mut tx, env, g, raw, Present(take packed), analysis)
         },
     }
 }
 
-// A mask is kept only when older generations remain below the run.
+// A mask is kept only when older generations remain below the run. A key the
+// output generation mentions already is merged already.
 fn fold_merge[K, V](mut tx: store.Tx, env: Derived[K, V], merge: store.Merge,
     limits: store.Limits) -> Result[Option[Bytes], store.Error] {
     let start: store.Bound[Bytes] = match merge.resume {
@@ -577,12 +1249,19 @@ fn fold_merge[K, V](mut tx: store.Tx, env: Derived[K, V], merge: store.Merge,
     }
     store.merge_generations(mut tx, env.mentions, merge.inputs, start, limits.rows, scoped fn(
         mut out: store.Tx, key: Bytes, take mention: Mention) -> Result[(), store.Error] {
-        if let Masked = view mention {
-            if !merge.masks {
-                return Ok(())
-            }
+        let analysis = match view mention {
+            Masked => {
+                if !merge.masks {
+                    return Ok(())
+                }
+                Analysis(passages: list.new(), terms: list.new())
+            },
+            Present(packed) => unpack_analysis(packed)?,
         }
-        write_present(mut out, env, merge.into, key, take mention)
+        if let Some(_) = store.fetch(out, env.mentions, (merge.into, clone(key)))? {
+            return Ok(())
+        }
+        write_mention(mut out, env, merge.into, key, take mention, analysis)
     })
 }
 
@@ -613,16 +1292,11 @@ fn drop_rows[J, W](mut tx: store.Tx, t: store.Table[J, W], take low: J, take hig
 fn fold_drop[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, limits: store.Limits) -> Result[
     bool, store.Error] {
     let next = g + 1
-    if drop_rows(mut tx, env.scores, (g, string.from(""), b""), (next, string.from(""), b""),
-        limits.rows)? {
+    if drop_rows(mut tx, env.blocks, (g, string.from(""), b"", 0u64), (next, string.from(""), b"",
+        0u64), limits.rows)? {
         return Ok(true)
     }
-    if drop_rows(mut tx, env.headers, (g, string.from(""), b""), (next, string.from(""), b""),
-        limits.rows)? {
-        return Ok(true)
-    }
-    if drop_rows(mut tx, env.ceilings, (g, string.from("")), (next, string.from("")),
-        limits.rows)? {
+    if drop_rows(mut tx, env.meta, (g, string.from("")), (next, string.from("")), limits.rows)? {
         return Ok(true)
     }
     drop_rows(mut tx, env.mentions, (g, list.new()), (next, list.new()), limits.rows)
@@ -652,7 +1326,8 @@ fn contribution(params: Bm25, norm: f64, weight: f64, tf: u64) -> f64 {
     weight * (frequency / (frequency / scale + (params.k1 / scale) * norm))
 }
 
-// Rank a small corpus without materializing an index. A hit's key is its input position.
+// Rank a small corpus without materializing an index. A hit's key is its
+// input position, and each text is one passage, ordinal 0.
 pub fn rank(texts: List[String], text: String, params: Bm25) -> List[Hit[u64]] {
     let analyzer = tokenizer(list.new())
     let mut slots: Map[String, u64] = map.new()
@@ -708,7 +1383,7 @@ pub fn rank(texts: List[String], text: String, params: Bm25) -> List[Hit[u64]] {
             }
         }
         if float.gt(score, 0.0f64) {
-            list.push(mut hits, Hit(key: id, score: score))
+            list.push(mut hits, Hit(key: id, passage: 0, score: score))
         }
     }
     std.list.sort(mut hits, position_order)
@@ -827,14 +1502,20 @@ type RankedHit[K] {
     member: Membership
 }
 
-// Ranked first is the greater score, then the smaller key bytes.
+// Ranked first is the greater score, then the smaller key bytes, then the
+// smaller passage.
 fn ranked[K](left: RankedHit[K], right: RankedHit[K]) -> Order {
     if float.gt(left.hit.score, right.hit.score) {
         Less
     } else if float.lt(left.hit.score, right.hit.score) {
         Greater
     } else {
-        list.compare_bytes(left.raw, right.raw)
+        let order = list.compare_bytes(left.raw, right.raw)
+        if order != Equal {
+            order
+        } else {
+            compare_u64(left.hit.passage, right.hit.passage)
+        }
     }
 }
 
@@ -900,8 +1581,8 @@ type Weighted {
     weight: f64
 }
 
-// What scores one row: the query's terms, the parameters and the corpus's
-// mean length, all from the statistics the transaction sees.
+// What scores one passage: the query's terms, the parameters and the
+// corpus's mean passage length, all from the statistics the transaction sees.
 type Scoring {
     terms: List[Weighted],
     params: Bm25,
@@ -913,69 +1594,111 @@ fn length_norm(scoring: Scoring, length: u64) -> f64 {
     1.0 - scoring.params.b + scoring.params.b * (size / scoring.mean)
 }
 
-// A row's score from its own analysis: each query term's contribution in
-// query order, as form A adds them. None when the row holds no query term.
-fn row_score(scoring: Scoring, mention: Mention) -> Option[f64] {
-    let Present(length, held) = view mention else {
-        return None
+// The greatest contribution of a term of `weight` over the pairs of a
+// frontier.
+fn pair_bound(scoring: Scoring, weight: f64, pairs: List[(u64, u64)]) -> f64 {
+    let mut most: f64 = 0.0
+    for (tf, length) in pairs {
+        let value = contribution(scoring.params, length_norm(scoring, length), weight, tf)
+        if float.gt(value, most) {
+            most = value
+        }
     }
-    let row_norm = length_norm(scoring, length)
-    let mut score: Option[f64] = None
+    most
+}
+
+// The score of each passage of a row that holds a query term, in increasing
+// ordinal: each query term's contribution in query order, as form A adds
+// them.
+fn passage_scores(scoring: Scoring, analysis: Analysis) -> List[(u64, f64)] {
+    let mut scores: List[(u64, f64)] = list.new()
+    let mut slots: Map[u64, u64] = map.new()
     for weighted in scoring.terms {
-        for (term, tf) in held {
-            if term == weighted.term {
-                let before = match score {
-                    Some(sum) => sum,
-                    None => 0.0,
+        for (term, occurs) in analysis.terms {
+            if term != weighted.term {
+                continue
+            }
+            for (ordinal, tf) in occurs {
+                let Some(index) = passage_index(analysis.passages, ordinal) else {
+                    continue
                 }
-                score = Some(before + contribution(scoring.params, row_norm, weighted.weight, tf))
+                let value = contribution(scoring.params,
+                    length_norm(scoring, analysis.passages[index].1), weighted.weight, tf)
+                let mut fresh = true
+                if let Some(slot) = map.get(slots, ordinal) {
+                    scores[slot].1 += value
+                    fresh = false
+                }
+                if fresh {
+                    map.insert(mut slots, ordinal, list.len(scores))
+                    list.push(mut scores, (ordinal, 0.0 + value))
+                }
             }
         }
     }
-    score
+    std.list.sort(mut scores, by_passage)
+    take scores
 }
 
-// Whether a hit of `score` at `raw` would enter the heap.
-fn enters[K](best: List[RankedHit[K]], k: u64, raw: Bytes, score: f64) -> bool {
+fn by_passage(left: (u64, f64), right: (u64, f64)) -> Order {
+    compare_u64(left.0, right.0)
+}
+
+// Whether a hit of `score` at (`raw`, `passage`) would enter the heap.
+fn enters[K](best: List[RankedHit[K]], k: u64, raw: Bytes, passage: u64, score: f64) -> bool {
     if list.len(best) < k {
         return true
     }
     let worst = view best[0]
-    float.gt(score, worst.hit.score) || (float.eq(score, worst.hit.score) && list.compare_bytes(raw,
-        worst.raw) == Less)
+    float.gt(score, worst.hit.score) || (float.eq(score, worst.hit.score) && precedes(raw, passage,
+        worst.raw, worst.hit.passage))
 }
 
-// Scores a row read from the source: the tail's rows, or every row when the
-// transaction has no published base.
-fn score_row[K, V](mut best: List[RankedHit[K]], k: u64, s: Text[K, V], scoring: Scoring,
-    take key: K, value: V, filter: Filter, ordinal: scoped fn(K) -> u64, qualify: scoped fn(K) ->
-    Result[Membership, store.Error]) -> Result[(), store.Error] {
-    if !admits(filter, ordinal, key) {
-        return Ok(())
-    }
-    let mention = mention_of((code.callable(s.derived.terms))(key, value))?
-    if let Some(score) = row_score(scoring, mention) {
-        let raw = key_bytes(s.derived.primary, key)
-        if enters(best, k, raw, score) {
-            let member = qualify(key)?
+// Offers each scored passage of the row at `raw` to the heap.
+fn offer_passages[K](mut best: List[RankedHit[K]], k: u64, primary: std.codec.Key[K], raw: Bytes,
+    scores: List[(u64, f64)], qualify: scoped fn(K, u64) -> Result[Membership, store.Error]) ->
+    Result[(), store.Error] {
+    for (passage, score) in scores {
+        if enters(best, k, raw, passage, score) {
+            let key = std.codec.decode_key(primary, raw) ?=> Decode
+            let member = qualify(key, passage)?
             if let Excluded = member {
-                return Ok(())
+                continue
             }
-            keep_hit(mut best, k, RankedHit(raw: take raw, hit: Hit(key: take key, score: score),
-                member: take member))
+            keep_hit(mut best, k, RankedHit(raw: clone(raw),
+                hit: Hit(key: take key, passage: passage, score: score), member: take member))
         }
     }
     Ok(())
 }
 
+// Scores a row read from the source: the tail's rows, or every row when the
+// transaction has no published base.
+fn score_row[K, V](mut best: List[RankedHit[K]], k: u64, s: Text[K, V], scoring: Scoring, key: K,
+    value: V, filter: Filter, ordinal: scoped fn(K) -> u64, qualify: scoped fn(K, u64) -> Result[
+    Membership, store.Error]) -> Result[(), store.Error] {
+    if !admits(filter, ordinal, key) {
+        return Ok(())
+    }
+    let analysis = analysis_of((code.callable(s.derived.terms))(key, value))?
+    let scores = passage_scores(scoring, analysis)
+    if list.len(scores) == 0 {
+        return Ok(())
+    }
+    let raw = key_bytes(s.derived.primary, key)
+    offer_passages(mut best, k, s.derived.primary, raw, scores, qualify)
+}
+
 const TAIL_PAGE: store.Limits = store.Limits(rows: 256, byte_limit: 1048576)
 
-/// The `k` best rows for `text` among the rows `tx` sees, best first, by
-/// BM25 with whole-corpus statistics. Equal scores rank in increasing primary
-/// key order, the table's key codec order. `allows` is asked once per row
-/// that would enter the top `k`, and only allowed rows rank; block-max
-/// pruning leaves rows that cannot reach the top `k` unscored and unasked. While the
-/// statistics build the query answers `NotReady` with their name.
+/// The `k` best passages for `text` among the rows `tx` sees, best first, by
+/// BM25 over passages with whole-corpus statistics. Equal scores rank in
+/// increasing primary key order, the table's key codec order, then
+/// increasing passage. `allows` is asked about a row's key before one of its
+/// passages would enter the top `k`, and only allowed rows rank; block-max
+/// pruning leaves passages that cannot reach the top `k` unscored and
+/// unasked. While the statistics build the query answers `NotReady` with
+/// their name.
 pub fn query[K, V](tx: store.Tx, s: Text[K, V], text: String, k: u64, params: Bm25,
     allows: scoped fn(K) -> bool) -> Result[List[Hit[K]], store.Error] {
     query_filtered(tx, s, text, k, params, Every, scoped fn(_key: K) -> u64 {
@@ -985,19 +1708,19 @@ pub fn query[K, V](tx: store.Tx, s: Text[K, V], text: String, k: u64, params: Bm
 
 /// `query` over only the rows `filter` holds. A row's ordinal is `ordinal(key)`,
 /// and an ordinal at or past the bitset's length is not in the filter. A row
-/// outside the filter is never scored or asked about, and a posting block
-/// with no row in it is passed without reading its scores.
+/// outside the filter is never scored or asked about, and a fence of posting
+/// blocks with no row in it is passed without scoring a posting.
 pub fn query_filtered[K, V](tx: store.Tx, s: Text[K, V], text: String, k: u64, params: Bm25,
     filter: Filter, ordinal: scoped fn(K) -> u64, allows: scoped fn(K) -> bool) -> Result[List[Hit[
     K]], store.Error] {
     if k == 0 {
         return Ok(list.new())
     }
-    let Some(take scoring) = scoring_of(tx, s.stats, s.stop_words, text, params)? else {
+    let Some(take scoring) = scoring_of(tx, s, text, params)? else {
         return Ok(list.new())
     }
-    query_ranked(tx, s, k, scoring, filter, ordinal, scoped fn(key: K) -> Result[Membership,
-        store.Error] {
+    query_ranked(tx, s, k, scoring, filter, ordinal, scoped fn(key: K, _passage: u64) -> Result[
+        Membership, store.Error] {
         if allows(key) {
             Ok(Individual)
         } else {
@@ -1006,14 +1729,16 @@ pub fn query_filtered[K, V](tx: store.Tx, s: Text[K, V], text: String, k: u64, p
     })
 }
 
-/// Rank the best eligible representative of each group. A full heap contains k
-/// distinct representatives, so its worst hit also bounds unseen groups.
+/// Rank the best eligible representative of each group. `qualify` is asked
+/// about a row's key and passage. A full heap contains k distinct
+/// representatives, so its worst hit also bounds unseen groups.
 pub fn query_groups[K, V](tx: store.Tx, s: Text[K, V], text: String, k: u64, params: Bm25,
-    qualify: scoped fn(K) -> Result[Membership, store.Error]) -> Result[List[Hit[K]], store.Error] {
+    qualify: scoped fn(K, u64) -> Result[Membership, store.Error]) -> Result[List[Hit[K]],
+    store.Error] {
     if k == 0 {
         return Ok(list.new())
     }
-    let Some(take scoring) = scoring_of(tx, s.stats, s.stop_words, text, params)? else {
+    let Some(take scoring) = scoring_of(tx, s, text, params)? else {
         return Ok(list.new())
     }
     query_ranked(tx, s, k, scoring, Every, scoped fn(_key: K) -> u64 {
@@ -1021,46 +1746,70 @@ pub fn query_groups[K, V](tx: store.Tx, s: Text[K, V], text: String, k: u64, par
     }, qualify)
 }
 
-// The query's terms with a nonzero document frequency and their weights,
-// None when the corpus or the query has no term.
-fn scoring_of(tx: store.Tx, stats: store.Aggregate[Term], stop_words: List[String], text: String,
-    params: Bm25) -> Result[Option[Scoring], store.Error] {
-    let corpus = store.totals(tx, stats, Corpus)?
-    if corpus.sum == 0 {
+// The corpus's passage count and mean passage length, None while it holds
+// no token.
+fn corpus_of(tx: store.Tx, stats: store.Aggregate[Term]) -> Result[Option[(u64, f64)],
+    store.Error] {
+    let tokens = store.totals(tx, stats, Corpus)?.sum
+    if tokens == 0 {
         return Ok(None)
     }
-    let n: f64 = float.from_int(corpus.count)
-    let tokens: f64 = float.from_int(corpus.sum)
+    let passages_held = store.totals(tx, stats, Passages(list.new()))?.sum
+    if passages_held == 0 {
+        return Error(MigrationFault)
+    }
+    let n: f64 = float.from_int(passages_held)
+    let sum: f64 = float.from_int(tokens)
+    Ok(Some((passages_held, sum / n)))
+}
+
+// The passages that hold `term`.
+fn document_frequency(tx: store.Tx, stats: store.Aggregate[Term], take term: String) -> Result[u64,
+    store.Error] {
+    Ok(store.totals(tx, stats, Posting(term, list.new()))?.sum)
+}
+
+// The query's terms with a nonzero document frequency and their weights,
+// None when the corpus or the query has no term.
+fn scoring_of[K, V](tx: store.Tx, s: Text[K, V], text: String, params: Bm25) -> Result[Option[
+    Scoring], store.Error] {
+    let Some((documents, mean)) = corpus_of(tx, s.stats)? else {
+        return Ok(None)
+    }
     let mut seen: std.set.Set[String] = std.set.new()
     let mut terms: List[Weighted] = list.new()
-    for take term in tokenize(tokenizer(clone(stop_words)), text) {
+    for take term in tokenize(tokenizer(clone(s.stop_words)), text) {
         if !std.set.insert(mut seen, clone(term)) {
             continue
         }
-        let df = store.totals(tx, stats, Posting(clone(term), 0, 0))?.count
+        let df = document_frequency(tx, s.stats, clone(term))?
         if df != 0 {
             list.push(mut terms,
-                Weighted(term: take term, weight: inverse_frequency(corpus.count, df)))
+                Weighted(term: take term, weight: inverse_frequency(documents, df)))
         }
     }
     if list.len(terms) == 0 {
         return Ok(None)
     }
-    Ok(Some(Scoring(terms: take terms, params: params, mean: tokens / n)))
+    Ok(Some(Scoring(terms: take terms, params: params, mean: mean)))
 }
 
-/// Rank candidates by the least frequent term in `text`, for a predicate that
-/// requires every analyzed term. `qualify` still checks the full predicate.
-/// A missing term proves there can be no match. Ties use the first query term.
+/// Rank candidate passages by the least frequent term in `text`, for a
+/// predicate that requires every analyzed term. `qualify` still checks the
+/// full predicate. A missing term proves there can be no match. Ties use the
+/// first query term.
 pub fn query_rarest[K, V](tx: store.Tx, s: Text[K, V], text: String, k: u64, params: Bm25,
-    qualify: scoped fn(K) -> Result[Membership, store.Error]) -> Result[List[Hit[K]], store.Error] {
-    let corpus = store.totals(tx, s.stats, Corpus)?
-    if k == 0 || corpus.sum == 0 {
+    qualify: scoped fn(K, u64) -> Result[Membership, store.Error]) -> Result[List[Hit[K]],
+    store.Error] {
+    if k == 0 {
+        return Ok(list.new())
+    }
+    let Some((documents, mean)) = corpus_of(tx, s.stats)? else {
         return Ok(list.new())
     }
     let mut rarest: Option[(String, u64)] = None
     for take term in tokenize(tokenizer(clone(s.stop_words)), text) {
-        let df = store.totals(tx, s.stats, Posting(clone(term), 0, 0))?.count
+        let df = document_frequency(tx, s.stats, clone(term))?
         if df == 0 {
             return Ok(list.new())
         }
@@ -1075,50 +1824,55 @@ pub fn query_rarest[K, V](tx: store.Tx, s: Text[K, V], text: String, k: u64, par
         return Ok(list.new())
     }
     let mut terms: List[Weighted] = list.new()
-    list.push(mut terms, Weighted(term: take term, weight: inverse_frequency(corpus.count, df)))
-    let n: f64 = float.from_int(corpus.count)
-    let tokens: f64 = float.from_int(corpus.sum)
-    let scoring = Scoring(terms: take terms, params: params, mean: tokens / n)
+    list.push(mut terms, Weighted(term: take term, weight: inverse_frequency(documents, df)))
+    let scoring = Scoring(terms: take terms, params: params, mean: mean)
     query_ranked(tx, s, k, scoring, Every, scoped fn(_key: K) -> u64 {
         0
     }, qualify)
 }
 
-// A generation's ceiling stands above every score a row of it can take. Each
-// term's greatest contribution over a Pareto frontier is within a few
+// A generation's ceiling stands above every score a passage of it can take.
+// Each term's greatest contribution over a Pareto frontier is within a few
 // roundings of the greatest over the pairs it dominates (each of the
 // contribution's five correctly rounded operations errs by at most 2^-53
 // relatively, and the exact contribution grows with tf), so it is raised by
-// 2^-48 before the terms are summed in query order as a row's score is.
+// 2^-48 before the terms are summed in query order as a passage's score is.
 const CEILING_SLACK: f64 = 1.0000000000000036
 
-// The ceiling of generation `g` under `scoring`, None when it holds no query
-// term.
-fn generation_ceiling[K, V](tx: store.Tx, s: Text[K, V], scoring: Scoring, g: u32) -> Result[Option[
-    f64], store.Error] {
+// Each query term's TermMeta in generation `g`, in query order, and the
+// generation's ceiling under `scoring`, None when it holds no query term.
+fn generation_terms[K, V](tx: store.Tx, s: Text[K, V], scoring: Scoring, g: u32) -> Result[(Option[
+    f64], List[Option[TermMeta]]), store.Error] {
+    let mut metas: List[Option[TermMeta]] = list.with_capacity(list.len(scoring.terms))
     let mut sum: f64 = 0.0
     let mut held = false
     for weighted in scoring.terms {
-        let Some(Ceiling(frontier: take pairs)) = store.fetch(tx, s.derived.ceilings,
-            (g, clone(weighted.term)))? else {
-            continue
-        }
-        let mut most: f64 = 0.0
-        for (tf, length) in pairs {
-            let value = contribution(scoring.params, length_norm(scoring, length), weighted.weight,
-                tf)
-            if float.gt(value, most) {
-                most = value
+        let found = store.fetch(tx, s.derived.meta, (g, clone(weighted.term)))?
+        if let Some(meta) = view found {
+            let most = match meta {
+                Inline(pairs, _) => pair_bound(scoring, weighted.weight, pairs),
+                Split(fences) => {
+                    let mut most: f64 = 0.0
+                    for fence in fences {
+                        let value = pair_bound(scoring, weighted.weight, fence.frontier)
+                        if float.gt(value, most) {
+                            most = value
+                        }
+                    }
+                    most
+                },
             }
+            sum += most * CEILING_SLACK
+            held = true
         }
-        sum += most * CEILING_SLACK
-        held = true
+        list.push(mut metas, take found)
     }
-    Ok(if held {
+    let ceiling = if held {
         Some(sum)
     } else {
         None
-    })
+    }
+    Ok((ceiling, take metas))
 }
 
 // Ceiling descending, then oldest first.
@@ -1127,17 +1881,13 @@ fn by_ceiling(left: (f64, u64), right: (f64, u64)) -> Order {
         Less
     } else if float.lt(left.0, right.0) {
         Greater
-    } else if left.1 < right.1 {
-        Less
-    } else if left.1 > right.1 {
-        Greater
     } else {
-        Equal
+        compare_u64(left.1, right.1)
     }
 }
 
 fn query_ranked[K, V](tx: store.Tx, s: Text[K, V], k: u64, scoring: Scoring, filter: Filter,
-    ordinal: scoped fn(K) -> u64, qualify: scoped fn(K) -> Result[Membership, store.Error]) ->
+    ordinal: scoped fn(K) -> u64, qualify: scoped fn(K, u64) -> Result[Membership, store.Error]) ->
     Result[List[Hit[K]], store.Error] {
     let mut best: List[RankedHit[K]] = list.new()
     let mut tail: std.set.Set[Bytes] = std.set.new()
@@ -1148,7 +1898,7 @@ fn query_ranked[K, V](tx: store.Tx, s: Text[K, V], k: u64, scoring: Scoring, fil
             // No published base for this transaction: score every row.
             let mut rows = store.range(tx, s.docs, Unbounded, Unbounded)?
             while let Some((take key, take value)) = store.next_in(tx, mut rows)? {
-                score_row(mut best, k, s, scoring, take key, value, filter, ordinal, qualify)?
+                score_row(mut best, k, s, scoring, key, value, filter, ordinal, qualify)?
             }
             return Ok(ranked_hits(take best))
         }
@@ -1156,7 +1906,7 @@ fn query_ranked[K, V](tx: store.Tx, s: Text[K, V], k: u64, scoring: Scoring, fil
         for take (take key, take value) in take rows {
             let _ = std.set.insert(mut tail, key_bytes(s.derived.primary, key))
             if let Some(row) = value {
-                score_row(mut best, k, s, scoring, take key, row, filter, ordinal, qualify)?
+                score_row(mut best, k, s, scoring, key, row, filter, ordinal, qualify)?
             }
         }
         let Some(take at) = take after else {
@@ -1166,22 +1916,26 @@ fn query_ranked[K, V](tx: store.Tx, s: Text[K, V], k: u64, scoring: Scoring, fil
     }
     // Generations in ceiling order raise the heap's floor soonest. Once the
     // heap is full, a generation whose ceiling is below its worst score holds
-    // no row that can enter, and neither does any after it in this order, so
-    // their headers, postings and scores are never read.
+    // no passage that can enter, and neither does any after it in this
+    // order, so their blocks are never read.
     let generations = store.projection_row(tx, s.projection)?.generations
     let mut order: List[(f64, u64)] = list.with_capacity(list.len(generations))
+    let mut metas: List[List[Option[TermMeta]]] = list.with_capacity(list.len(generations))
     for at in 0u64 .. list.len(generations) {
-        if let Some(ceiling) = generation_ceiling(tx, s, scoring, generations[at].id)? {
-            list.push(mut order, (ceiling, at))
+        let (ceiling, take found) = generation_terms(tx, s, scoring, generations[at].id)?
+        if let Some(bound) = ceiling {
+            list.push(mut order, (bound, at))
         }
+        list.push(mut metas, take found)
     }
     std.list.sort(mut order, by_ceiling)
     for (ceiling, at) in order {
         if list.len(best) == k && float.lt(ceiling, best[0].hit.score) {
             break
         }
-        block_max_generation(mut best, k, tx, s, scoring, generations, at, tail, filter, ordinal,
-            qualify)?
+        let found = replace(mut metas[at], list.new())
+        block_max_generation(mut best, k, tx, s, scoring, generations, at, take found, tail, filter,
+            ordinal, qualify)?
     }
     Ok(ranked_hits(take best))
 }
