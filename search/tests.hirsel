@@ -51,8 +51,8 @@ fn open_docs(clock: Clock, random: Random, take stop_words: List[String]) -> (st
     let mut d = result.unwrap(store.declare(db, Migrate))
     let doc_codec: std.codec.Codec[Doc] = std.codec.of()
     let mut decl = result.unwrap(store.declare_table(mut d, "docs", std.codec.key_u64(), doc_codec))
-    let text = result.unwrap(
-        search.declare(mut d, mut decl, "body", take stop_words, code.describe(doc_terms)))
+    let text = result.unwrap(search.declare(mut d, mut decl, "body",
+        search.tokenizer(take stop_words), code.describe(doc_terms)))
     let docs = result.unwrap(store.finish(mut d, take decl))
     let _ = result.unwrap(store.seal(mut db, take d))
     (take db, docs, take text)
@@ -125,7 +125,8 @@ fn disk_search_schema(mut d: store.Declare) -> Result[(Docs, search.Text[u64, Do
     store.ProjectionDecl), store.Error] {
     let codec: std.codec.Codec[Doc] = std.codec.of()
     let mut decl = store.declare_table(mut d, "docs", std.codec.key_u64(), codec)?
-    let text = search.declare(mut d, mut decl, "body", stop_the(), code.describe(doc_terms))?
+    let text = search.declare(mut d, mut decl, "body", search.tokenizer(stop_the()),
+        code.describe(doc_terms))?
     let docs = store.finish(mut d, take decl)?
     let projection = store.projection(mut d, "body")?
     Ok((take docs, take text, take projection))
@@ -1229,8 +1230,8 @@ fn open_analyzed(clock: Clock, random: Random) -> (store.Db, store.Table[u64, An
     let mut d = result.unwrap(store.declare(db, Migrate))
     let row_codec: std.codec.Codec[Analyzed] = std.codec.of()
     let mut decl = result.unwrap(store.declare_table(mut d, "docs", std.codec.key_u64(), row_codec))
-    let text = result.unwrap(
-        search.declare(mut d, mut decl, "body", list.new(), code.describe(analyzed_terms)))
+    let text = result.unwrap(search.declare(mut d, mut decl, "body", search.tokenizer(list.new()),
+        code.describe(analyzed_terms)))
     let docs = result.unwrap(store.finish(mut d, take decl))
     let _ = result.unwrap(store.seal(mut db, take d))
     (take db, docs, take text)
@@ -1392,6 +1393,147 @@ fn packed_scores_rank_parity(clock: Clock, random: Random) -> Result[(), ()] wai
             }
             if !exact(hits, ranking, k) {
                 fail("search parity: packed scores rank differently from brute-force BM25")
+            }
+        }
+    }
+    result.unwrap(store.close(take db))
+    Ok(())
+}
+
+// The analyzer of `bounded_terms`: no stop words, terms of at most 8 bytes.
+fn bounded() -> search.Tokenizer {
+    search.max_term_bytes(search.tokenizer(list.new()), 8)
+}
+
+fn bounded_terms(_id: u64, row: Doc) -> Result[search.Terms, Capacity] {
+    Ok(search.analyze(bounded(), row.body))
+}
+
+fn bounded_query(tx: store.Tx, s: search.Text[u64, Doc], text: String, rarest: bool) -> Found {
+    if rarest {
+        return search.query_rarest(tx, s, text, 10, search.defaults(), scoped fn(_id: u64,
+            _passage: u64) -> Result[search.Membership, store.Error] {
+            Ok(Individual)
+        })
+    }
+    search.query(tx, s, text, 10, search.defaults(), scoped fn(_id: u64) -> bool {
+        true
+    })
+}
+
+/// bug: a term over the analyzer's byte bound is indexed, counts in a
+/// passage's length or document frequency, is measured before case folding,
+/// or is dropped on one side of index and query only, so a query naming it
+/// loses its other terms' hits (query_rarest answers nothing).
+/// oracle: hand-derived tokens and postings, and brute-force BM25 over the
+/// analyses written out by hand without the dropped terms.
+@test
+fn term_bound_drops_long_terms(clock: Clock, random: Random) -> Result[(), ()] waits {
+    // `ǰab` is 4 bytes but folds to 5 (`j`, U+030C, `ab`); `ǰ` folds to 3.
+    let tokens = search.tokenize(search.max_term_bytes(search.tokenizer(list.new()), 4),
+        "abcd abcde ǰab ǰ")
+    if list.len(tokens) != 2 || tokens[0] != "abcd" || tokens[1] != "j\u{30c}" {
+        fail("term bound: the 4-byte analyzer kept the wrong tokens")
+    }
+    // Stop entries unsorted, repeated and multi-word, folded like text.
+    let mut stop: List[String] = list.new()
+    for entry in ["the", "Zeta y", "THE", "Beta", "y"] {
+        list.push(mut stop, string.from(entry))
+    }
+    let left = search.tokenize(search.tokenizer(take stop), "alpha The beta y zeta omega")
+    if list.len(left) != 2 || left[0] != "alpha" || left[1] != "omega" {
+        fail("term bound: the stop list kept the wrong tokens")
+    }
+    let mut longest = string.new()
+    for _ in 0u64 .. 255 {
+        string.push(mut longest, "a")
+    }
+    let mut over = clone(longest)
+    string.push(mut over, "b")
+    let mut both = clone(longest)
+    string.push(mut both, " ")
+    string.push(mut both, over)
+    let kept = search.tokenize(search.tokenizer(list.new()), both)
+    if list.len(kept) != 1 || kept[0] != longest {
+        fail("term bound: the default analyzer does not keep exactly 255 bytes")
+    }
+    let bodies: Inline[String, 2] = [string.from("red supercalifragilistic red"), string.from(
+        "blue red ǰǰǰab abcdefgh")]
+    // Row 0 holds `red` twice in 2 tokens; row 1 `blue`, `red` and the
+    // 8-byte `abcdefgh` in 3, its 11-byte folded `ǰǰǰab` dropped.
+    let mut rows: List[Analyzed] = list.new()
+    let mut zero: List[(String, u64)] = list.new()
+    list.push(mut zero, (string.from("red"), 2u64))
+    list.push(mut rows, Analyzed(length: 2, terms: take zero))
+    let mut one: List[(String, u64)] = list.new()
+    list.push(mut one, (string.from("blue"), 1u64))
+    list.push(mut one, (string.from("red"), 1u64))
+    list.push(mut one, (string.from("abcdefgh"), 1u64))
+    list.push(mut rows, Analyzed(length: 3, terms: take one))
+    let want_postings: Inline[u64, 2] = [1, 3]
+    for key in 0u64 .. 2 {
+        let analyzed = search.analyze(bounded(), bodies[key])
+        let Ok(twin) = analyzed_terms(key, clone(rows[key])) else {
+            fail("term bound: the hand analysis does not count")
+        }
+        if search.postings(analyzed) != want_postings[key] || search.postings(twin) !=
+            want_postings[key] {
+            fail("term bound: analyze and counted postings disagree")
+        }
+    }
+    let mut db = result.unwrap(store.memory(clock, random,
+        store.writer_opening(Memory, 1074790400u64, store.default_settings())))
+    let mut d = result.unwrap(store.declare(db, Migrate))
+    let doc_codec: std.codec.Codec[Doc] = std.codec.of()
+    let mut decl = result.unwrap(store.declare_table(mut d, "docs", std.codec.key_u64(), doc_codec))
+    let text = result.unwrap(
+        search.declare(mut d, mut decl, "body", bounded(), code.describe(bounded_terms)))
+    let docs = result.unwrap(store.finish(mut d, take decl))
+    let _ = result.unwrap(store.seal(mut db, take d))
+    let mut held: List[String] = list.new()
+    for body in bodies {
+        list.push(mut held, clone(body))
+    }
+    let loaded = result.unwrap(store.run(mut db, None, (store.copy_env(docs), take held), fn(mut tx,
+        input) -> Result[(), store.Error] {
+        for key in 0u64 .. list.len(input.1) {
+            store.put(mut tx, input.0, key, Doc(body: clone(input.1[key]), published: true))?
+        }
+        Ok(())
+    }))
+    if let Committed(_) = loaded {} else {
+        fail("term bound: the rows did not commit")
+    }
+    project_idle(mut db)
+    let queries: Inline[(String, String), 3] = [(string.from("supercalifragilistic red"),
+        string.from("red")), (string.from("ǰǰǰab abcdefgh"), string.from("abcdefgh")), (string.from(
+        "supercalifragilistic"), string.new())]
+    for (q, counted_q) in queries {
+        let mut terms: List[String] = list.new()
+        if string.byte_len(counted_q) > 0 {
+            list.push(mut terms, clone(counted_q))
+        }
+        let ranking = if list.len(terms) == 0 {
+            list.new()
+        } else {
+            analyzed_ranking(rows, terms)
+        }
+        for rarest in [false, true] {
+            let read_handle = result.unwrap(store.reader(db))
+            let q_text: String = clone(q)
+            let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None, (
+                store.copy_env(text), take q_text, rarest), fn(tx, input) -> Found {
+                bounded_query(tx, input.0, input.1, input.2)
+            }))
+            let Seen(take seen) = take looked else {
+                fail("term bound: the look did not run")
+            }
+            let found: Found = clone(seen.value)
+            let Ok(hits) = take found else {
+                fail("term bound: a query failed")
+            }
+            if !exact(hits, ranking, 10) {
+                fail("term bound: a query ranks differently from the bounded analyses")
             }
         }
     }
@@ -1902,8 +2044,8 @@ fn open_notes(clock: Clock, random: Random) -> (store.Db, Notes, search.Text[Str
     let doc_codec: std.codec.Codec[Doc] = std.codec.of()
     let mut decl = result.unwrap(
         store.declare_table(mut d, "notes", std.codec.key_string(), doc_codec))
-    let text = result.unwrap(
-        search.declare(mut d, mut decl, "body", stop_the(), code.describe(note_terms)))
+    let text = result.unwrap(search.declare(mut d, mut decl, "body", search.tokenizer(stop_the()),
+        code.describe(note_terms)))
     let notes = result.unwrap(store.finish(mut d, take decl))
     let _ = result.unwrap(store.seal(mut db, take d))
     (take db, notes, take text)

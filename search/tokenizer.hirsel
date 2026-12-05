@@ -1,29 +1,49 @@
-pub opaque type Tokenizer {
-    stop: std.set.Set[String]
+/// An analyzer: Unicode word segmentation with case folding, then two
+/// filters. A folded word in `stop` is dropped, and so is one longer than
+/// `max_term_bytes` UTF-8 bytes. A dropped word is not a token: it counts in
+/// no passage's length and matches no query.
+pub opaque type Tokenizer: shareable + send {
+    // Folded stop words, ascending, without repeats.
+    stop: List[String],
+    max_term_bytes: u64
 }
 
+/// The longest folded term, in UTF-8 bytes, that `tokenizer` keeps.
+pub const MAX_TERM_BYTES: u64 = 255
+
+/// The analyzer that drops `stop_words` (each folded and segmented as text
+/// is) and every term longer than `MAX_TERM_BYTES` bytes.
 pub fn tokenizer(stop_words: List[String]) -> Tokenizer {
-    let mut stop: std.set.Set[String] = std.set.new()
+    let mut stop: List[String] = list.new()
     for entry in stop_words {
         for take word in words(entry) {
-            let _ = std.set.insert(mut stop, take word)
+            list.push(mut stop, take word)
         }
     }
-    Tokenizer(stop: take stop)
+    std.list.sort_ordered(mut stop)
+    std.list.dedup(mut stop)
+    Tokenizer(stop: take stop, max_term_bytes: MAX_TERM_BYTES)
+}
+
+/// `t` keeping only terms of at most `limit` folded UTF-8 bytes. A longer
+/// term is dropped whole, never split.
+pub fn max_term_bytes(take t: Tokenizer, limit: u64) -> Tokenizer {
+    let Tokenizer(stop: take stop, max_term_bytes: _) = take t
+    Tokenizer(stop: take stop, max_term_bytes: limit)
 }
 
 pub fn tokenize(t: Tokenizer, text: String) -> List[String] {
     let mut kept: List[String] = list.new()
     for take token in words(text) {
-        if !stopped(t, token) {
+        if !dropped(t, token) {
             list.push(mut kept, take token)
         }
     }
     take kept
 }
 
-fn stopped(t: Tokenizer, word: String) -> bool {
-    std.set.contains(t.stop, word)
+fn dropped(t: Tokenizer, word: String) -> bool {
+    string.byte_len(word) > t.max_term_bytes || result.is_ok(std.list.binary_search(t.stop, word))
 }
 
 type WordClass: key =

@@ -673,7 +673,7 @@ pub opaque type Text[K, V]: shareable + send {
     projection: store.ProjectionDecl,
     derived: Derived[K, V],
     name: String,
-    stop_words: List[String]
+    analyzer: Tokenizer
 }
 
 pub opaque type Bm25 {
@@ -893,10 +893,10 @@ fn sub_table[J, W](mut d: store.Declare, name: String, suffix: String, take key:
 /// generations of packed postings, and the projector's tables `name.terms`,
 /// `name.blocks` and `name.mentions`. `terms` gives a row's analysis,
 /// normally `Ok(search.analyze(analyzer, text))` or
-/// `Ok(search.passages(analyzer, texts))`. Its analyzer must use
-/// `stop_words`, which `query` applies to query text.
+/// `Ok(search.passages(analyzer, texts))`. `query` tokenizes query text with
+/// `analyzer`, so `terms` must analyze rows with the same one.
 pub fn declare[K, V](mut d: store.Declare, mut t: store.TableDecl[K, V], name: String,
-    take stop_words: List[String], terms: StaticFn[fn(K, V) -> Result[Terms, Capacity]]) -> Result[
+    take analyzer: Tokenizer, terms: StaticFn[fn(K, V) -> Result[Terms, Capacity]]) -> Result[
     Text[K, V], store.Error] {
     let docs = store.declared_table(t)?
     let stats = store.aggregate(mut d, mut t, suffixed(name, ".stats"), terms, group_key())?
@@ -922,7 +922,7 @@ pub fn declare[K, V](mut d: store.Declare, mut t: store.TableDecl[K, V], name: S
         apply: applier, merge: merger, drop: dropper)
     store.projector(mut d, projection, docs, Local, fold, CADENCE, FOLD_STEPS)?
     Ok(Text(docs: take docs, stats: take stats, projection: take projection, derived: take derived,
-        name: string.from(name), stop_words: take stop_words))
+        name: string.from(name), analyzer: take analyzer))
 }
 
 /// The store's handle on the statistics aggregate.
@@ -1790,7 +1790,7 @@ pub fn snippet(analyzer: Tokenizer, query_text: String, document_text: String, m
     visit_words(document_text, scoped fn(take word: String, start: u64, end: u64) {
         let first = scalars_to(document_text, mut byte_at, mut scalar_at, start)
         let last = scalars_to(document_text, mut byte_at, mut scalar_at, end)
-        if !stopped(analyzer, word) {
+        if !dropped(analyzer, word) {
             if let Some(slot) = map.get(slots, word) {
                 list.push(mut matched, (list.len(spans), slot))
             }
@@ -2156,7 +2156,7 @@ fn scoring_of[K, V](tx: store.Tx, s: Text[K, V], text: String, params: Bm25) -> 
     }
     let mut seen: std.set.Set[String] = std.set.new()
     let mut terms: List[Weighted] = list.new()
-    for take term in tokenize(tokenizer(clone(s.stop_words)), text) {
+    for take term in tokenize(s.analyzer, text) {
         if !std.set.insert(mut seen, clone(term)) {
             continue
         }
@@ -2186,7 +2186,7 @@ pub fn query_rarest[K, V](tx: store.Tx, s: Text[K, V], text: String, k: u64, par
         return Ok(list.new())
     }
     let mut rarest: Option[(String, u64)] = None
-    for take term in tokenize(tokenizer(clone(s.stop_words)), text) {
+    for take term in tokenize(s.analyzer, text) {
         let df = document_frequency(tx, s.stats, clone(term))?
         if df == 0 {
             return Ok(list.new())

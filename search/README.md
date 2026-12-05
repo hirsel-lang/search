@@ -12,7 +12,7 @@ passage of one row.
 
 ## Declaring
 
-Call `search.declare(mut d, mut t, name, stop_words, terms)` between
+Call `search.declare(mut d, mut t, name, analyzer, terms)` between
 `store.declare_table` and `store.finish`. `terms` is a described function
 `fn(K, V) -> Result[search.Terms, Capacity]`, normally
 
@@ -25,10 +25,16 @@ fn stop_words() -> List[String] {
     words
 }
 
+fn analyzer() -> search.Tokenizer {
+    search.tokenizer(stop_words())
+}
+
 fn body_terms(_id: u64, doc: Doc) -> Result[search.Terms, Capacity] {
-    Ok(search.analyze(search.tokenizer(stop_words()), doc.body))
+    Ok(search.analyze(analyzer(), doc.body))
 }
 ```
+
+and `analyzer` is `analyzer()`.
 
 `search.analyze` makes the whole text one passage, ordinal 0.
 `search.passages(analyzer, texts)` takes `(ordinal, text)` pairs in
@@ -40,8 +46,8 @@ analysis no tokenizer could produce. `search.Term` is opaque, so these are
 the only ways to make `Terms`. `search.postings(terms)` counts the postings
 a row's analysis writes, one per distinct term per passage that holds it.
 
-Its analyzer must use the same `stop_words` that `declare` receives, because
-`query` tokenizes query text with them.
+`terms` must analyze rows with the analyzer that `declare` receives, because
+`query` tokenizes query text with it.
 
 `declare` puts these records on the table:
 
@@ -149,6 +155,15 @@ canonical normalization, accent stripping, or stemming. Each stop-list
 entry is segmented and folded the same way, and each resulting word is removed
 from both document and query tokens. Pass an empty list to keep every token.
 Postings store term frequency. They omit positions.
+
+The analyzer also drops every folded term longer than
+`search.MAX_TERM_BYTES` (255) UTF-8 bytes; `search.max_term_bytes(analyzer,
+n)` sets the bound to `n`. The bound counts folded bytes: `ǰ` is two bytes
+but folds to `j` and a combining caron, three. A dropped term is dropped whole, like
+Lucene's `LengthFilter`, not split into prefixes: a byte split could end
+mid-scalar, and its fragments would be terms no word holds that collide with
+real ones and inflate their document frequencies. Like a stop word, a dropped
+term counts in no passage's length and matches no query.
 
 ## Querying
 
@@ -337,6 +352,11 @@ Each query scores every row in the unprojected tail. Projector steps move those 
   analyses, with term frequencies 1 to 10^6, token counts 1 to 10^9, ties
   and a partial last block for every term, and checks each query against a
   brute-force BM25 over those analyses, scores and key order exactly.
+- `term_bound_drops_long_terms` checks hand-derived tokens at the 4-byte
+  and default 255-byte bounds, including a term that folding pushes over,
+  and an unsorted, repeated stop list. Over an index with an 8-byte bound,
+  `query` and `query_rarest` must equal brute-force BM25 over the analyses
+  without the dropped terms, including queries that name a dropped term.
 - `ceiling_skips_generations` folds sixteen low-scoring generations of
   split terms and then one high-scoring generation, and requires the top
   five to equal brute-force BM25 with no block read in the sixteen low

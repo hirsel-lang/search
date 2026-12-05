@@ -208,7 +208,7 @@ pub fn query_fuzzy[K, V](tx: store.Tx, s: Text[K, V], text: String, k: u64, max_
     let mut indices: Map[String, u64] = map.new()
     let mut expansions: List[Expansion] = list.new()
     let mut seen: std.set.Set[String] = std.set.new()
-    for take token in tokenize(tokenizer(clone(s.stop_words)), text) {
+    for take token in tokenize(s.analyzer, text) {
         if std.set.insert(mut seen, clone(token)) {
             expand_token(tx, s.stats, token, max_edits, prefix_len, max_expansions, mut indices,
                 mut expansions)?
