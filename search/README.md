@@ -112,6 +112,19 @@ rebuilds the statistics and requests a rebuild of the generations;
 `store.index_build_step` finishes the statistics. `statistics(s)` returns
 the store's aggregate handle.
 
+### Residency
+
+`search.set_residency(mut db, s, r)` sets every table `declare` derived for
+`s` to `store.Residency` `r` (`Memory` or `Tiered`): `name.stats`,
+`name.terms`, `name.blocks` and `name.mentions`, each through
+`store.set_residency`. The source table and any other index on it keep
+their own residency, so a table that a query scans in full, such as a
+symbol table under a gram band, stays Memory while its postings go Tiered.
+Each change is its own schema commit; if one fails, calling again finishes
+the rest. Only a disk store holds Tiered tables, and a store with one needs
+a step budget on every `store.run` and `store.look`. Queries return the same
+hits, passages and score bits under either residency.
+
 ## Tokenizer
 
 The analyzer segments Unicode scalars using a lexical subset of the Unicode
@@ -299,9 +312,15 @@ Each query scores every row in the unprojected tail. Projector steps move those 
   fresh analysis; the live postings are a fresh fold's, as many as
   `search.postings` counts for the rows; and the statistics'
   sums are the live passages, tokens and each term's postings. The live
-  generations must also meet the cadence's bound. The law fails if no
-  history published, merged, rebuilt, tied two passages of a row, reached
-  idle, or replayed a merge and a generation.
+  generations must also meet the cadence's bound. Each history also drives
+  a disk twin through the same writes, projector steps, replays and
+  rebuilds; after its first publish `search.set_residency` makes the twin's
+  derived tables Tiered, and every few rounds the twin closes and reopens,
+  so its pages are read Cold from its packs. Every query on the twin must
+  equal the in-memory store's hits, keys, passages and score bits (O3). The
+  law fails if no history published, merged, rebuilt, tied two passages of
+  a row, reached idle, replayed a merge and a generation, or reopened its
+  Tiered twin.
 - `inline_split_crossings` folds 300 rows under 404-byte keys a page at a
   time, so `red` and `shrink` grow inline, split, and coarsen past the
   fences a TermMeta page holds, and each `soloI`, a term of one row, owns

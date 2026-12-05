@@ -930,6 +930,25 @@ pub fn statistics[K, V](s: Text[K, V]) -> store.Aggregate[Term] {
     clone(s.stats)
 }
 
+/// Sets the residency of every table `declare` derived for `s`: the
+/// statistics aggregate `name.stats` and the projector's `name.terms`,
+/// `name.blocks` and `name.mentions`, each through `store.set_residency`.
+/// The source table and any other index on it keep their own residency.
+/// Each change is its own schema commit, so a failure leaves the earlier
+/// ones applied; calling again finishes the rest, since a table already at
+/// `r` is left as it is.
+pub fn set_residency[K, V](mut db: store.Db, s: Text[K, V], r: store.Residency) -> Result[(),
+    store.Error] waits {
+    let (_, stats) = store.aggregate_identity(s.stats)
+    let (_, meta) = store.table_identity(s.derived.meta)
+    let (_, blocks) = store.table_identity(s.derived.blocks)
+    let (_, mentions) = store.table_identity(s.derived.mentions)
+    for id in [stats, meta, blocks, mentions] {
+        store.set_residency(mut db, id, r)?
+    }
+    Ok(())
+}
+
 /// Rebuilds the statistics from the table's first row and requests a
 /// rebuild of the postings' generations. Queries answer NotReady until
 /// `store.index_build_step` finishes the statistics; until the projector's

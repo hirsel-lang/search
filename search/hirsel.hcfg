@@ -41,6 +41,7 @@ pkg_v1.Package(
             "example")],
         root_limit: Some(67108864),
         grants: [Clock, Random, Tasks, Dir(".")],
-        runs: [],
+        runs: [("hirsel.ai/search@1/tests/block_max_differential", TestRun(
+            root_limit: Some(268435456)))],
     )),
 )

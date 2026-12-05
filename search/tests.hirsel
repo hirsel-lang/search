@@ -722,20 +722,28 @@ type Diff {
     unit_ties: u64,
     idle: u64,
     merge_replays: u64,
-    replays: u64
+    replays: u64,
+    tiered_reopens: u64
 }
 
 // Steps the projector up to `rounds` times with pages of 1 to 300 rows, so
 // passes and merges stop between pages, and replays the written pages after
 // a quarter of the steps, while a pass or merge is open; true when it
-// reached idle.
-fn step_body(mut db: store.Db, text: search.Text[u64, Doc], mut state: u64, rounds: u64,
-    mut tally: Diff) -> bool waits {
+// reached idle. The disk twin takes the same replays and steps.
+fn step_body(mut db: store.Db, text: search.Text[u64, Doc], mut twin: Twin, mut state: u64,
+    rounds: u64, mut tally: Diff) -> bool waits {
     for _ in 0u64 .. rounds {
         if draw(mut state) % 4 == 0 {
-            replay(mut db, text, 1 + draw(mut state) % 300, mut tally)
+            let limit = 1 + draw(mut state) % 300
+            replay(mut db, text, limit, mut tally)
+            let mut ignored = new_diff()
+            replay(mut twin.db, twin.text, limit, mut ignored)
         }
         let rows = 1 + draw(mut state) % 300
+        if let Error(_) = store.project_step(mut twin.db, "body",
+            store.Limits(rows: rows, byte_limit: 1048576)) {
+            fail("search differential: a disk twin's projector step failed")
+        }
         match store.project_step(mut db, "body", store.Limits(rows: rows, byte_limit: 1048576)) {
             Ok(Published(_)) => {
                 tally.published += 1
@@ -789,12 +797,18 @@ fn admits(m: u64, id: u64) -> bool {
     m == 0 || id % m != 0
 }
 
+// Every differential transaction and look carries this step budget, which
+// a store with a Tiered collection requires (`Missing("steps")` without one)
+// and no history reaches.
+const DIFF_STEPS: u64 = 1099511627776u64
+
 // Runs the steps, then the query, in one transaction, so the query sees its
 // own writes in the tail.
 fn diff_run(mut db: store.Db, docs: Docs, text: search.Text[u64, Doc], take steps: List[Step],
     q: String, k: u64, m: u64) -> Found waits {
-    let ran = result.unwrap(store.run(mut db, None, (store.copy_env(docs), store.copy_env(text),
-        take steps, store.copy_env(q), k, m), fn(mut tx, input) -> Result[Found, store.Error] {
+    let ran = result.unwrap(store.run(mut db, Some(DIFF_STEPS), (store.copy_env(docs),
+        store.copy_env(text), take steps, store.copy_env(q), k, m), fn(mut tx, input) -> Result[
+        Found, store.Error] {
         for step in input.2 {
             match step {
                 Put(key, body) => store.put(mut tx, input.0, key, doc(body, true))?,
@@ -815,9 +829,9 @@ fn diff_run(mut db: store.Db, docs: Docs, text: search.Text[u64, Doc], take step
 }
 
 fn diff_look(db: store.Db, text: search.Text[u64, Doc], q: String, k: u64, m: u64) -> Found waits {
-    let read_handle = result.unwrap(store.reader(db, 0u64))
-    let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None,
-        (store.copy_env(text), store.copy_env(q), k, m), fn(tx, input) -> Found {
+    let read_handle = result.unwrap(store.reader(db, store.READER_PIN_MIN))
+    let looked = result.unwrap(store.look(read_handle, store.snapshot(db), Some(DIFF_STEPS), (
+        store.copy_env(text), store.copy_env(q), k, m), fn(tx, input) -> Found {
         search.query(tx, input.0, input.1, input.2, search.defaults(), scoped fn(id: u64) -> bool {
             admits(input.3, id)
         })
@@ -855,8 +869,8 @@ fn most_postings(model: List[Option[String]]) -> u64 {
 
 // Replays the projector's written pages (`search.replay_pages`).
 fn replay(mut db: store.Db, text: search.Text[u64, Doc], limit: u64, mut tally: Diff) waits {
-    let ran = result.unwrap(store.run(mut db, None, (store.copy_env(text), limit), fn(mut tx,
-        input) -> Result[(u64, u64), store.Error] {
+    let ran = result.unwrap(store.run(mut db, Some(DIFF_STEPS), (store.copy_env(text), limit), fn(
+        mut tx, input) -> Result[(u64, u64), store.Error] {
         search.replay_pages(mut tx, input.0, input.1)
     }))
     let Committed(take done) = take ran else {
@@ -888,13 +902,82 @@ fn check_index(mut db: store.Db, text: search.Text[u64, Doc]) waits {
     }
 }
 
+fn new_diff() -> Diff {
+    Diff(published: 0, merged: 0, rebuilt: 0, no_base: 0, own_writes: 0, deep: 0, straddles: 0,
+        filtered: 0, unit_ties: 0, idle: 0, merge_replays: 0, replays: 0, tiered_reopens: 0)
+}
+
+// O3's twin: the same schema on a disk store whose plan funds Tiered
+// collections, in its own directory under the test's.
+type Twin {
+    db: store.Db,
+    docs: Docs,
+    text: search.Text[u64, Doc],
+    directory: Dir,
+    options: store.Opening
+}
+
+fn twin_options() -> store.Opening {
+    let mut settings = store.default_settings()
+    settings.resident_limit = Some(268435456u64)
+    store.writer_opening(Directory, 2147483648u64, settings)
+}
+
+fn open_twin(d: Dir, tasks: Tasks, clock: Clock, random: Random, mut name: String) -> Twin waits {
+    let directory = result.unwrap(host.mkdtemp(d, mut name))
+    let options = twin_options()
+    let mut db = result.unwrap(store.open(tasks, directory, clock, random, options))
+    let (docs, text, _) = result.unwrap(store.bind_declaration(mut db, Migrate, disk_search_schema))
+    Twin(db: take db, docs: docs, text: take text, directory: directory, options: options)
+}
+
+// Closes the twin and opens its directory again, so every Tiered page and
+// block it reads next comes Cold from its packs.
+fn reopen_twin(tasks: Tasks, clock: Clock, random: Random, take twin: Twin) -> Twin waits {
+    let Twin(db: take db, directory: directory, options: options, ..) = take twin
+    result.unwrap(store.close(take db))
+    let mut reopened = result.unwrap(store.open(tasks, directory, clock, random, options))
+    let (docs, text, _) = result.unwrap(
+        store.bind_declaration(mut reopened, Open, disk_search_schema))
+    Twin(db: take reopened, docs: docs, text: take text, directory: directory, options: options)
+}
+
+// O3: the disk twin's top k is the Memory twin's, keys, passages and score
+// bits.
+fn same_hits(memory: Found, twin: Found) {
+    let Ok(left) = view memory else {
+        fail("search O3: a query failed on the Memory twin")
+    }
+    let Ok(right) = view twin else {
+        fail("search O3: a query failed on the Tiered twin")
+    }
+    if list.len(left) != list.len(right) {
+        fail("search O3: the Tiered top k differs in length from the Memory top k")
+    }
+    for i in 0u64 .. list.len(left) {
+        if left[i].key != right[i].key || left[i].passage != right[i].passage || float.to_bits64(
+            left[i].score) != float.to_bits64(right[i].score) {
+            fail("search O3: the Tiered top k differs from the Memory top k")
+        }
+    }
+}
+
 // One seeded history over KEYS rows: a bulk load, then rounds that write a
 // batch of puts and deletes, step the projector a few pages or to idle,
 // sometimes request a rebuild of its generations, and query inside the
 // writing transaction or through a look after it, with or without a filter.
-fn diff_history(clock: Clock, random: Random, seed: u64, mut tally: Diff) waits {
+// A disk twin takes every write, step, replay and rebuild. Once the Memory
+// twin first publishes, `search.set_residency` makes the twin's derived
+// tables Tiered; every few rounds after that the twin closes and reopens,
+// and a look on both twins follows at once (O3).
+fn diff_history(d: Dir, tasks: Tasks, clock: Clock, random: Random, seed: u64,
+    mut tally: Diff) waits {
     let (take opened, docs, text) = open_docs(clock, random, stop_the())
     let mut db = take opened
+    let mut name = string.with_capacity(64)
+    string.push(mut name, "search-tiered-")
+    let mut twin = open_twin(d, tasks, clock, random, mut name)
+    let mut tiered = false
     let mut model: List[Option[String]] = list.new()
     for _ in 0u64 .. KEYS {
         list.push(mut model, None)
@@ -949,12 +1032,20 @@ fn diff_history(clock: Clock, random: Random, seed: u64, mut tally: Diff) waits 
             _ => 0u64,
         }
         let inside = draw(mut state) % 2 == 0
+        let twin_steps: List[Step] = clone(steps)
         let found = if inside {
             diff_run(mut db, docs, text, take steps, q, k, m)
         } else {
             let _ = diff_run(mut db, docs, text, take steps, q, 0, 0)
             diff_look(db, text, q, k, m)
         }
+        let twin_found = if inside {
+            diff_run(mut twin.db, twin.docs, twin.text, take twin_steps, q, k, m)
+        } else {
+            let _ = diff_run(mut twin.db, twin.docs, twin.text, take twin_steps, q, 0, 0)
+            diff_look(twin.db, twin.text, q, k, m)
+        }
+        same_hits(found, twin_found)
         let ranking = admitted(model_ranking(model, q), m)
         if !based {
             tally.no_base += 1
@@ -986,6 +1077,7 @@ fn diff_history(clock: Clock, random: Random, seed: u64, mut tally: Diff) waits 
         if round >= 3 {
             if draw(mut state) % 9 == 0 {
                 let _ = result.unwrap(store.rebuild(mut db, "body"))
+                let _ = result.unwrap(store.rebuild(mut twin.db, "body"))
                 tally.rebuilt += 1
             }
             let before = tally.published
@@ -994,16 +1086,31 @@ fn diff_history(clock: Clock, random: Random, seed: u64, mut tally: Diff) waits 
             } else {
                 1 + draw(mut state) % 4
             }
-            if step_body(mut db, text, mut state, pages, mut tally) {
+            if step_body(mut db, text, mut twin, mut state, pages, mut tally) {
                 check_index(mut db, text)
                 tally.idle += 1
             }
             if tally.published > before {
                 based = true
             }
+            if based && !tiered {
+                result.unwrap(search.set_residency(mut twin.db, twin.text, Tiered))
+                tiered = true
+            } else if tiered && round % 5 == 0 {
+                let reopened = reopen_twin(tasks, clock, random, take twin)
+                twin = take reopened
+                tally.tiered_reopens += 1
+                let mut probe = state ^ round
+                let probe_q = draw_query(mut probe)
+                same_hits(diff_look(db, text, probe_q, 129, 0),
+                    diff_look(twin.db, twin.text, probe_q, 129, 0))
+            }
         }
     }
     result.unwrap(store.close(take db))
+    let Twin(db: take twin_db, ..) = take twin
+    result.unwrap(store.close(take twin_db))
+    result.unwrap(host.remove_tree(d, name))
 }
 
 /// bug: a block bound below one of its postings' contributions, a window
@@ -1020,18 +1127,23 @@ fn diff_history(clock: Clock, random: Random, seed: u64, mut tally: Diff) waits 
 /// oracle: brute-force BM25 over the test's model rows' passages, ties broken
 /// in key then passage order; O2's fresh fold of the rows; the cadence's
 /// stated bound G <= floor(log2(R + 1)) over Store's own folded rows.
+/// O3: a Cold read that returns a stale or partial block, page or value
+/// makes the Tiered twin rank differently from the Memory twin after
+/// `search.set_residency`, its cuts and a reopen.
+/// oracle (O3): the Memory twin's hits, keys, passages and score bits.
 @test
-fn block_max_differential(clock: Clock, random: Random) -> Result[(), ()] waits {
-    let mut tally = Diff(published: 0, merged: 0, rebuilt: 0, no_base: 0, own_writes: 0, deep: 0,
-        straddles: 0, filtered: 0, unit_ties: 0, idle: 0, merge_replays: 0, replays: 0)
+fn block_max_differential(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(),
+    ()] waits {
+    let mut tally = new_diff()
     for seed in 0u64 .. 3 {
-        diff_history(clock, random, seed * 104729 + 17, mut tally)
+        diff_history(d, tasks, clock, random, seed * 104729 + 17, mut tally)
     }
     if tally.published < 6 || tally.merged == 0 || tally.rebuilt == 0 || tally.no_base == 0 ||
         tally.own_writes == 0 || tally.deep == 0 || tally.straddles == 0 || tally.filtered == 0 ||
-        tally.unit_ties == 0 || tally.idle == 0 || tally.merge_replays == 0 || tally.replays == 0 {
+        tally.unit_ties == 0 || tally.idle == 0 || tally.merge_replays == 0 || tally.replays == 0 ||
+        tally.tiered_reopens == 0 {
         fail(
-            "search differential: a history never published, merged, rebuilt, queried without a base, queried its own writes, held a deep term, tied at k, filtered, tied two passages of a row, reached idle or replayed a merge and a generation")
+            "search differential: a history never published, merged, rebuilt, queried without a base, queried its own writes, held a deep term, tied at k, filtered, tied two passages of a row, reached idle, replayed a merge and a generation or reopened a Tiered twin")
     }
     Ok(())
 }
