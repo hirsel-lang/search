@@ -1,0 +1,63 @@
+// Search over a table with statistics only: the `name.stats` aggregate of
+// `declare`, with no projector and no derived tables. A query scans a range
+// of the table's rows, asks the caller's predicate about each before it
+// analyzes the row, and scores the rows it keeps with whole-table
+// statistics, as `query`'s tail scores its rows.
+/// A table's BM25 statistics, with no postings. `query_scan` reads it.
+pub opaque type Scan[K, V]: shareable + send {
+    docs: store.Table[K, V],
+    stats: store.Aggregate[Term],
+    primary: std.codec.Key[K],
+    terms: StaticFn[fn(K, V) -> Result[Terms, Capacity]],
+    stop_words: List[String]
+}
+
+/// Declares the aggregate `name.stats` on `t`, as `declare` does, and
+/// nothing else. `terms` gives a row's analysis, normally
+/// `Ok(search.analyze(analyzer, text))`. Its analyzer must use `stop_words`,
+/// which `query_scan` applies to query text.
+pub fn declare_scan[K, V](mut d: store.Declare, mut t: store.TableDecl[K, V], name: String,
+    take stop_words: List[String], terms: StaticFn[fn(K, V) -> Result[Terms, Capacity]]) -> Result[
+    Scan[K, V], store.Error] {
+    let docs = store.declared_table(t)?
+    let stats = store.aggregate(mut d, mut t, suffixed(name, ".stats"), terms, group_key())?
+    let primary = store.key_codec(docs)
+    Ok(Scan(docs: take docs, stats: take stats, primary: take primary, terms: terms,
+        stop_words: take stop_words))
+}
+
+/// The `k` best rows for `text` among the rows of `tx` from `low` to `high`
+/// that `qualify` keeps, best first, by BM25 with the statistics of every row
+/// `tx` sees, in range or not. `qualify` is asked once for every row in the
+/// range, before the row is analyzed; an `Excluded` row is neither analyzed
+/// nor scored, and a `Group` keeps only its best row. Equal scores rank in
+/// increasing primary key order. While the statistics build the query
+/// answers `NotReady` with their name.
+pub fn query_scan[K, V](tx: store.Tx, s: Scan[K, V], text: String, k: u64, params: Bm25,
+    take low: store.Bound[K], take high: store.Bound[K], qualify: scoped fn(K, V) -> Result[
+    Membership, store.Error]) -> Result[List[Hit[K]], store.Error] {
+    if k == 0 {
+        return Ok(list.new())
+    }
+    let Some(take scoring) = scoring_of(tx, s.stats, s.stop_words, text, params)? else {
+        return Ok(list.new())
+    }
+    let mut best: List[RankedHit[K]] = list.new()
+    let mut rows = store.range(tx, s.docs, take low, take high)?
+    while let Some((take key, take value)) = store.next_in(tx, mut rows)? {
+        let member = qualify(key, value)?
+        if let Excluded = member {
+            continue
+        }
+        let mention = mention_of((code.callable(s.terms))(key, value))?
+        let Some(score) = row_score(scoring, mention) else {
+            continue
+        }
+        let raw = key_bytes(s.primary, key)
+        if enters(best, k, raw, score) {
+            keep_hit(mut best, k, RankedHit(raw: take raw, hit: Hit(key: take key, score: score),
+                member: take member))
+        }
+    }
+    Ok(ranked_hits(take best))
+}

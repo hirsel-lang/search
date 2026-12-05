@@ -116,6 +116,23 @@ order. The caller's predicate still verifies each candidate that can rank.
 `search.rank(texts, text, params)` ranks a list of strings without a store. A hit's
 key is the string's position.
 
+## Scanning without postings
+
+`search.declare_scan(mut d, mut t, name, stop_words, terms)` declares only
+the `name.stats` aggregate, as `declare` does, with no projector and no
+derived tables. It returns a `search.Scan[K, V]`.
+
+`search.query_scan(tx, s, text, k, params, low, high, qualify)` reads the
+table's rows from `low` to `high` (`store.Bound`s) in key order and asks
+`qualify(key, value)` about every one of them before analyzing it. Unlike
+`query`'s `allows`, which is asked only for rows that would enter the top
+`k`, `qualify` decides which rows are analyzed at all. An `Excluded` row is
+not analyzed or scored, and a `Group` keeps only its best row, as in
+`query_groups`. The kept rows are scored as `query` scores them, with `N`,
+`df` and the mean length of every row the transaction sees, inside the range
+or not. Equal scores rank in increasing primary key order. The cost is one
+`qualify` call per row in the range and one analysis per kept row.
+
 ## Fuzzy and hybrid queries
 
 `search.query_fuzzy(tx, s, text, k, max_edits, prefix_len, max_expansions, params, allows)`
@@ -222,7 +239,10 @@ Each query scores every row in the unprojected tail. Projector steps move those 
   skewed vocabulary, so a term spans several blocks, with projector steps
   that stop mid-pass and mid-merge, rebuilds, filters and `k` from 0 to 129.
   Each query, inside the writing transaction or through a look, must equal
-  the same brute-force ranking exactly.
+  the same brute-force ranking exactly. Each round also runs `query_scan`
+  over a drawn range with `Included`, `Excluded` and unbounded ends and must
+  equal that ranking cut to the range. The law fails if no scan's range cut
+  the ranking.
 - `packed_scores_rank_parity` projects 150 rows that carry their own
   analyses, with term frequencies 1 to 10^6, token counts 1 to 10^9, ties
   and a partial last block for every term, and checks each query against a

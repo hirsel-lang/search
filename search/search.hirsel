@@ -993,7 +993,7 @@ pub fn query_filtered[K, V](tx: store.Tx, s: Text[K, V], text: String, k: u64, p
     if k == 0 {
         return Ok(list.new())
     }
-    let Some(take scoring) = scoring_of(tx, s, text, params)? else {
+    let Some(take scoring) = scoring_of(tx, s.stats, s.stop_words, text, params)? else {
         return Ok(list.new())
     }
     query_ranked(tx, s, k, scoring, filter, ordinal, scoped fn(key: K) -> Result[Membership,
@@ -1013,7 +1013,7 @@ pub fn query_groups[K, V](tx: store.Tx, s: Text[K, V], text: String, k: u64, par
     if k == 0 {
         return Ok(list.new())
     }
-    let Some(take scoring) = scoring_of(tx, s, text, params)? else {
+    let Some(take scoring) = scoring_of(tx, s.stats, s.stop_words, text, params)? else {
         return Ok(list.new())
     }
     query_ranked(tx, s, k, scoring, Every, scoped fn(_key: K) -> u64 {
@@ -1023,9 +1023,9 @@ pub fn query_groups[K, V](tx: store.Tx, s: Text[K, V], text: String, k: u64, par
 
 // The query's terms with a nonzero document frequency and their weights,
 // None when the corpus or the query has no term.
-fn scoring_of[K, V](tx: store.Tx, s: Text[K, V], text: String, params: Bm25) -> Result[Option[
-    Scoring], store.Error] {
-    let corpus = store.totals(tx, s.stats, Corpus)?
+fn scoring_of(tx: store.Tx, stats: store.Aggregate[Term], stop_words: List[String], text: String,
+    params: Bm25) -> Result[Option[Scoring], store.Error] {
+    let corpus = store.totals(tx, stats, Corpus)?
     if corpus.sum == 0 {
         return Ok(None)
     }
@@ -1033,11 +1033,11 @@ fn scoring_of[K, V](tx: store.Tx, s: Text[K, V], text: String, params: Bm25) -> 
     let tokens: f64 = float.from_int(corpus.sum)
     let mut seen: std.set.Set[String] = std.set.new()
     let mut terms: List[Weighted] = list.new()
-    for take term in tokenize(tokenizer(clone(s.stop_words)), text) {
+    for take term in tokenize(tokenizer(clone(stop_words)), text) {
         if !std.set.insert(mut seen, clone(term)) {
             continue
         }
-        let df = store.totals(tx, s.stats, Posting(clone(term), 0, 0))?.count
+        let df = store.totals(tx, stats, Posting(clone(term), 0, 0))?.count
         if df != 0 {
             list.push(mut terms,
                 Weighted(term: take term, weight: inverse_frequency(corpus.count, df)))

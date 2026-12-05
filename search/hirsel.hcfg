@@ -9,6 +9,7 @@ pkg_v1.Package(
         ("fuzzy.hirsel", "search"),
         ("rrf.hirsel", "search"),
         ("blockmax.hirsel", "search"),
+        ("scan.hirsel", "search"),
         ("tokenizer.hirsel", "search"),
         ("unicode.hirsel", "search"),
     ],
