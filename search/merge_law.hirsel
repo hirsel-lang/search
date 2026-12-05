@@ -19,8 +19,8 @@ pub fn check_merge_page[K, V](mut db: store.Db, s: Text[K, V]) -> Result[(), sto
         list.push(mut inputs, 1u32)
         list.push(mut inputs, 2u32)
         let page = store.Merge(inputs: take inputs, into: 3, masks: true, resume: Some(b"a"))
-        if fold_merge(mut tx, env.derived, page, store.Limits(rows: 1, byte_limit: 4096))? != Some(
-            b"a\x00") {
+        let limits = store.Limits(rows: 1, byte_limit: 4096, postings: 4096)
+        if fold_merge(mut tx, env.derived, page, limits)? != Some(b"a\x00") {
             fail("search merge resumed at the wrong key")
         }
         let Some(Masked) = store.fetch(tx, env.derived.mentions, (3u32, b"a\x00"))? else {
@@ -77,7 +77,7 @@ pub fn replay_pages[K, V](mut tx: store.Tx, s: Text[K, V], limit: u64) -> Result
         let page = store.Merge(inputs: clone(merge.inputs), into: merge.into, masks: merge.masks,
             resume: None)
         let _ = fold_merge(mut tx, s.derived, page, store.Limits(rows: limit,
-            byte_limit: 16777216))?
+            byte_limit: 16777216, postings: 4096))?
         merges += 1
     }
     let mut ids: List[u32] = list.new()
@@ -101,7 +101,7 @@ pub fn replay_pages[K, V](mut tx: store.Tx, s: Text[K, V], limit: u64) -> Result
             }
         }
         for take (take key, take value) in take rows {
-            fold_apply(mut tx, s.derived,
+            let _ = fold_apply(mut tx, s.derived,
                 store.Delta(generation: g, at: 0, key: take key, value: Some(take value)))?
         }
         replayed += 1

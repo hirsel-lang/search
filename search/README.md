@@ -103,8 +103,10 @@ least `2^G - 1` folded rows: `G <= floor(log2(R + 1))` for `R` folded rows,
 or one. Store's maintenance enforces it; a step can leave a due merge
 pending until the next.
 
-The application or the runner's head steps the projector with
-`store.project_step(mut db, name, limits)` (STORE-SPEC §1.14 "Driving").
+The runner's head steps the projector as `store.tend(mut db, limits)` quanta,
+and a program without a runner calls `tend` itself until `store.idle(debt)`
+(STORE-SPEC §1.14 "Driving", §11.12a). A present row writes one posting per
+distinct term toward `limits.postings`.
 Rows written since its last published generation are its tail, which a
 query scores from the rows themselves, so a query always sees every row its
 transaction sees, its own writes included. `search.rebuild(mut db, s)`

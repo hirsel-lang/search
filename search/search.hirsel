@@ -912,7 +912,7 @@ pub fn declare[K, V](mut d: store.Declare, mut t: store.TableDecl[K, V], name: S
     let mentions = sub_table(mut d, name, ".mentions", take mention_key, take mention_value)?
     let derived = Derived(meta: take meta, blocks: take blocks, mentions: take mentions,
         primary: store.key_codec(docs), terms: terms)
-    let applier: StaticFn[fn(mut store.Tx, Derived[K, V], store.Delta[K, V]) -> Result[(),
+    let applier: StaticFn[fn(mut store.Tx, Derived[K, V], store.Delta[K, V]) -> Result[u64,
         store.Error]] = code.describe(fold_apply)
     let merger: StaticFn[fn(mut store.Tx, Derived[K, V], store.Merge, store.Limits) -> Result[
         Option[Bytes], store.Error]] = code.describe(fold_merge)
@@ -1503,20 +1503,26 @@ fn write_mention[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, raw: Bytes,
 }
 
 // A put is the row's postings; a delete is a mask over older generations. A
-// key generation `g` mentions already is folded already.
-fn fold_apply[K, V](mut tx: store.Tx, env: Derived[K, V], delta: store.Delta[K, V]) -> Result[(),
+// key generation `g` mentions already is folded already. Returns the
+// postings it wrote (TEND-3): one per distinct term of a put, none for a
+// mask or an already folded key.
+fn fold_apply[K, V](mut tx: store.Tx, env: Derived[K, V], delta: store.Delta[K, V]) -> Result[u64,
     store.Error] {
     let raw = key_bytes(env.primary, delta.key)
     let g = delta.generation
     if let Some(_) = store.fetch(tx, env.mentions, (g, clone(raw)))? {
-        return Ok(())
+        return Ok(0)
     }
     match delta.value {
-        None => store.put(mut tx, env.mentions, (g, take raw), Masked),
+        None => {
+            store.put(mut tx, env.mentions, (g, take raw), Masked)?
+            Ok(0)
+        },
         Some(value) => {
             let analysis = analysis_of((code.callable(env.terms))(delta.key, value))?
             let packed = pack_analysis(analysis)
-            write_mention(mut tx, env, g, raw, Present(take packed), analysis)
+            write_mention(mut tx, env, g, raw, Present(take packed), analysis)?
+            Ok(list.len(analysis.terms))
         },
     }
 }
@@ -1971,7 +1977,7 @@ fn score_row[K, V](mut best: List[RankedHit[K]], k: u64, s: Text[K, V], scoring:
     offer_passages(mut best, k, s.derived.primary, raw, scores, qualify)
 }
 
-const TAIL_PAGE: store.Limits = store.Limits(rows: 256, byte_limit: 1048576)
+const TAIL_PAGE: store.Limits = store.Limits(rows: 256, byte_limit: 1048576, postings: 4096)
 
 /// The `k` best passages for `text` among the rows `tx` sees, best first, by
 /// BM25 over passages with whole-corpus statistics. Equal scores rank in

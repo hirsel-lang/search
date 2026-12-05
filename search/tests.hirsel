@@ -90,7 +90,7 @@ type Filter = Anyone | Published | Among(u64, u64)
 // in the look's own transaction.
 fn look_query(db: store.Db, snapshot: store.Snapshot, docs: Docs, text: search.Text[u64, Doc],
     q: String, k: u64, params: search.Bm25, filter: Filter) -> Found waits {
-    let read_handle = result.unwrap(store.reader(db, 0u64))
+    let read_handle = result.unwrap(store.reader(db))
     let env = (store.copy_env(docs), store.copy_env(text), store.copy_env(q), k, store.copy_env(
         params), store.copy_env(filter))
     let looked = result.unwrap(store.look(read_handle, snapshot, None, env, fn(tx, input) -> Found {
@@ -172,7 +172,8 @@ fn check_read_only_search(source: store.ReadOnly, expected: List[search.Hit[u64]
     let snap = store.read_only_snapshot(source)
     let tail_look = store.look(reads, snap, None, (take docs, take projection), fn(tx, input) ->
         Result[Option[store.Tail[u64, Doc]], store.Error] {
-        store.read_tail(tx, input.1, input.0, None, store.Limits(rows: 64, byte_limit: 1048576))
+        store.read_tail(tx, input.1, input.0, None, store.Limits(rows: 64, byte_limit: 1048576,
+            postings: 4096))
     })?
     let Seen(take tail_seen) = take tail_look else {
         fail("read-only tail look did not run")
@@ -232,16 +233,16 @@ fn read_only_search_form_b_law(d: Dir, clock: Clock, random: Random, tasks: Task
     for batch in 0u64 .. PROJECTED_DOCS / 128 {
         put_search_batch(mut db, docs, batch * 128, (batch + 1) * 128)?
     }
-    let unpublished = store.look(store.reader(db, 0)?, store.snapshot(db), Some(FORM_B_STEPS),
+    let unpublished = store.look(store.reader(db)?, store.snapshot(db), Some(FORM_B_STEPS),
         store.copy_env(text), form_b_query)?
     if let Stopped(_, _) = unpublished {} else {
         fail("the Form B step budget must exclude the unpublished full scan")
     }
     loop {
-        match store.project_step(mut db, "body", store.Limits(rows: 128, byte_limit: 1048576)) {
-            Ok(Idle) => break,
+        match store.tend(mut db, store.Limits(rows: 128, byte_limit: 1048576, postings: 4096)) {
+            Ok(debt) if store.idle(debt) => break,
             Ok(_) => {},
-            Error(_) => fail("search fixture projector step failed"),
+            Error(_) => fail("search fixture tend quantum failed"),
         }
     }
     let _ = store.checkpoint(mut db)?
@@ -371,7 +372,7 @@ fn filtered_top_k(clock: Clock, random: Random) -> Result[(), ()] waits {
     let mut db = take opened
     load_fixture(mut db, docs)
     let snapshot = store.snapshot(db)
-    let read_handle = result.unwrap(store.reader(db, 0u64))
+    let read_handle = result.unwrap(store.reader(db))
     for mask in 0u64 .. 64u64 {
         for k in 0u64 .. 8u64 {
             let looked = result.unwrap(store.look(read_handle, snapshot, None,
@@ -726,10 +727,10 @@ type Diff {
     tiered_reopens: u64
 }
 
-// Steps the projector up to `rounds` times with pages of 1 to 300 rows, so
+// Tends the store up to `rounds` quanta with pages of 1 to 300 rows, so
 // passes and merges stop between pages, and replays the written pages after
-// a quarter of the steps, while a pass or merge is open; true when it
-// reached idle. The disk twin takes the same replays and steps.
+// a quarter of the quanta, while a pass or merge is open; true when its
+// debt reached idle. The disk twin takes the same replays and quanta.
 fn step_body(mut db: store.Db, text: search.Text[u64, Doc], mut twin: Twin, mut state: u64,
     rounds: u64, mut tally: Diff) -> bool waits {
     for _ in 0u64 .. rounds {
@@ -740,20 +741,24 @@ fn step_body(mut db: store.Db, text: search.Text[u64, Doc], mut twin: Twin, mut 
             replay(mut twin.db, twin.text, limit, mut ignored)
         }
         let rows = 1 + draw(mut state) % 300
-        if let Error(_) = store.project_step(mut twin.db, "body",
-            store.Limits(rows: rows, byte_limit: 1048576)) {
-            fail("search differential: a disk twin's projector step failed")
+        let limits = store.Limits(rows: rows, byte_limit: 1048576, postings: 4096)
+        if let Error(_) = store.tend(mut twin.db, limits) {
+            fail("search differential: a disk twin's tend quantum failed")
         }
-        match store.project_step(mut db, "body", store.Limits(rows: rows, byte_limit: 1048576)) {
-            Ok(Published(_)) => {
+        let Ok(debt) = store.tend(mut db, limits) else {
+            fail("search differential: a tend quantum failed")
+        }
+        match view debt.did {
+            Projected(_, Published(_)) => {
                 tally.published += 1
             },
-            Ok(Merged(_)) => {
+            Projected(_, Merged(_)) => {
                 tally.merged += 1
             },
-            Ok(Idle) => return true,
-            Ok(_) => {},
-            Error(_) => fail("search differential: a projector step failed"),
+            _ => {},
+        }
+        if store.idle(debt) {
+            return true
         }
     }
     false
@@ -829,7 +834,7 @@ fn diff_run(mut db: store.Db, docs: Docs, text: search.Text[u64, Doc], take step
 }
 
 fn diff_look(db: store.Db, text: search.Text[u64, Doc], q: String, k: u64, m: u64) -> Found waits {
-    let read_handle = result.unwrap(store.reader(db, store.READER_PIN_MIN))
+    let read_handle = result.unwrap(store.reader(db))
     let looked = result.unwrap(store.look(read_handle, store.snapshot(db), Some(DIFF_STEPS), (
         store.copy_env(text), store.copy_env(q), k, m), fn(tx, input) -> Found {
         search.query(tx, input.0, input.1, input.2, search.defaults(), scoped fn(id: u64) -> bool {
@@ -1233,10 +1238,10 @@ fn open_analyzed(clock: Clock, random: Random) -> (store.Db, store.Table[u64, An
 
 fn project_idle(mut db: store.Db) waits {
     loop {
-        match store.project_step(mut db, "body", store.Limits(rows: 256, byte_limit: 1048576)) {
-            Ok(Idle) => break,
+        match store.tend(mut db, store.Limits(rows: 256, byte_limit: 1048576, postings: 4096)) {
+            Ok(debt) if store.idle(debt) => break,
             Ok(_) => {},
-            Error(_) => fail("search law: a projector step failed"),
+            Error(_) => fail("search law: a tend quantum failed"),
         }
     }
 }
@@ -1369,7 +1374,7 @@ fn packed_scores_rank_parity(clock: Clock, random: Random) -> Result[(), ()] wai
         }
         let ranking = analyzed_ranking(rows, terms)
         for k in [1u64, 7u64, 64u64, 200u64] {
-            let read_handle = result.unwrap(store.reader(db, 0u64))
+            let read_handle = result.unwrap(store.reader(db))
             let q_text: String = clone(q)
             let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None, (
                 store.copy_env(text), take q_text, k), fn(tx, input) -> Found {
@@ -1409,12 +1414,21 @@ fn fold_batch(mut db: store.Db, docs: store.Table[u64, Analyzed], first: u64, ro
     if let Committed(_) = wrote {} else {
         fail("search law: a batch did not commit")
     }
+    // Within a projector a due tail goes before any merge (STORE-SPEC §1.14,
+    // TEND-9), so the quanta up to the pass's publish open no merge.
     loop {
-        match store.project_fold_step(mut db, "body",
-            store.Limits(rows: 4096, byte_limit: 16777216)) {
-            Ok(Idle) => break,
-            Ok(_) => {},
-            Error(_) => fail("search law: a fold step failed"),
+        let Ok(debt) = store.tend(mut db, store.Limits(rows: 4096, byte_limit: 16777216,
+            postings: 4096)) else {
+            fail("search law: a tend quantum failed")
+        }
+        // A delta pass publishes with Folded, a rebuild with Published.
+        match view debt.did {
+            Projected(name, Folded(_)) if name == "body" => break,
+            Projected(name, Published(_)) if name == "body" => break,
+            Projected(name, Idle) if name == "body" => fail(
+                "search law: the projector went idle unpublished"),
+            Idle => fail("search law: the store went idle unpublished"),
+            _ => {},
         }
     }
 }
@@ -1666,7 +1680,7 @@ fn oracle_osa(a: List[char], b: List[char], prefix: u64) -> Option[u64] {
 
 fn fuzzy_look[V](db: store.Db, text: search.Text[u64, V], query: String, k: u64, edits: u64,
     prefix: u64, expansions: u64) -> Result[List[search.Hit[u64]], search.FuzzyError] waits {
-    let read = result.unwrap(store.reader(db, 0u64))
+    let read = result.unwrap(store.reader(db))
     let env = (store.copy_env(text), store.copy_env(query), k, edits, prefix, expansions)
     let looked = result.unwrap(store.look(read, store.snapshot(db), None, env, fn(tx, input) ->
         Result[List[search.Hit[u64]], search.FuzzyError] {
@@ -1808,7 +1822,7 @@ fn hybrid_fuses_exact_vectors_inside_the_lexical_window(clock: Clock, random: Ra
     let (take opened, docs, text) = open_docs(clock, random, stop_the())
     let mut db = take opened
     load_fixture(mut db, docs)
-    let reader = result.unwrap(store.reader(db, 0u64))
+    let reader = result.unwrap(store.reader(db))
     let looked = result.unwrap(store.look(reader, store.snapshot(db), None, store.copy_env(text),
         fn(tx, index) -> Result[List[search.Hit[u64]], search.HybridError] {
         let lexical = result.unwrap(search.query(tx, index, "red blue red", 10, search.defaults(),
@@ -2018,12 +2032,21 @@ fn inline_split_crossings(clock: Clock, random: Random) -> Result[(), ()] waits 
     }
     write_notes(mut db, notes, take steps)
     // One row a page, so `red` and `shrink` grow inline, then split, in one
-    // generation.
+    // generation. A due tail goes before any merge (STORE-SPEC §1.14,
+    // TEND-9), so the quanta up to the pass's publish open no merge.
     loop {
-        match store.project_fold_step(mut db, "body", store.Limits(rows: 1, byte_limit: 1048576)) {
-            Ok(Idle) => break,
-            Ok(_) => {},
-            Error(_) => fail("search crossings: a fold step failed"),
+        let Ok(debt) = store.tend(mut db, store.Limits(rows: 1, byte_limit: 1048576,
+            postings: 4096)) else {
+            fail("search crossings: a tend quantum failed")
+        }
+        // A delta pass publishes with Folded, a rebuild with Published.
+        match view debt.did {
+            Projected(name, Folded(_)) if name == "body" => break,
+            Projected(name, Published(_)) if name == "body" => break,
+            Projected(name, Idle) if name == "body" => fail(
+                "search crossings: the projector went idle unpublished"),
+            Idle => fail("search crossings: the store went idle unpublished"),
+            _ => {},
         }
     }
     let first = check_notes(mut db, text, model)
