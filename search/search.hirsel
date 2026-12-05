@@ -896,8 +896,8 @@ fn sub_table[J, W](mut d: store.Declare, name: String, suffix: String, take key:
 /// `Ok(search.passages(analyzer, texts))`. `query` tokenizes query text with
 /// `analyzer`, so `terms` must analyze rows with the same one.
 pub fn declare[K, V](mut d: store.Declare, mut t: store.TableDecl[K, V], name: String,
-    take analyzer: Tokenizer, terms: StaticFn[fn(K, V) -> Result[Terms, Capacity]]) -> Result[
-    Text[K, V], store.Error] {
+    take analyzer: Tokenizer, terms: StaticFn[fn(K, V) -> Result[Terms, Capacity]]) -> Result[Text[
+    K, V], store.Error] {
     let docs = store.declared_table(t)?
     let stats = store.aggregate(mut d, mut t, suffixed(name, ".stats"), terms, group_key())?
     let projection = store.projection(mut d, name)?
@@ -1332,8 +1332,8 @@ type Folded {
 }
 
 fn folded(take raw: Bytes, analysis: Analysis) -> Result[Folded, store.Error] {
-    let mut terms: List[(String, List[(u64, u64, u64)])] = list.with_capacity(list.len(
-        analysis.terms))
+    let mut terms: List[(String, List[(u64, u64, u64)])] = list.with_capacity(
+        list.len(analysis.terms))
     for (term, occurs) in analysis.terms {
         let mut entries: List[(u64, u64, u64)] = list.with_capacity(list.len(occurs))
         for (passage, tf) in occurs {
@@ -1359,8 +1359,8 @@ fn row_postings(row: Folded) -> u64 {
 
 // Deletes the open block as it was stored, before the block it grew into is
 // put under its new last key.
-fn drop_open[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, term: String,
-    take stored: Option[(Bytes, u64)]) -> Result[(), store.Error] {
+fn drop_open[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, term: String, take stored: Option[(
+    Bytes, u64)]) -> Result[(), store.Error] {
     let Some((take last, passage)) = take stored else {
         return Error(MigrationFault)
     }
@@ -1383,8 +1383,8 @@ fn drop_open[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, term: String,
 // fit TERM_BYTES. A fence's frontier bounds every posting of its blocks
 // already, so bounding it with only the new postings gives the frontier of
 // the whole block.
-fn append_units[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, term: String,
-    rows: List[Folded], units: List[(u64, u64)]) -> Result[(), store.Error] {
+fn append_units[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, term: String, rows: List[
+    Folded], units: List[(u64, u64)]) -> Result[(), store.Error] {
     let at = (g, string.from(term))
     let n = list.len(units)
     let mut next = 0u64
@@ -1467,8 +1467,8 @@ fn append_units[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, term: String
             }
             if next == n {
                 drop_open(mut tx, env, g, term, replace(mut stored, None))?
-                store.put(mut tx, env.blocks, (g, string.from(term), clone(fences[count -
-                    1].last), fences[count - 1].passage), PostingBlock(packed: take packed))?
+                store.put(mut tx, env.blocks, (g, string.from(term), clone(fences[count - 1].last),
+                    fences[count - 1].passage), PostingBlock(packed: take packed))?
                 let meta = coarsened(take fences)?
                 return store.put(mut tx, env.meta, at, meta)
             }
@@ -1531,8 +1531,8 @@ fn append_units[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, term: String
 // Writes the postings of `rows`, in increasing key, into generation `g`:
 // each term's once, with one read and one write of its TermMeta however many
 // of the rows hold it.
-fn write_rows[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, rows: List[Folded]) -> Result[
-    (), store.Error] {
+fn write_rows[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, rows: List[Folded]) -> Result[(),
+    store.Error] {
     let mut order: List[String] = list.new()
     let mut slots: Map[String, u64] = map.new()
     let mut units: List[List[(u64, u64)]] = list.new()
@@ -1586,8 +1586,8 @@ fn fold_change[K, V](mut tx: store.Tx, env: Derived[K, V], delta: store.Delta[K,
 // count toward the page's postings limit (TEND-3), one per distinct term per
 // passage of a put and none for a mask or an already folded key, and the
 // page's rows write each term's TermMeta once.
-fn fold_apply[K, V](mut tx: store.Tx, env: Derived[K, V], mut page: store.FoldPage[K, V]) ->
-    Result[(), store.Error] {
+fn fold_apply[K, V](mut tx: store.Tx, env: Derived[K, V], mut page: store.FoldPage[K, V]) -> Result[
+    (), store.Error] {
     let mut rows: List[Folded] = list.new()
     let mut written = 0u64
     let mut g = 0u32

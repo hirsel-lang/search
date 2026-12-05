@@ -76,8 +76,8 @@ pub fn replay_pages[K, V](mut tx: store.Tx, s: Text[K, V], limit: u64) -> Result
     if let Some(merge) = view row.merge {
         let page = store.Merge(inputs: clone(merge.inputs), into: merge.into, masks: merge.masks,
             resume: None)
-        let _ = fold_merge(mut tx, s.derived, page, store.Limits(rows: limit,
-            byte_limit: 16777216, postings: 4096))?
+        let _ = fold_merge(mut tx, s.derived, page,
+            store.Limits(rows: limit, byte_limit: 16777216, postings: 4096))?
         merges += 1
     }
     let mut ids: List[u32] = list.new()
