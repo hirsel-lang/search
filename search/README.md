@@ -105,8 +105,10 @@ pending until the next.
 
 The runner's head steps the projector as `store.tend(mut db, limits)` quanta,
 and a program without a runner calls `tend` itself until `store.idle(debt)`
-(STORE-SPEC §1.14 "Driving", §11.12a). A present row writes one posting per
-distinct term toward `limits.postings`.
+(STORE-SPEC §1.14 "Driving", §11.12a). A present row writes
+`search.postings` postings toward `limits.postings`, one per distinct term
+per passage that holds it, so a page of long multi-passage rows ends after
+as few rows as its postings allow, and a merge page counts the same.
 Rows written since its last published generation are its tail, which a
 query scores from the rows themselves, so a query always sees every row its
 transaction sees, its own writes included. `search.rebuild(mut db, s)`
@@ -251,9 +253,11 @@ A write analyzes the old and the new row and changes the groups of the
 terms that differ. The corpus group is one row, so every insert, delete and change of
 a token count rewrites it, and the store's one writer serializes those
 writes. A projector step folds a page of changed rows into a generation,
-recording each row's mention and appending its postings to each term's
-inline block or open last block, which it rewrites. A merge writes the
-newest mention of each key into one generation.
+recording each row's mention and appending the page's postings to each
+term's inline block or open last block, reading and rewriting each term's
+TermMeta row once per page however many of the page's rows hold the term.
+A merge writes the newest mention of each key into one generation, and its
+page's postings the same way.
 
 A query reads one group per distinct query term and scores the tail's rows.
 Then it reads each live generation's TermMeta row for each query term, and

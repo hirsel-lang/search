@@ -912,7 +912,7 @@ pub fn declare[K, V](mut d: store.Declare, mut t: store.TableDecl[K, V], name: S
     let mentions = sub_table(mut d, name, ".mentions", take mention_key, take mention_value)?
     let derived = Derived(meta: take meta, blocks: take blocks, mentions: take mentions,
         primary: store.key_codec(docs), terms: terms)
-    let applier: StaticFn[fn(mut store.Tx, Derived[K, V], store.Delta[K, V]) -> Result[u64,
+    let applier: StaticFn[fn(mut store.Tx, Derived[K, V], mut store.FoldPage[K, V]) -> Result[(),
         store.Error]] = code.describe(fold_apply)
     let merger: StaticFn[fn(mut store.Tx, Derived[K, V], store.Merge, store.Limits) -> Result[
         Option[Bytes], store.Error]] = code.describe(fold_merge)
@@ -1236,36 +1236,32 @@ fn last_passage(b: Bytes, l: Layout) -> Result[u64, store.Error] {
 }
 
 // The packed column values and (tf, length) pairs of a new unit's postings,
-// `occurs` in increasing passage: as `column_value` gives them for postings
-// after a block's first.
+// (passage, tf, length) in increasing passage: as `column_value` gives them
+// for postings after a block's first.
 type Appended {
     columns: List[List[u64]],
     pairs: List[(u64, u64)]
 }
 
-fn appended(occurs: List[(u64, u64)], spans: List[(u64, u64)]) -> Result[Appended, store.Error] {
-    let n = list.len(occurs)
+fn appended(entries: List[(u64, u64, u64)]) -> Appended {
+    let n = list.len(entries)
     let mut columns: List[List[u64]] = list.with_capacity(3)
     for _ in 0u64 .. 3 {
         list.push(mut columns, list.with_capacity(n))
     }
     let mut pairs: List[(u64, u64)] = list.with_capacity(n)
     for i in 0u64 .. n {
-        let (passage, tf) = occurs[i]
-        let Some(index) = passage_index(spans, passage) else {
-            return Error(MigrationFault)
-        }
-        let length = spans[index].1
+        let (passage, tf, length) = entries[i]
         list.push(mut columns[0], if i == 0 {
             passage
         } else {
-            passage - occurs[i - 1].0 - 1
+            passage - entries[i - 1].0 - 1
         })
         list.push(mut columns[1], int.wrapping_sub(tf, 1u64))
         list.push(mut columns[2], length)
         list.push(mut pairs, (tf, length))
     }
-    Ok(Appended(columns: take columns, pairs: take pairs))
+    Appended(columns: take columns, pairs: take pairs)
 }
 
 // The block `b` with unit `raw`'s postings appended, exactly as `encode_block`
@@ -1327,129 +1323,169 @@ fn spliced(b: Bytes, l: Layout, raw: Bytes, a: Appended) -> Option[Bytes] {
     Some(take out)
 }
 
-// Appends unit `raw`'s postings of `term` to the open block `held` names
-// when they fit it without repacking, writing what `append_postings` writes
-// for a run `cut` keeps as one block, and returns None; otherwise it writes
-// nothing and hands `held` back. A fence's frontier bounds every posting of
-// its blocks already, so bounding it with only the new postings gives the
-// frontier of the whole block.
-fn append_in_place[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, term: String, raw: Bytes,
-    occurs: List[(u64, u64)], spans: List[(u64, u64)], take held: TermMeta) -> Result[Option[
-    TermMeta], store.Error] {
-    match take held {
-        Inline(take pairs, take packed) => {
-            let l = layout(packed)?
-            if list.compare_bytes(raw, l.last) != Greater {
-                return Error(MigrationFault)
-            }
-            let a = appended(occurs, spans)?
-            let Some(take block) = spliced(packed, l, raw, a) else {
-                return Ok(Some(Inline(take pairs, take packed)))
-            }
-            let mut bounded: List[(u64, u64)] = clone(pairs)
-            list.append(mut bounded, a.pairs)
-            let meta = Inline(bounding(take bounded), take block)
-            if meta_bytes(meta)? > TERM_BYTES {
-                return Ok(Some(Inline(take pairs, take packed)))
-            }
-            store.put(mut tx, env.meta, (g, string.from(term)), meta)?
-            Ok(None)
-        },
-        Split(take fences) => {
-            let n = list.len(fences)
-            if n == 0 {
-                return Error(MigrationFault)
-            }
-            let open_last: Bytes = clone(fences[n - 1].last)
-            let open_passage = fences[n - 1].passage
-            let Some(PostingBlock(packed: take packed)) = store.fetch(tx, env.blocks, (g,
-                string.from(term), clone(open_last), open_passage))? else {
-                return Error(MigrationFault)
-            }
-            let l = layout(packed)?
-            if l.last != open_last || last_passage(packed, l)? != open_passage {
-                return Error(MigrationFault)
-            }
-            if list.compare_bytes(raw, l.last) != Greater {
-                return Error(MigrationFault)
-            }
-            let a = appended(occurs, spans)?
-            let Some(take block) = spliced(packed, l, raw, a) else {
-                return Ok(Some(Split(take fences)))
-            }
-            let _ = store.delete(mut tx, env.blocks, (g, string.from(term), take open_last,
-                open_passage))?
-            let passage = occurs[list.len(occurs) - 1].0
-            let mut kept = take fences
-            let mut bounded = replace(mut kept[n - 1].frontier, list.new())
-            list.append(mut bounded, a.pairs)
-            store.put(mut tx, env.blocks, (g, string.from(term), clone(raw), passage),
-                PostingBlock(packed: take block))?
-            kept[n - 1].last = clone(raw)
-            kept[n - 1].passage = passage
-            kept[n - 1].frontier = bounding(take bounded)
-            let meta = coarsened(take kept)?
-            store.put(mut tx, env.meta, (g, string.from(term)), meta)?
-            Ok(None)
-        },
-    }
+// A row a page writes into a generation: its key's bytes and, per distinct
+// term in its analysis's order, the (passage, tf, length) of each passage
+// that holds the term, in increasing passage.
+type Folded {
+    raw: Bytes,
+    terms: List[(String, List[(u64, u64, u64)])]
 }
 
-// Appends unit `raw`'s postings of `term` to generation `g`. A generation
-// receives its keys in increasing order, so they go after every posting it
-// holds. A term of one block stays inline in its TermMeta while the row fits
-// TERM_BYTES. Otherwise its postings move to `blocks` in the same
-// transaction: the open block, the last, takes them while it fits and new
-// blocks take the rest. A block that grows is re-keyed, a delete and a put;
-// only the last fence changes, new fences follow it, and the fences coarsen
-// to fit TERM_BYTES.
-fn append_postings[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, term: String, raw: Bytes,
-    occurs: List[(u64, u64)], spans: List[(u64, u64)]) -> Result[(), store.Error] {
-    let at = (g, string.from(term))
-    let stored = match store.fetch(tx, env.meta, at)? {
-        None => None,
-        Some(take meta) => match append_in_place(mut tx, env, g, term, raw, occurs, spans,
-            take meta)? {
-            None => return Ok(()),
-            Some(take back) => Some(take back),
-        },
+fn folded(take raw: Bytes, analysis: Analysis) -> Result[Folded, store.Error] {
+    let mut terms: List[(String, List[(u64, u64, u64)])] = list.with_capacity(list.len(
+        analysis.terms))
+    for (term, occurs) in analysis.terms {
+        let mut entries: List[(u64, u64, u64)] = list.with_capacity(list.len(occurs))
+        for (passage, tf) in occurs {
+            let Some(index) = passage_index(analysis.passages, passage) else {
+                return Error(MigrationFault)
+            }
+            list.push(mut entries, (passage, tf, analysis.passages[index].1))
+        }
+        list.push(mut terms, (string.from(term), take entries))
     }
+    Ok(Folded(raw: take raw, terms: take terms))
+}
+
+// The postings `row` writes (TEND-3): one per distinct term per passage that
+// holds it, as `postings` counts them.
+fn row_postings(row: Folded) -> u64 {
+    let mut n = 0u64
+    for (_, entries) in row.terms {
+        n += list.len(entries)
+    }
+    n
+}
+
+// Deletes the open block as it was stored, before the block it grew into is
+// put under its new last key.
+fn drop_open[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, term: String,
+    take stored: Option[(Bytes, u64)]) -> Result[(), store.Error] {
+    let Some((take last, passage)) = take stored else {
+        return Error(MigrationFault)
+    }
+    let _ = store.delete(mut tx, env.blocks, (g, string.from(term), take last, passage))?
+    Ok(())
+}
+
+// Appends the postings of `term` that `units` name, (row, term) indexes into
+// `rows` in increasing key, to generation `g`, reading and writing its
+// TermMeta once. A generation receives its keys in increasing order, so they
+// go after every posting it holds. A term of one block stays inline in its
+// TermMeta while the row fits TERM_BYTES. Otherwise its postings move to
+// `blocks` in the same transaction: the open block, the last, takes them
+// while it fits and new blocks take the rest. Units splice into the open
+// block without repacking while no column's width or least changes, exactly
+// as `encode_block` packs the whole run; from the first that does not, the
+// open block and the remaining units are cut once, and a closed block is
+// never repacked. A block that grows is re-keyed, a delete and a put; only
+// the last fence changes, new fences follow it, and the fences coarsen to
+// fit TERM_BYTES. A fence's frontier bounds every posting of its blocks
+// already, so bounding it with only the new postings gives the frontier of
+// the whole block.
+fn append_units[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, term: String,
+    rows: List[Folded], units: List[(u64, u64)]) -> Result[(), store.Error] {
+    let at = (g, string.from(term))
+    let n = list.len(units)
+    let mut next = 0u64
     let mut run = empty_run()
     let mut fences: List[Fence] = list.new()
     let mut inline_pairs: List[(u64, u64)] = list.new()
-    match take stored {
+    let mut stored: Option[(Bytes, u64)] = None
+    match store.fetch(tx, env.meta, at)? {
         None => {},
-        Some(Inline(take pairs, take packed)) => {
+        Some(Inline(take held_pairs, take held_packed)) => {
+            let mut pairs = take held_pairs
+            let mut packed = take held_packed
+            while next < n {
+                let (r, t) = units[next]
+                let raw = view rows[r].raw
+                let l = layout(packed)?
+                if list.compare_bytes(raw, l.last) != Greater {
+                    return Error(MigrationFault)
+                }
+                let a = appended(rows[r].terms[t].1)
+                let Some(take block) = spliced(packed, l, raw, a) else {
+                    break
+                }
+                let mut bounded: List[(u64, u64)] = clone(pairs)
+                list.append(mut bounded, a.pairs)
+                let meta = Inline(bounding(take bounded), take block)
+                if meta_bytes(meta)? > TERM_BYTES {
+                    break
+                }
+                let Inline(take grown, take grown_packed) = take meta else {
+                    return Error(MigrationFault)
+                }
+                pairs = take grown
+                packed = take grown_packed
+                next += 1
+            }
+            if next == n {
+                return store.put(mut tx, env.meta, at, Inline(take pairs, take packed))
+            }
             decode_block(PostingBlock(packed: take packed), mut run)?
             inline_pairs = take pairs
         },
         Some(Split(take held)) => {
-            let n = list.len(held)
-            if n == 0 {
+            let count = list.len(held)
+            if count == 0 {
                 return Error(MigrationFault)
             }
-            let last: Bytes = clone(held[n - 1].last)
-            let passage = held[n - 1].passage
-            let Some(block) = store.fetch(tx, env.blocks, (g, string.from(term), clone(last),
-                passage))? else {
+            let open_last: Bytes = clone(held[count - 1].last)
+            let open_passage = held[count - 1].passage
+            let Some(PostingBlock(packed: take opened)) = store.fetch(tx, env.blocks, (g,
+                string.from(term), clone(open_last), open_passage))? else {
                 return Error(MigrationFault)
             }
-            decode_block(block, mut run)?
-            if !ends_with(run, last, passage) {
+            let mut packed = take opened
+            let first = layout(packed)?
+            if first.last != open_last || last_passage(packed, first)? != open_passage {
                 return Error(MigrationFault)
             }
             fences = take held
+            stored = Some((take open_last, open_passage))
+            while next < n {
+                let (r, t) = units[next]
+                let raw = view rows[r].raw
+                let entries = view rows[r].terms[t].1
+                let l = layout(packed)?
+                if list.compare_bytes(raw, l.last) != Greater {
+                    return Error(MigrationFault)
+                }
+                let a = appended(entries)
+                let Some(take block) = spliced(packed, l, raw, a) else {
+                    break
+                }
+                let mut bounded = replace(mut fences[count - 1].frontier, list.new())
+                list.append(mut bounded, a.pairs)
+                fences[count - 1].frontier = bounding(take bounded)
+                fences[count - 1].last = clone(raw)
+                fences[count - 1].passage = entries[list.len(entries) - 1].0
+                packed = take block
+                next += 1
+            }
+            if next == n {
+                drop_open(mut tx, env, g, term, replace(mut stored, None))?
+                store.put(mut tx, env.blocks, (g, string.from(term), clone(fences[count -
+                    1].last), fences[count - 1].passage), PostingBlock(packed: take packed))?
+                let meta = coarsened(take fences)?
+                return store.put(mut tx, env.meta, at, meta)
+            }
+            decode_block(PostingBlock(packed: take packed), mut run)?
         },
     }
     let keep = run_len(run)
-    if keep > 0 && list.compare_bytes(raw, run.units[run.unit_of[keep - 1]]) != Greater {
-        return Error(MigrationFault)
-    }
-    for (passage, tf) in occurs {
-        let Some(index) = passage_index(spans, passage) else {
+    for i in next .. n {
+        let (r, t) = units[i]
+        let raw = view rows[r].raw
+        let size = run_len(run)
+        if size > 0 && list.compare_bytes(raw, run.units[run.unit_of[size - 1]]) != Greater {
             return Error(MigrationFault)
         }
-        run_push(mut run, raw, passage, tf, spans[index].1)
+        for (passage, tf, length) in rows[r].terms[t].1 {
+            run_push(mut run, raw, passage, tf, length)
+        }
     }
     let ends = cut(run, keep)
     let split = list.len(fences) > 0
@@ -1471,10 +1507,9 @@ fn append_postings[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, term: Str
     let mut s = 0u64
     for e in ends {
         if s == 0 && split {
-            if e > keep {
+            if e > keep || next > 0 {
+                drop_open(mut tx, env, g, term, replace(mut stored, None))?
                 let i = list.len(fences) - 1
-                let _ = store.delete(mut tx, env.blocks,
-                    (g, string.from(term), clone(fences[i].last), fences[i].passage))?
                 let blocks = fences[i].blocks
                 let mut fence = put_block(mut tx, env, g, term, run, s, e,
                     clone(fences[i].frontier))?
@@ -1493,64 +1528,119 @@ fn append_postings[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, term: Str
     store.put(mut tx, env.meta, at, meta)
 }
 
-// Writes a row's mention into generation `g`, and a present row's postings.
-fn write_mention[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, raw: Bytes,
-    take mention: Mention, analysis: Analysis) -> Result[(), store.Error] {
-    for (term, occurs) in analysis.terms {
-        append_postings(mut tx, env, g, term, raw, occurs, analysis.passages)?
+// Writes the postings of `rows`, in increasing key, into generation `g`:
+// each term's once, with one read and one write of its TermMeta however many
+// of the rows hold it.
+fn write_rows[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, rows: List[Folded]) -> Result[
+    (), store.Error] {
+    let mut order: List[String] = list.new()
+    let mut slots: Map[String, u64] = map.new()
+    let mut units: List[List[(u64, u64)]] = list.new()
+    for r in 0u64 .. list.len(rows) {
+        for t in 0u64 .. list.len(rows[r].terms) {
+            let term = view rows[r].terms[t].0
+            let mut slot = list.len(order)
+            let mut fresh = true
+            if let Some(found) = map.get(slots, term) {
+                slot = found
+                fresh = false
+            }
+            if fresh {
+                map.insert(mut slots, string.from(term), slot)
+                list.push(mut order, string.from(term))
+                list.push(mut units, list.new())
+            }
+            list.push(mut units[slot], (r, t))
+        }
     }
-    store.put(mut tx, env.mentions, (g, clone(raw)), mention)
+    for slot in 0u64 .. list.len(order) {
+        append_units(mut tx, env, g, order[slot], rows, units[slot])?
+    }
+    Ok(())
 }
 
-// A put is the row's postings; a delete is a mask over older generations. A
-// key generation `g` mentions already is folded already. Returns the
-// postings it wrote (TEND-3): one per distinct term of a put, none for a
-// mask or an already folded key.
-fn fold_apply[K, V](mut tx: store.Tx, env: Derived[K, V], delta: store.Delta[K, V]) -> Result[u64,
-    store.Error] {
+// Folds one change into its generation. A put is the row's postings, which
+// the returned row writes; a delete is a mask over older generations. A key
+// the generation mentions already is folded already.
+fn fold_change[K, V](mut tx: store.Tx, env: Derived[K, V], delta: store.Delta[K, V]) -> Result[
+    Option[Folded], store.Error] {
     let raw = key_bytes(env.primary, delta.key)
     let g = delta.generation
     if let Some(_) = store.fetch(tx, env.mentions, (g, clone(raw)))? {
-        return Ok(0)
+        return Ok(None)
     }
     match delta.value {
         None => {
             store.put(mut tx, env.mentions, (g, take raw), Masked)?
-            Ok(0)
+            Ok(None)
         },
         Some(value) => {
             let analysis = analysis_of((code.callable(env.terms))(delta.key, value))?
-            let packed = pack_analysis(analysis)
-            write_mention(mut tx, env, g, raw, Present(take packed), analysis)?
-            Ok(list.len(analysis.terms))
+            store.put(mut tx, env.mentions, (g, clone(raw)), Present(pack_analysis(analysis)))?
+            Ok(Some(folded(take raw, analysis)?))
         },
     }
 }
 
+// Folds a page of changes into their generation. Each change's postings
+// count toward the page's postings limit (TEND-3), one per distinct term per
+// passage of a put and none for a mask or an already folded key, and the
+// page's rows write each term's TermMeta once.
+fn fold_apply[K, V](mut tx: store.Tx, env: Derived[K, V], mut page: store.FoldPage[K, V]) ->
+    Result[(), store.Error] {
+    let mut rows: List[Folded] = list.new()
+    let mut written = 0u64
+    let mut g = 0u32
+    while let Some(delta) = store.next_change(mut page, written)? {
+        g = delta.generation
+        if let Some(take row) = fold_change(mut tx, env, delta)? {
+            written += row_postings(row)
+            list.push(mut rows, take row)
+        }
+    }
+    write_rows(mut tx, env, g, rows)
+}
+
 // A mask is kept only when older generations remain below the run. A key the
-// output generation mentions already is merged already.
+// output generation mentions already is merged already. The walk writes each
+// row's mention and counts its postings toward `limits.postings`, then the
+// page's rows write their postings as a fold page does.
 fn fold_merge[K, V](mut tx: store.Tx, env: Derived[K, V], merge: store.Merge,
     limits: store.Limits) -> Result[Option[Bytes], store.Error] {
     let start: store.Bound[Bytes] = match merge.resume {
         Some(raw) => Excluded(clone(raw)),
         None => Unbounded,
     }
-    store.merge_generations(mut tx, env.mentions, merge.inputs, start, limits.rows, scoped fn(
-        mut out: store.Tx, key: Bytes, take mention: Mention) -> Result[(), store.Error] {
-        let analysis = match view mention {
-            Masked => {
-                if !merge.masks {
-                    return Ok(())
-                }
-                Analysis(passages: list.new(), terms: list.new())
-            },
-            Present(packed) => unpack_analysis(packed)?,
+    let present: Log[Folded] = log.new()
+    let resume = store.merge_generations(mut tx, env.mentions, merge.inputs, start, limits,
+        scoped fn(mut out: store.Tx, key: Bytes, take mention: Mention) -> Result[u64,
+        store.Error] {
+        let mask = match view mention {
+            Masked => true,
+            Present(_) => false,
+        }
+        if mask && !merge.masks {
+            return Ok(0)
         }
         if let Some(_) = store.fetch(out, env.mentions, (merge.into, clone(key)))? {
-            return Ok(())
+            return Ok(0)
         }
-        write_mention(mut out, env, merge.into, key, take mention, analysis)
-    })
+        let row = match view mention {
+            Masked => None,
+            Present(packed) => Some(folded(clone(key), unpack_analysis(packed)?)?),
+        }
+        store.put(mut out, env.mentions, (merge.into, clone(key)), take mention)?
+        match take row {
+            None => Ok(0),
+            Some(take kept) => {
+                let count = row_postings(kept)
+                log.append(present, take kept)
+                Ok(count)
+            },
+        }
+    })?
+    write_rows(mut tx, env, merge.into, log.finish(take present))?
+    Ok(resume)
 }
 
 // Deletes at most `rows` rows of `t` in [low, high); true while rows remain.

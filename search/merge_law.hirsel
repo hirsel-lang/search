@@ -100,10 +100,14 @@ pub fn replay_pages[K, V](mut tx: store.Tx, s: Text[K, V], limit: u64) -> Result
                 }
             }
         }
+        let mut pending: List[Folded] = list.new()
         for take (take key, take value) in take rows {
-            let _ = fold_apply(mut tx, s.derived,
-                store.Delta(generation: g, at: 0, key: take key, value: Some(take value)))?
+            if let Some(take held) = fold_change(mut tx, s.derived,
+                store.Delta(generation: g, at: 0, key: take key, value: Some(take value)))? {
+                list.push(mut pending, take held)
+            }
         }
+        write_rows(mut tx, s.derived, g, pending)?
         replayed += 1
     }
     Ok((merges, replayed))
