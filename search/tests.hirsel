@@ -1,8 +1,16 @@
 const LAST_ID: u64 = 18446744073709551615u64
 
 // Ranked by the independent Python oracle, with whole-corpus statistics.
-const INITIAL: Inline[(u64, f64), 5] = [(1u64, 1.007225464450901), (3u64, 0.8406763719039017), (
-    LAST_ID, 0.8406763719039017), (2u64, 0.6881642867354947), (4u64, 0.4203381859519508)]
+const INITIAL: Inline[
+    (u64, f64),
+    5,
+] = [
+    (1u64, 1.007225464450901),
+    (3u64, 0.8406763719039017),
+    (LAST_ID, 0.8406763719039017),
+    (2u64, 0.6881642867354947),
+    (4u64, 0.4203381859519508),
+]
 
 type Doc: codec + send {
     body: String,
@@ -44,15 +52,28 @@ fn doc_terms(_id: u64, row: Doc) -> Result[search.Terms, Capacity] {
     Ok(search.passages(search.tokenizer(stop_the()), body_lines(row.body)))
 }
 
-fn open_docs(clock: Clock, random: Random, take stop_words: List[String]) -> (store.Db, Docs,
-    search.Text[u64, Doc]) waits {
-    let mut db = result.unwrap(store.memory(clock, random,
-        store.writer_opening(Memory, 1074790400u64, store.default_settings())))
+fn open_docs(
+    clock: Clock,
+    random: Random,
+    take stop_words: List[String],
+) -> (store.Db, Docs, search.Text[u64, Doc]) waits {
+    let mut db = result
+        .unwrap(store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 1074790400u64, store.default_settings()),
+    ))
     let mut d = result.unwrap(store.declare(db, Migrate))
     let doc_codec: std.codec.Codec[Doc] = std.codec.of()
     let mut decl = result.unwrap(store.declare_table(mut d, "docs", std.codec.key_u64(), doc_codec))
-    let text = result.unwrap(search.declare(mut d, mut decl, "body",
-        search.tokenizer(take stop_words), code.describe(doc_terms)))
+    let text = result
+        .unwrap(search.declare(
+        mut d,
+        mut decl,
+        "body",
+        search.tokenizer(take stop_words),
+        code.describe(doc_terms),
+    ))
     let docs = result.unwrap(store.finish(mut d, take decl))
     let _ = result.unwrap(store.seal(mut db, take d))
     (take db, docs, take text)
@@ -70,15 +91,20 @@ fn expect_hit(hits: List[search.Hit[u64]], rank: u64, id: u64, score: f64) {
 }
 
 fn load_fixture(mut db: store.Db, docs: Docs) -> () waits {
-    let loaded = result.unwrap(store.run(mut db, None, docs, fn(mut tx, t) -> Result[(),
-        store.Error] {
-        store.put(mut tx, t, 1, doc("red red blue", false))?
-        store.put(mut tx, t, 2, doc("red red red red", true))?
-        store.put(mut tx, t, 3, doc("red blue green", false))?
-        store.put(mut tx, t, 4, doc("blue green green", true))?
-        store.put(mut tx, t, 5, doc("the", true))?
-        store.put(mut tx, t, LAST_ID, doc("red blue green", false))
-    }))
+    let loaded = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        docs,
+        fn(mut tx, t) -> Result[(), store.Error] {
+            store.put(mut tx, t, 1, doc("red red blue", false))?
+            store.put(mut tx, t, 2, doc("red red red red", true))?
+            store.put(mut tx, t, 3, doc("red blue green", false))?
+            store.put(mut tx, t, 4, doc("blue green green", true))?
+            store.put(mut tx, t, 5, doc("the", true))?
+            store.put(mut tx, t, LAST_ID, doc("red blue green", false))
+        },
+    ))
     if let Committed(_) = loaded {} else {
         fail("initial indexing")
     }
@@ -88,23 +114,50 @@ type Filter = Anyone | Published | Among(u64, u64)
 
 // Queries `snapshot` through a look. Published reads each candidate's row
 // in the look's own transaction.
-fn look_query(db: store.Db, snapshot: store.Snapshot, docs: Docs, text: search.Text[u64, Doc],
-    q: String, k: u64, params: search.Bm25, filter: Filter) -> Found waits {
+fn look_query(
+    db: store.Db,
+    snapshot: store.Snapshot,
+    docs: Docs,
+    text: search.Text[u64, Doc],
+    q: String,
+    k: u64,
+    params: search.Bm25,
+    filter: Filter,
+) -> Found waits {
     let read_handle = result.unwrap(store.reader(db))
-    let env = (store.copy_env(docs), store.copy_env(text), store.copy_env(q), k, store.copy_env(
-        params), store.copy_env(filter))
-    let looked = result.unwrap(store.look(read_handle, snapshot, None, env, fn(tx, input) -> Found {
-        search.query(tx, input.1, input.2, input.3, input.4, scoped fn(id: u64) -> bool {
-            match input.5 {
-                Anyone => true,
-                Published => match store.fetch(tx, input.0, id) {
-                    Ok(Some(row)) => row.published,
-                    _ => false,
+    let env = (
+        store.copy_env(docs),
+        store.copy_env(text),
+        store.copy_env(q),
+        k,
+        store.copy_env(params),
+        store.copy_env(filter),
+    )
+    let looked = result.unwrap(store.look(
+        read_handle,
+        snapshot,
+        None,
+        env,
+        fn(tx, input) -> Found {
+            search.query(
+                tx,
+                input.1,
+                input.2,
+                input.3,
+                input.4,
+                scoped fn(id: u64) -> bool {
+                    match input.5 {
+                        Anyone => true,
+                        Published => match store.fetch(tx, input.0, id) {
+                            Ok(Some(row)) => row.published,
+                            _ => false,
+                        },
+                        Among(a, b) => id == a || id == b,
+                    }
                 },
-                Among(a, b) => id == a || id == b,
-            }
-        })
-    }))
+            )
+        },
+    ))
     match take looked {
         Seen(take seen) => clone(seen.value),
         _ => fail("search law: the look did not run"),
@@ -121,12 +174,18 @@ fn expect_found(take found: Found, count: u64, what: String) -> List[search.Hit[
     take hits
 }
 
-fn disk_search_schema(mut d: store.Declare) -> Result[(Docs, search.Text[u64, Doc],
-    store.ProjectionDecl), store.Error] {
+fn disk_search_schema(
+    mut d: store.Declare,
+) -> Result[(Docs, search.Text[u64, Doc], store.ProjectionDecl), store.Error] {
     let codec: std.codec.Codec[Doc] = std.codec.of()
     let mut decl = store.declare_table(mut d, "docs", std.codec.key_u64(), codec)?
-    let text = search.declare(mut d, mut decl, "body", search.tokenizer(stop_the()),
-        code.describe(doc_terms))?
+    let text = search.declare(
+        mut d,
+        mut decl,
+        "body",
+        search.tokenizer(stop_the()),
+        code.describe(doc_terms),
+    )?
     let docs = store.finish(mut d, take decl)?
     let projection = store.projection(mut d, "body")?
     Ok((take docs, take text, take projection))
@@ -138,22 +197,30 @@ const TAIL_DOCS: u64 = 50
 
 const FORM_B_STEPS: u64 = 1500000
 
-fn put_search_batch(mut db: store.Db, docs: Docs, low: u64, high: u64) -> Result[(),
-    store.Error] waits {
-    let outcome = store.run(mut db, None, (store.copy_env(docs), low, high), fn(mut tx, input) ->
-        Result[(), store.Error] {
-        for key in input.1 .. input.2 {
-            let body = if key < 10 {
-                "red blue"
-            } else if key < PROJECTED_DOCS {
-                "blue green yellow orange white black brown violet purple grey silver gold"
-            } else {
-                "red red red"
+fn put_search_batch(
+    mut db: store.Db,
+    docs: Docs,
+    low: u64,
+    high: u64,
+) -> Result[(), store.Error] waits {
+    let outcome = store.run(
+        mut db,
+        None,
+        (store.copy_env(docs), low, high),
+        fn(mut tx, input) -> Result[(), store.Error] {
+            for key in input.1 .. input.2 {
+                let body = if key < 10 {
+                    "red blue"
+                } else if key < PROJECTED_DOCS {
+                    "blue green yellow orange white black brown violet purple grey silver gold"
+                } else {
+                    "red red red"
+                }
+                store.put(mut tx, input.0, key, doc(body, true))?
             }
-            store.put(mut tx, input.0, key, doc(body, true))?
-        }
-        Ok(())
-    })?
+            Ok(())
+        },
+    )?
     if let Committed(_) = outcome {} else {
         fail("search fixture write did not commit")
     }
@@ -161,21 +228,41 @@ fn put_search_batch(mut db: store.Db, docs: Docs, low: u64, high: u64) -> Result
 }
 
 fn form_b_query(tx: store.Tx, text: search.Text[u64, Doc]) -> Found {
-    search.query(tx, text, "red", 10, search.defaults(), scoped fn(_key: u64) -> bool {
-        true
-    })
+    search.query(
+        tx,
+        text,
+        "red",
+        10,
+        search.defaults(),
+        scoped fn(_key: u64) -> bool {
+            true
+        },
+    )
 }
 
-fn check_read_only_search(source: store.ReadOnly, expected: List[search.Hit[u64]],
-    tail_count: u64) -> Result[(), store.Error] waits {
+fn check_read_only_search(
+    source: store.ReadOnly,
+    expected: List[search.Hit[u64]],
+    tail_count: u64,
+) -> Result[(), store.Error] waits {
     let (take docs, take text, take projection) = store.bind_read_only(source, disk_search_schema)?
     let reads = store.read_only_reader(source, 0)?
     let snap = store.read_only_snapshot(source)
-    let tail_look = store.look(reads, snap, None, (take docs, take projection), fn(tx, input) ->
-        Result[Option[store.Tail[u64, Doc]], store.Error] {
-        store.read_tail(tx, input.1, input.0, None,
-            store.Limits(rows: 64, byte_limit: 1048576, postings: 4096))
-    })?
+    let tail_look = store.look(
+        reads,
+        snap,
+        None,
+        (take docs, take projection),
+        fn(tx, input) -> Result[Option[store.Tail[u64, Doc]], store.Error] {
+            store.read_tail(
+                tx,
+                input.1,
+                input.0,
+                None,
+                store.Limits(rows: 64, byte_limit: 1048576, postings: 4096),
+            )
+        },
+    )?
     let Seen(take tail_seen) = take tail_look else {
         fail("read-only tail look did not run")
     }
@@ -208,9 +295,10 @@ fn check_read_only_search(source: store.ReadOnly, expected: List[search.Hit[u64]
         } else {
             PROJECTED_DOCS + i
         }
-        if hits[i].key != key || hits[i].key != expected[i].key || hits[i].passage !=
-            expected[i].passage || float.to_bits64(hits[i].score) != float.to_bits64(
-            expected[i].score) {
+        if hits[i].key != key
+            || hits[i].key != expected[i].key
+            || hits[i].passage != expected[i].passage
+            || float.to_bits64(hits[i].score) != float.to_bits64(expected[i].score) {
             fail("read-only ranking or score differs from the writer")
         }
     }
@@ -223,8 +311,12 @@ fn check_read_only_search(source: store.ReadOnly, expected: List[search.Hit[u64]
 /// oracle: term frequencies and key order fix the winners in both fixture
 /// states. The writer query supplies the exact score bits for each state.
 @test
-fn read_only_search_form_b_law(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(),
-    store.Error] waits {
+fn read_only_search_form_b_law(
+    d: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), store.Error] waits {
     let mut name = string.with_capacity(64)
     string.push(mut name, "search-read-only-")
     let directory = result.unwrap(host.mkdtemp(d, mut name))
@@ -234,8 +326,13 @@ fn read_only_search_form_b_law(d: Dir, clock: Clock, random: Random, tasks: Task
     for batch in 0u64 .. PROJECTED_DOCS / 128 {
         put_search_batch(mut db, docs, batch * 128, (batch + 1) * 128)?
     }
-    let unpublished = store.look(store.reader(db)?, store.snapshot(db), Some(FORM_B_STEPS),
-        store.copy_env(text), form_b_query)?
+    let unpublished = store.look(
+        store.reader(db)?,
+        store.snapshot(db),
+        Some(FORM_B_STEPS),
+        store.copy_env(text),
+        form_b_query,
+    )?
     if let Stopped(_, _) = unpublished {} else {
         fail("the Form B step budget must exclude the unpublished full scan")
     }
@@ -247,22 +344,47 @@ fn read_only_search_form_b_law(d: Dir, clock: Clock, random: Random, tasks: Task
         }
     }
     let _ = store.checkpoint(mut db)?
-    let published = look_query(db, store.snapshot(db), docs, text, "red", 10, search.defaults(),
-        Anyone)?
+    let published = look_query(
+        db,
+        store.snapshot(db),
+        docs,
+        text,
+        "red",
+        10,
+        search.defaults(),
+        Anyone,
+    )?
     store.close(take db)?
     check_read_only_search(store.open_read_only(directory, clock, options)?, published, 0)?
     let mut reopened = store.open(tasks, directory, clock, random, options)?
-    let (reopened_docs, reopened_text, _) = store.bind_declaration(mut reopened, Open,
-        disk_search_schema)?
-    let Committed(_) = store.run(mut reopened, None, store.copy_env(reopened_text), fn(mut tx, t) ->
-        Result[(), store.Error] {
-        search.check_integrity(tx, t)
-    })? else {
+    let (
+        reopened_docs,
+        reopened_text,
+        _,
+    ) = store.bind_declaration(mut reopened, Open, disk_search_schema)?
+    let Committed(
+        _,
+    ) = store.run(
+        mut reopened,
+        None,
+        store.copy_env(reopened_text),
+        fn(mut tx, t) -> Result[(), store.Error] {
+            search.check_integrity(tx, t)
+        },
+    )? else {
         fail("the reopened index's integrity check did not commit")
     }
     put_search_batch(mut reopened, reopened_docs, PROJECTED_DOCS, PROJECTED_DOCS + TAIL_DOCS)?
-    let with_tail = look_query(reopened, store.snapshot(reopened), reopened_docs, reopened_text,
-        "red", 10, search.defaults(), Anyone)?
+    let with_tail = look_query(
+        reopened,
+        store.snapshot(reopened),
+        reopened_docs,
+        reopened_text,
+        "red",
+        10,
+        search.defaults(),
+        Anyone,
+    )?
     store.close(take reopened)?
     check_read_only_search(store.open_read_only(directory, clock, options)?, with_tail, TAIL_DOCS)
 }
@@ -273,9 +395,20 @@ fn snapshot_bm25(clock: Clock, random: Random) -> Result[(), ()] waits {
     list.push(mut stop_words, string.from("THE"))
     let analyzer = search.tokenizer(clone(stop_words))
     let tokens = search.tokenize(analyzer, "THE Straße ΟΣ İ can't 3.14 中日 カタカナ foo_bar ___")
-    let expected: Inline[String, 9] = [string.from("strasse"), string.from("οσ"), string.from(
-        "i\u{307}"), string.from("can't"), string.from("3.14"), string.from("中"), string.from("日"),
-        string.from("カタカナ"), string.from("foo_bar")]
+    let expected: Inline[
+        String,
+        9,
+    ] = [
+        string.from("strasse"),
+        string.from("οσ"),
+        string.from("i\u{307}"),
+        string.from("can't"),
+        string.from("3.14"),
+        string.from("中"),
+        string.from("日"),
+        string.from("カタカナ"),
+        string.from("foo_bar"),
+    ]
     if list.len(tokens) != 9 {
         fail("Unicode tokenizer count")
     }
@@ -290,21 +423,29 @@ fn snapshot_bm25(clock: Clock, random: Random) -> Result[(), ()] waits {
     let before = store.snapshot(db)
     let params = search.defaults()
     let query = "red blue red"
-    let initial = expect_found(look_query(db, before, docs, text, query, 10, params, Anyone), 5,
-        "initial scores, deduplication or tie break")
+    let initial = expect_found(
+        look_query(db, before, docs, text, query, 10, params, Anyone),
+        5,
+        "initial scores, deduplication or tie break",
+    )
     for rank in 0u64 .. 5 {
         let (id, score) = INITIAL[rank]
         expect_hit(initial, rank, id, score)
     }
-    let filtered = expect_found(look_query(db, before, docs, text, query, 2, params, Published), 2,
-        "filter precedes top k")
+    let filtered = expect_found(
+        look_query(db, before, docs, text, query, 2, params, Published),
+        2,
+        "filter precedes top k",
+    )
     expect_hit(filtered, 0, 2, 0.6881642867354947)
     expect_hit(filtered, 1, 4, 0.4203381859519508)
     let custom = option.unwrap(search.bm25(0.0, 1.0))
     let infinity = float.from_bits64(0x7ff0000000000000u64)
     let nan = float.from_bits64(0x7ff8000000000000u64)
-    let invalid: Inline[(f64, f64), 6] = [(-1.0, 0.0), (infinity, 0.5), (nan, 0.5), (1.0, -0.1), (
-        1.0, 1.1), (1.0, nan)]
+    let invalid: Inline[
+        (f64, f64),
+        6,
+    ] = [(-1.0, 0.0), (infinity, 0.5), (nan, 0.5), (1.0, -0.1), (1.0, 1.1), (1.0, nan)]
     for (k1, b) in invalid {
         if let Some(_) = search.bm25(k1, b) {
             fail("invalid BM25 parameters accepted")
@@ -315,43 +456,67 @@ fn snapshot_bm25(clock: Clock, random: Random) -> Result[(), ()] waits {
     list.push(mut texts, "red red red")
     let flat = search.rank(texts, "red", custom)
     let weighted = search.rank(texts, "red", params)
-    if list.len(flat) != 2 || flat[0].key != 0 || flat[1].key != 1 || !float.eq(flat[0].score,
-        flat[1].score) || weighted[0].key != 1 {
+    if list.len(flat) != 2
+        || flat[0].key != 0
+        || flat[1].key != 1
+        || !float.eq(flat[0].score, flat[1].score)
+        || weighted[0].key != 1 {
         fail("list rank ignored BM25 parameters or lost the tie order")
     }
-    let saturated = expect_found(look_query(db, before, docs, text, query, 2, custom, Anyone), 2,
-        "custom parameters and tie at the cutoff")
+    let saturated = expect_found(
+        look_query(db, before, docs, text, query, 2, custom, Anyone),
+        2,
+        "custom parameters and tie at the cutoff",
+    )
     expect_hit(saturated, 0, 1, 0.8836655045580785)
     expect_hit(saturated, 1, 3, 0.8836655045580785)
-    let edited = result.unwrap(store.run(mut db, None, docs, fn(mut tx, t) -> Result[(),
-        store.Error] {
-        let _ = store.delete(mut tx, t, 1)?
-        store.put(mut tx, t, 3, doc("blue blue green", true))
-    }))
+    let edited = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        docs,
+        fn(mut tx, t) -> Result[(), store.Error] {
+            let _ = store.delete(mut tx, t, 1)?
+            store.put(mut tx, t, 3, doc("blue blue green", true))
+        },
+    ))
     if let Committed(_) = edited {} else {
         fail("document edits")
     }
-    let rolled_back = result.unwrap(store.run(mut db, None, docs, fn(mut tx, t) -> Result[(), ()] {
-        result.unwrap(store.put(mut tx, t, 4, doc("red red red green", false)))
-        Error(())
-    }))
+    let rolled_back = result.unwrap(store.run(
+        mut db,
+        None,
+        docs,
+        fn(mut tx, t) -> Result[(), ()] {
+            result.unwrap(store.put(mut tx, t, 4, doc("red red red green", false)))
+            Error(())
+        },
+    ))
     if let Aborted(_) = rolled_back {} else {
         fail("transaction abort")
     }
     let current = store.snapshot(db)
-    let after = expect_found(look_query(db, current, docs, text, query, 10, params, Anyone), 4,
-        "updated scores and rejected transaction")
+    let after = expect_found(
+        look_query(db, current, docs, text, query, 10, params, Anyone),
+        4,
+        "updated scores and rejected transaction",
+    )
     expect_hit(after, 0, 2, 1.3552587760931822)
     expect_hit(after, 1, LAST_ID, 1.330714006884092)
     expect_hit(after, 2, 3, 0.7103824848366291)
     expect_hit(after, 3, 4, 0.507082234241936)
     let after_allowed = expect_found(
-        look_query(db, current, docs, text, query, 2, params, Among(3, 4)), 2,
-        "precomputed allowed set")
+        look_query(db, current, docs, text, query, 2, params, Among(3, 4)),
+        2,
+        "precomputed allowed set",
+    )
     expect_hit(after_allowed, 0, 3, 0.7103824848366291)
     expect_hit(after_allowed, 1, 4, 0.507082234241936)
-    let prior = expect_found(look_query(db, before, docs, text, query, 2, params, Published), 2,
-        "old snapshot")
+    let prior = expect_found(
+        look_query(db, before, docs, text, query, 2, params, Published),
+        2,
+        "old snapshot",
+    )
     expect_hit(prior, 0, 2, 0.6881642867354947)
     expect_hit(prior, 1, 4, 0.4203381859519508)
     result.unwrap(store.close(take db))
@@ -376,13 +541,25 @@ fn filtered_top_k(clock: Clock, random: Random) -> Result[(), ()] waits {
     let read_handle = result.unwrap(store.reader(db))
     for mask in 0u64 .. 64u64 {
         for k in 0u64 .. 8u64 {
-            let looked = result.unwrap(store.look(read_handle, snapshot, None,
-                (store.copy_env(text), mask, k), fn(tx, input) -> Found {
-                search.query(tx, input.0, "red blue red", input.2, search.defaults(), scoped fn(
-                    id: u64) -> bool {
-                    mask_contains(input.1, id)
-                })
-            }))
+            let looked = result
+                .unwrap(store.look(
+                read_handle,
+                snapshot,
+                None,
+                (store.copy_env(text), mask, k),
+                fn(tx, input) -> Found {
+                    search.query(
+                        tx,
+                        input.0,
+                        "red blue red",
+                        input.2,
+                        search.defaults(),
+                        scoped fn(id: u64) -> bool {
+                            mask_contains(input.1, id)
+                        },
+                    )
+                },
+            ))
             let Seen(seen) = looked else {
                 fail("filtered look")
             }
@@ -419,23 +596,40 @@ type Step = Put(u64, String) | Delete(u64)
 
 // Runs the steps and then the query in one transaction, so the query sees
 // the transaction's own writes.
-fn run_query(mut db: store.Db, docs: Docs, text: search.Text[u64, Doc], take steps: List[Step],
-    q: String, k: u64) -> Found waits {
-    let ran = result.unwrap(store.run(mut db, None, (store.copy_env(docs), store.copy_env(text),
-        take steps, store.copy_env(q), k), fn(mut tx, input) -> Result[Found, store.Error] {
-        for step in input.2 {
-            match step {
-                Put(key, body) => store.put(mut tx, input.0, key, doc(body, true))?,
-                Delete(key) => {
-                    let _ = store.delete(mut tx, input.0, key)?
-                },
+fn run_query(
+    mut db: store.Db,
+    docs: Docs,
+    text: search.Text[u64, Doc],
+    take steps: List[Step],
+    q: String,
+    k: u64,
+) -> Found waits {
+    let ran = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        (store.copy_env(docs), store.copy_env(text), take steps, store.copy_env(q), k),
+        fn(mut tx, input) -> Result[Found, store.Error] {
+            for step in input.2 {
+                match step {
+                    Put(key, body) => store.put(mut tx, input.0, key, doc(body, true))?,
+                    Delete(key) => {
+                        let _ = store.delete(mut tx, input.0, key)?
+                    },
+                }
             }
-        }
-        Ok(search.query(tx, input.1, input.3, input.4, search.defaults(), scoped fn(_id: u64) ->
-            bool {
-            true
-        }))
-    }))
+            Ok(search.query(
+                tx,
+                input.1,
+                input.3,
+                input.4,
+                search.defaults(),
+                scoped fn(_id: u64) -> bool {
+                    true
+                },
+            ))
+        },
+    ))
     match take ran {
         Committed(take done) => clone(done.value),
         _ => fail("search law: the transaction did not commit"),
@@ -526,25 +720,28 @@ fn model_ranking(model: List[Option[String]], q: String) -> List[(u64, u64, f64)
 
 // Score descending, then key, then passage.
 fn sort_ranking(mut ranking: List[(u64, u64, f64)]) {
-    std.list.sort(mut ranking, scoped fn(a: (u64, u64, f64), b: (u64, u64, f64)) -> Order {
-        if float.gt(a.2, b.2) {
-            Less
-        } else if float.lt(a.2, b.2) {
-            Greater
-        } else if a.0 != b.0 {
-            if a.0 < b.0 {
+    std.list.sort(
+        mut ranking,
+        scoped fn(a: (u64, u64, f64), b: (u64, u64, f64)) -> Order {
+            if float.gt(a.2, b.2) {
                 Less
-            } else {
+            } else if float.lt(a.2, b.2) {
                 Greater
+            } else if a.0 != b.0 {
+                if a.0 < b.0 {
+                    Less
+                } else {
+                    Greater
+                }
+            } else if a.1 < b.1 {
+                Less
+            } else if a.1 > b.1 {
+                Greater
+            } else {
+                Equal
             }
-        } else if a.1 < b.1 {
-            Less
-        } else if a.1 > b.1 {
-            Greater
-        } else {
-            Equal
-        }
-    })
+        },
+    )
 }
 
 // The hits are the ranking's first k: the same keys, passages and score
@@ -559,8 +756,9 @@ fn exact(hits: List[search.Hit[u64]], ranking: List[(u64, u64, f64)], k: u64) ->
         return false
     }
     for i in 0u64 .. want {
-        if hits[i].key != ranking[i].0 || hits[i].passage != ranking[i].1 || float.to_bits64(
-            hits[i].score) != float.to_bits64(ranking[i].2) {
+        if hits[i].key != ranking[i].0
+            || hits[i].passage != ranking[i].1
+            || float.to_bits64(hits[i].score) != float.to_bits64(ranking[i].2) {
             return false
         }
     }
@@ -581,16 +779,21 @@ fn draw(mut state: u64) -> u64 {
 // A body of zero to four words over a small vocabulary with a stop word,
 // so scores tie often and some rows have no terms.
 fn draw_body(mut state: u64) -> String {
-    let words: Inline[String, 4] = [string.from("red"), string.from("blue"), string.from("green"),
-        string.from("the")]
+    let words: Inline[
+        String,
+        4,
+    ] = [string.from("red"), string.from("blue"), string.from("green"), string.from("the")]
     let mut body = string.from("")
     for i in 0u64 .. draw(mut state) % 5 {
         if i > 0 {
-            string.push(mut body, if draw(mut state) % 4 == 0 {
-                "\n"
-            } else {
-                " "
-            })
+            string.push(
+                mut body,
+                if draw(mut state) % 4 == 0 {
+                    "\n"
+                } else {
+                    " "
+                },
+            )
         }
         string.push(mut body, words[draw(mut state) % 4])
     }
@@ -681,8 +884,9 @@ fn history(clock: Clock, random: Random, seed: u64, mut tally: Tally) waits {
     while let Some(_) = result.unwrap(store.index_build_step(mut db, 7)) {}
     for k in 0u64 .. ROWS + 2 {
         let q = draw_body(mut state)
-        let Ok(hits) = look_query(db, store.snapshot(db), docs, text, q, k, search.defaults(),
-            Anyone) else {
+        let Ok(
+            hits,
+        ) = look_query(db, store.snapshot(db), docs, text, q, k, search.defaults(), Anyone) else {
             fail("search law: a built index refused a query")
         }
         if !exact(hits, model_ranking(model, q), k) {
@@ -705,7 +909,8 @@ fn bm25_histories(clock: Clock, random: Random) -> Result[(), ()] waits {
     }
     if tally.straddles == 0 || tally.not_ready == 0 || tally.empty_rows == 0 {
         fail(
-            "search law: no query had a tie across the k boundary, none met a build, or no row was empty")
+            "search law: no query had a tie across the k boundary, none met a build, or no row was empty",
+        )
     }
     Ok(())
 }
@@ -732,8 +937,14 @@ type Diff {
 // passes and merges stop between pages, and replays the written pages after
 // a quarter of the quanta, while a pass or merge is open; true when its
 // debt reached idle. The disk twin takes the same replays and quanta.
-fn step_body(mut db: store.Db, text: search.Text[u64, Doc], mut twin: Twin, mut state: u64,
-    rounds: u64, mut tally: Diff) -> bool waits {
+fn step_body(
+    mut db: store.Db,
+    text: search.Text[u64, Doc],
+    mut twin: Twin,
+    mut state: u64,
+    rounds: u64,
+    mut tally: Diff,
+) -> bool waits {
     for _ in 0u64 .. rounds {
         if draw(mut state) % 4 == 0 {
             let limit = 1 + draw(mut state) % 300
@@ -769,17 +980,30 @@ fn step_body(mut db: store.Db, text: search.Text[u64, Doc], mut twin: Twin, mut 
 // term holds hundreds of postings across several blocks, lengths vary and
 // scores tie often.
 fn draw_long(mut state: u64) -> String {
-    let words: Inline[String, 8] = [string.from("red"), string.from("red"), string.from("red"),
-        string.from("blue"), string.from("blue"), string.from("green"), string.from("gold"),
-        string.from("the")]
+    let words: Inline[
+        String,
+        8,
+    ] = [
+        string.from("red"),
+        string.from("red"),
+        string.from("red"),
+        string.from("blue"),
+        string.from("blue"),
+        string.from("green"),
+        string.from("gold"),
+        string.from("the"),
+    ]
     let mut body = string.from("")
     for i in 0u64 .. 1 + draw(mut state) % 6 {
         if i > 0 {
-            string.push(mut body, if draw(mut state) % 5 == 0 {
-                "\n"
-            } else {
-                " "
-            })
+            string.push(
+                mut body,
+                if draw(mut state) % 5 == 0 {
+                    "\n"
+                } else {
+                    " "
+                },
+            )
         }
         string.push(mut body, words[draw(mut state) % 8])
     }
@@ -787,8 +1011,16 @@ fn draw_long(mut state: u64) -> String {
 }
 
 fn draw_query(mut state: u64) -> String {
-    let words: Inline[String, 5] = [string.from("red"), string.from("blue"), string.from("green"),
-        string.from("gold"), string.from("the")]
+    let words: Inline[
+        String,
+        5,
+    ] = [
+        string.from("red"),
+        string.from("blue"),
+        string.from("green"),
+        string.from("gold"),
+        string.from("the"),
+    ]
     let mut q = string.from("")
     for i in 0u64 .. 1 + draw(mut state) % 3 {
         if i > 0 {
@@ -810,24 +1042,41 @@ const DIFF_STEPS: u64 = 1099511627776u64
 
 // Runs the steps, then the query, in one transaction, so the query sees its
 // own writes in the tail.
-fn diff_run(mut db: store.Db, docs: Docs, text: search.Text[u64, Doc], take steps: List[Step],
-    q: String, k: u64, m: u64) -> Found waits {
-    let ran = result.unwrap(store.run(mut db, Some(DIFF_STEPS), (store.copy_env(docs),
-        store.copy_env(text), take steps, store.copy_env(q), k, m), fn(mut tx, input) -> Result[
-        Found, store.Error] {
-        for step in input.2 {
-            match step {
-                Put(key, body) => store.put(mut tx, input.0, key, doc(body, true))?,
-                Delete(key) => {
-                    let _ = store.delete(mut tx, input.0, key)?
-                },
+fn diff_run(
+    mut db: store.Db,
+    docs: Docs,
+    text: search.Text[u64, Doc],
+    take steps: List[Step],
+    q: String,
+    k: u64,
+    m: u64,
+) -> Found waits {
+    let ran = result
+        .unwrap(store.run(
+        mut db,
+        Some(DIFF_STEPS),
+        (store.copy_env(docs), store.copy_env(text), take steps, store.copy_env(q), k, m),
+        fn(mut tx, input) -> Result[Found, store.Error] {
+            for step in input.2 {
+                match step {
+                    Put(key, body) => store.put(mut tx, input.0, key, doc(body, true))?,
+                    Delete(key) => {
+                        let _ = store.delete(mut tx, input.0, key)?
+                    },
+                }
             }
-        }
-        Ok(search.query(tx, input.1, input.3, input.4, search.defaults(), scoped fn(id: u64) ->
-            bool {
-            admits(input.5, id)
-        }))
-    }))
+            Ok(search.query(
+                tx,
+                input.1,
+                input.3,
+                input.4,
+                search.defaults(),
+                scoped fn(id: u64) -> bool {
+                    admits(input.5, id)
+                },
+            ))
+        },
+    ))
     match take ran {
         Committed(take done) => clone(done.value),
         _ => fail("search differential: the transaction did not commit"),
@@ -836,12 +1085,25 @@ fn diff_run(mut db: store.Db, docs: Docs, text: search.Text[u64, Doc], take step
 
 fn diff_look(db: store.Db, text: search.Text[u64, Doc], q: String, k: u64, m: u64) -> Found waits {
     let read_handle = result.unwrap(store.reader(db))
-    let looked = result.unwrap(store.look(read_handle, store.snapshot(db), Some(DIFF_STEPS), (
-        store.copy_env(text), store.copy_env(q), k, m), fn(tx, input) -> Found {
-        search.query(tx, input.0, input.1, input.2, search.defaults(), scoped fn(id: u64) -> bool {
-            admits(input.3, id)
-        })
-    }))
+    let looked = result
+        .unwrap(store.look(
+        read_handle,
+        store.snapshot(db),
+        Some(DIFF_STEPS),
+        (store.copy_env(text), store.copy_env(q), k, m),
+        fn(tx, input) -> Found {
+            search.query(
+                tx,
+                input.0,
+                input.1,
+                input.2,
+                search.defaults(),
+                scoped fn(id: u64) -> bool {
+                    admits(input.3, id)
+                },
+            )
+        },
+    ))
     match take looked {
         Seen(take seen) => clone(seen.value),
         _ => fail("search differential: the look did not run"),
@@ -875,10 +1137,15 @@ fn most_postings(model: List[Option[String]]) -> u64 {
 
 // Replays the projector's written pages (`search.replay_pages`).
 fn replay(mut db: store.Db, text: search.Text[u64, Doc], limit: u64, mut tally: Diff) waits {
-    let ran = result.unwrap(store.run(mut db, Some(DIFF_STEPS), (store.copy_env(text), limit), fn(
-        mut tx, input) -> Result[(u64, u64), store.Error] {
-        search.replay_pages(mut tx, input.0, input.1)
-    }))
+    let ran = result
+        .unwrap(store.run(
+        mut db,
+        Some(DIFF_STEPS),
+        (store.copy_env(text), limit),
+        fn(mut tx, input) -> Result[(u64, u64), store.Error] {
+            search.replay_pages(mut tx, input.0, input.1)
+        },
+    ))
     let Committed(take done) = take ran else {
         fail("search differential: a replay did not commit")
     }
@@ -893,11 +1160,16 @@ fn replay(mut db: store.Db, text: search.Text[u64, Doc], limit: u64, mut tally: 
 // newer ones together: G generations hold at least 2^G - 1 rows, and
 // G <= floor(log2(R + 1)) for R rows folded, unless one generation stands.
 fn check_index(mut db: store.Db, text: search.Text[u64, Doc]) waits {
-    let ran = result.unwrap(store.run(mut db, None, store.copy_env(text), fn(mut tx, t) -> Result[(
-        u64, u64), store.Error] {
-        search.check_integrity(tx, t)?
-        Ok((list.len(search.generation_ids(tx, t)?), search.folded_rows(tx, t)?))
-    }))
+    let ran = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        store.copy_env(text),
+        fn(mut tx, t) -> Result[(u64, u64), store.Error] {
+            search.check_integrity(tx, t)?
+            Ok((list.len(search.generation_ids(tx, t)?), search.folded_rows(tx, t)?))
+        },
+    ))
     let Committed(take done) = take ran else {
         fail("search differential: the integrity check did not commit")
     }
@@ -909,8 +1181,21 @@ fn check_index(mut db: store.Db, text: search.Text[u64, Doc]) waits {
 }
 
 fn new_diff() -> Diff {
-    Diff(published: 0, merged: 0, rebuilt: 0, no_base: 0, own_writes: 0, deep: 0, straddles: 0,
-        filtered: 0, unit_ties: 0, idle: 0, merge_replays: 0, replays: 0, tiered_reopens: 0)
+    Diff(
+        published: 0,
+        merged: 0,
+        rebuilt: 0,
+        no_base: 0,
+        own_writes: 0,
+        deep: 0,
+        straddles: 0,
+        filtered: 0,
+        unit_ties: 0,
+        idle: 0,
+        merge_replays: 0,
+        replays: 0,
+        tiered_reopens: 0,
+    )
 }
 
 // O3's twin: the same schema on a disk store whose plan funds Tiered
@@ -943,8 +1228,11 @@ fn reopen_twin(tasks: Tasks, clock: Clock, random: Random, take twin: Twin) -> T
     let Twin(db: take db, directory: directory, options: options, ..) = take twin
     result.unwrap(store.close(take db))
     let mut reopened = result.unwrap(store.open(tasks, directory, clock, random, options))
-    let (docs, text, _) = result.unwrap(
-        store.bind_declaration(mut reopened, Open, disk_search_schema))
+    let (
+        docs,
+        text,
+        _,
+    ) = result.unwrap(store.bind_declaration(mut reopened, Open, disk_search_schema))
     Twin(db: take reopened, docs: docs, text: take text, directory: directory, options: options)
 }
 
@@ -961,8 +1249,9 @@ fn same_hits(memory: Found, twin: Found) {
         fail("search O3: the Tiered top k differs in length from the Memory top k")
     }
     for i in 0u64 .. list.len(left) {
-        if left[i].key != right[i].key || left[i].passage != right[i].passage || float.to_bits64(
-            left[i].score) != float.to_bits64(right[i].score) {
+        if left[i].key != right[i].key
+            || left[i].passage != right[i].passage
+            || float.to_bits64(left[i].score) != float.to_bits64(right[i].score) {
             fail("search O3: the Tiered top k differs from the Memory top k")
         }
     }
@@ -976,8 +1265,14 @@ fn same_hits(memory: Found, twin: Found) {
 // twin first publishes, `search.set_residency` makes the twin's derived
 // tables Tiered; every few rounds after that the twin closes and reopens,
 // and a look on both twins follows at once (O3).
-fn diff_history(d: Dir, tasks: Tasks, clock: Clock, random: Random, seed: u64,
-    mut tally: Diff) waits {
+fn diff_history(
+    d: Dir,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    seed: u64,
+    mut tally: Diff,
+) waits {
     let (take opened, docs, text) = open_docs(clock, random, stop_the())
     let mut db = take opened
     let mut name = string.with_capacity(64)
@@ -1068,8 +1363,9 @@ fn diff_history(d: Dir, tasks: Tasks, clock: Clock, random: Random, seed: u64,
             tally.straddles += 1
         }
         for i in 1u64 .. list.len(ranking) {
-            if i < k && ranking[i - 1].0 == ranking[i].0 && float.eq(ranking[i - 1].2,
-                ranking[i].2) {
+            if i < k
+                && ranking[i - 1].0 == ranking[i].0
+                && float.eq(ranking[i - 1].2, ranking[i].2) {
                 tally.unit_ties += 1
                 break
             }
@@ -1108,8 +1404,10 @@ fn diff_history(d: Dir, tasks: Tasks, clock: Clock, random: Random, seed: u64,
                 tally.tiered_reopens += 1
                 let mut probe = state ^ round
                 let probe_q = draw_query(mut probe)
-                same_hits(diff_look(db, text, probe_q, 129, 0),
-                    diff_look(twin.db, twin.text, probe_q, 129, 0))
+                same_hits(
+                    diff_look(db, text, probe_q, 129, 0),
+                    diff_look(twin.db, twin.text, probe_q, 129, 0),
+                )
             }
         }
     }
@@ -1138,18 +1436,32 @@ fn diff_history(d: Dir, tasks: Tasks, clock: Clock, random: Random, seed: u64,
 /// `search.set_residency`, its cuts and a reopen.
 /// oracle (O3): the Memory twin's hits, keys, passages and score bits.
 @test
-fn block_max_differential(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(),
-    ()] waits {
+fn block_max_differential(
+    d: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
     let mut tally = new_diff()
     for seed in 0u64 .. 3 {
         diff_history(d, tasks, clock, random, seed * 104729 + 17, mut tally)
     }
-    if tally.published < 6 || tally.merged == 0 || tally.rebuilt == 0 || tally.no_base == 0 ||
-        tally.own_writes == 0 || tally.deep == 0 || tally.straddles == 0 || tally.filtered == 0 ||
-        tally.unit_ties == 0 || tally.idle == 0 || tally.merge_replays == 0 || tally.replays == 0 ||
-        tally.tiered_reopens == 0 {
+    if tally.published < 6
+        || tally.merged == 0
+        || tally.rebuilt == 0
+        || tally.no_base == 0
+        || tally.own_writes == 0
+        || tally.deep == 0
+        || tally.straddles == 0
+        || tally.filtered == 0
+        || tally.unit_ties == 0
+        || tally.idle == 0
+        || tally.merge_replays == 0
+        || tally.replays == 0
+        || tally.tiered_reopens == 0 {
         fail(
-            "search differential: a history never published, merged, rebuilt, queried without a base, queried its own writes, held a deep term, tied at k, filtered, tied two passages of a row, reached idle, replayed a merge and a generation or reopened a Tiered twin")
+            "search differential: a history never published, merged, rebuilt, queried without a base, queried its own writes, held a deep term, tied at k, filtered, tied two passages of a row, reached idle, replayed a merge and a generation or reopened a Tiered twin",
+        )
     }
     Ok(())
 }
@@ -1164,8 +1476,13 @@ fn search_merge_page(clock: Clock, random: Random) -> Result[(), store.Error] wa
 
 // Expected snippets below are counted by hand in scalars from the first
 // word of the window to the end of its last word.
-fn expect_snippet(stop_words: List[String], q: String, body: String, max_chars: u64,
-    expected: String) {
+fn expect_snippet(
+    stop_words: List[String],
+    q: String,
+    body: String,
+    max_chars: u64,
+    expected: String,
+) {
     if search.snippet(search.tokenizer(stop_words), q, body, max_chars) != expected {
         fail("snippet differs from the hand-counted window")
     }
@@ -1174,8 +1491,13 @@ fn expect_snippet(stop_words: List[String], q: String, body: String, max_chars: 
 @test
 fn snippet_best_window() -> Result[(), ()] {
     // alpha 0..5 stands alone; beta 40..44 and gamma 45..50 share a window.
-    expect_snippet(list.new(), "gamma beta alpha",
-        "alpha one two three four five six seven beta gamma end", 16, "…beta gamma end")
+    expect_snippet(
+        list.new(),
+        "gamma beta alpha",
+        "alpha one two three four five six seven beta gamma end",
+        16,
+        "…beta gamma end",
+    )
     Ok(())
 }
 
@@ -1223,15 +1545,27 @@ fn analyzed_terms(_id: u64, row: Analyzed) -> Result[search.Terms, Capacity] {
     Ok(take parts)
 }
 
-fn open_analyzed(clock: Clock, random: Random) -> (store.Db, store.Table[u64, Analyzed],
-    search.Text[u64, Analyzed]) waits {
-    let mut db = result.unwrap(store.memory(clock, random,
-        store.writer_opening(Memory, 1074790400u64, store.default_settings())))
+fn open_analyzed(
+    clock: Clock,
+    random: Random,
+) -> (store.Db, store.Table[u64, Analyzed], search.Text[u64, Analyzed]) waits {
+    let mut db = result
+        .unwrap(store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 1074790400u64, store.default_settings()),
+    ))
     let mut d = result.unwrap(store.declare(db, Migrate))
     let row_codec: std.codec.Codec[Analyzed] = std.codec.of()
     let mut decl = result.unwrap(store.declare_table(mut d, "docs", std.codec.key_u64(), row_codec))
-    let text = result.unwrap(search.declare(mut d, mut decl, "body", search.tokenizer(list.new()),
-        code.describe(analyzed_terms)))
+    let text = result
+        .unwrap(search.declare(
+        mut d,
+        mut decl,
+        "body",
+        search.tokenizer(list.new()),
+        code.describe(analyzed_terms),
+    ))
     let docs = result.unwrap(store.finish(mut d, take decl))
     let _ = result.unwrap(store.seal(mut db, take d))
     (take db, docs, take text)
@@ -1355,19 +1689,32 @@ fn packed_scores_rank_parity(clock: Clock, random: Random) -> Result[(), ()] wai
     let mut db = take opened
     let rows = extreme_rows()
     let held: List[Analyzed] = clone(rows)
-    let loaded = result.unwrap(store.run(mut db, None, (store.copy_env(docs), take held), fn(mut tx,
-        input) -> Result[(), store.Error] {
-        for key in 0u64 .. list.len(input.1) {
-            store.put(mut tx, input.0, key, clone(input.1[key]))?
-        }
-        Ok(())
-    }))
+    let loaded = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        (store.copy_env(docs), take held),
+        fn(mut tx, input) -> Result[(), store.Error] {
+            for key in 0u64 .. list.len(input.1) {
+                store.put(mut tx, input.0, key, clone(input.1[key]))?
+            }
+            Ok(())
+        },
+    ))
     if let Committed(_) = loaded {} else {
         fail("search parity: the rows did not commit")
     }
     project_idle(mut db)
-    let queries: Inline[String, 5] = [string.from("alpha"), string.from("alpha beta"), string.from(
-        "gamma alpha"), string.from("beta gamma alpha"), string.from("delta beta")]
+    let queries: Inline[
+        String,
+        5,
+    ] = [
+        string.from("alpha"),
+        string.from("alpha beta"),
+        string.from("gamma alpha"),
+        string.from("beta gamma alpha"),
+        string.from("delta beta"),
+    ]
     for q in queries {
         let mut terms: List[String] = list.new()
         for take word in search.tokenize(search.tokenizer(list.new()), q) {
@@ -1377,13 +1724,25 @@ fn packed_scores_rank_parity(clock: Clock, random: Random) -> Result[(), ()] wai
         for k in [1u64, 7u64, 64u64, 200u64] {
             let read_handle = result.unwrap(store.reader(db))
             let q_text: String = clone(q)
-            let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None, (
-                store.copy_env(text), take q_text, k), fn(tx, input) -> Found {
-                search.query(tx, input.0, input.1, input.2, search.defaults(), scoped fn(
-                    _id: u64) -> bool {
-                    true
-                })
-            }))
+            let looked = result
+                .unwrap(store.look(
+                read_handle,
+                store.snapshot(db),
+                None,
+                (store.copy_env(text), take q_text, k),
+                fn(tx, input) -> Found {
+                    search.query(
+                        tx,
+                        input.0,
+                        input.1,
+                        input.2,
+                        search.defaults(),
+                        scoped fn(_id: u64) -> bool {
+                            true
+                        },
+                    )
+                },
+            ))
             let Seen(take seen) = take looked else {
                 fail("search parity: the look did not run")
             }
@@ -1411,14 +1770,27 @@ fn bounded_terms(_id: u64, row: Doc) -> Result[search.Terms, Capacity] {
 
 fn bounded_query(tx: store.Tx, s: search.Text[u64, Doc], text: String, rarest: bool) -> Found {
     if rarest {
-        return search.query_rarest(tx, s, text, 10, search.defaults(), scoped fn(_id: u64,
-            _passage: u64) -> Result[search.Membership, store.Error] {
-            Ok(Individual)
-        })
+        return search.query_rarest(
+            tx,
+            s,
+            text,
+            10,
+            search.defaults(),
+            scoped fn(_id: u64, _passage: u64) -> Result[search.Membership, store.Error] {
+                Ok(Individual)
+            },
+        )
     }
-    search.query(tx, s, text, 10, search.defaults(), scoped fn(_id: u64) -> bool {
-        true
-    })
+    search.query(
+        tx,
+        s,
+        text,
+        10,
+        search.defaults(),
+        scoped fn(_id: u64) -> bool {
+            true
+        },
+    )
 }
 
 /// bug: a term over the analyzer's byte bound is indexed, counts in a
@@ -1430,8 +1802,10 @@ fn bounded_query(tx: store.Tx, s: search.Text[u64, Doc], text: String, rarest: b
 @test
 fn term_bound_drops_long_terms(clock: Clock, random: Random) -> Result[(), ()] waits {
     // `ǰab` is 4 bytes but folds to 5 (`j`, U+030C, `ab`); `ǰ` folds to 3.
-    let tokens = search.tokenize(search.max_term_bytes(search.tokenizer(list.new()), 4),
-        "abcd abcde ǰab ǰ")
+    let tokens = search.tokenize(
+        search.max_term_bytes(search.tokenizer(list.new()), 4),
+        "abcd abcde ǰab ǰ",
+    )
     if list.len(tokens) != 2 || tokens[0] != "abcd" || tokens[1] != "j\u{30c}" {
         fail("term bound: the 4-byte analyzer kept the wrong tokens")
     }
@@ -1457,8 +1831,10 @@ fn term_bound_drops_long_terms(clock: Clock, random: Random) -> Result[(), ()] w
     if list.len(kept) != 1 || kept[0] != longest {
         fail("term bound: the default analyzer does not keep exactly 255 bytes")
     }
-    let bodies: Inline[String, 2] = [string.from("red supercalifragilistic red"), string.from(
-        "blue red ǰǰǰab abcdefgh")]
+    let bodies: Inline[
+        String,
+        2,
+    ] = [string.from("red supercalifragilistic red"), string.from("blue red ǰǰǰab abcdefgh")]
     // Row 0 holds `red` twice in 2 tokens; row 1 `blue`, `red` and the
     // 8-byte `abcdefgh` in 3, its 11-byte folded `ǰǰǰab` dropped.
     let mut rows: List[Analyzed] = list.new()
@@ -1476,38 +1852,52 @@ fn term_bound_drops_long_terms(clock: Clock, random: Random) -> Result[(), ()] w
         let Ok(twin) = analyzed_terms(key, clone(rows[key])) else {
             fail("term bound: the hand analysis does not count")
         }
-        if search.postings(analyzed) != want_postings[key] || search.postings(twin) !=
-            want_postings[key] {
+        if search.postings(analyzed) != want_postings[key]
+            || search.postings(twin) != want_postings[key] {
             fail("term bound: analyze and counted postings disagree")
         }
     }
-    let mut db = result.unwrap(store.memory(clock, random,
-        store.writer_opening(Memory, 1074790400u64, store.default_settings())))
+    let mut db = result
+        .unwrap(store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 1074790400u64, store.default_settings()),
+    ))
     let mut d = result.unwrap(store.declare(db, Migrate))
     let doc_codec: std.codec.Codec[Doc] = std.codec.of()
     let mut decl = result.unwrap(store.declare_table(mut d, "docs", std.codec.key_u64(), doc_codec))
-    let text = result.unwrap(
-        search.declare(mut d, mut decl, "body", bounded(), code.describe(bounded_terms)))
+    let text = result
+        .unwrap(search.declare(mut d, mut decl, "body", bounded(), code.describe(bounded_terms)))
     let docs = result.unwrap(store.finish(mut d, take decl))
     let _ = result.unwrap(store.seal(mut db, take d))
     let mut held: List[String] = list.new()
     for body in bodies {
         list.push(mut held, clone(body))
     }
-    let loaded = result.unwrap(store.run(mut db, None, (store.copy_env(docs), take held), fn(mut tx,
-        input) -> Result[(), store.Error] {
-        for key in 0u64 .. list.len(input.1) {
-            store.put(mut tx, input.0, key, Doc(body: clone(input.1[key]), published: true))?
-        }
-        Ok(())
-    }))
+    let loaded = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        (store.copy_env(docs), take held),
+        fn(mut tx, input) -> Result[(), store.Error] {
+            for key in 0u64 .. list.len(input.1) {
+                store.put(mut tx, input.0, key, Doc(body: clone(input.1[key]), published: true))?
+            }
+            Ok(())
+        },
+    ))
     if let Committed(_) = loaded {} else {
         fail("term bound: the rows did not commit")
     }
     project_idle(mut db)
-    let queries: Inline[(String, String), 3] = [(string.from("supercalifragilistic red"),
-        string.from("red")), (string.from("ǰǰǰab abcdefgh"), string.from("abcdefgh")), (string.from(
-        "supercalifragilistic"), string.new())]
+    let queries: Inline[
+        (String, String),
+        3,
+    ] = [
+        (string.from("supercalifragilistic red"), string.from("red")),
+        (string.from("ǰǰǰab abcdefgh"), string.from("abcdefgh")),
+        (string.from("supercalifragilistic"), string.new()),
+    ]
     for (q, counted_q) in queries {
         let mut terms: List[String] = list.new()
         if string.byte_len(counted_q) > 0 {
@@ -1521,10 +1911,16 @@ fn term_bound_drops_long_terms(clock: Clock, random: Random) -> Result[(), ()] w
         for rarest in [false, true] {
             let read_handle = result.unwrap(store.reader(db))
             let q_text: String = clone(q)
-            let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None, (
-                store.copy_env(text), take q_text, rarest), fn(tx, input) -> Found {
-                bounded_query(tx, input.0, input.1, input.2)
-            }))
+            let looked = result
+                .unwrap(store.look(
+                read_handle,
+                store.snapshot(db),
+                None,
+                (store.copy_env(text), take q_text, rarest),
+                fn(tx, input) -> Found {
+                    bounded_query(tx, input.0, input.1, input.2)
+                },
+            ))
             let Seen(take seen) = take looked else {
                 fail("term bound: the look did not run")
             }
@@ -1543,32 +1939,47 @@ fn term_bound_drops_long_terms(clock: Clock, random: Random) -> Result[(), ()] w
 
 // Commits `rows` at keys from `first` on, then folds the tail into one new
 // generation without merging.
-fn fold_batch(mut db: store.Db, docs: store.Table[u64, Analyzed], first: u64, rows: List[
-    Analyzed]) waits {
+fn fold_batch(
+    mut db: store.Db,
+    docs: store.Table[u64, Analyzed],
+    first: u64,
+    rows: List[Analyzed],
+) waits {
     let held: List[Analyzed] = clone(rows)
-    let wrote = result.unwrap(store.run(mut db, None, (store.copy_env(docs), take held, first), fn(
-        mut tx, input) -> Result[(), store.Error] {
-        for i in 0u64 .. list.len(input.1) {
-            store.put(mut tx, input.0, input.2 + i, clone(input.1[i]))?
-        }
-        Ok(())
-    }))
+    let wrote = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        (store.copy_env(docs), take held, first),
+        fn(mut tx, input) -> Result[(), store.Error] {
+            for i in 0u64 .. list.len(input.1) {
+                store.put(mut tx, input.0, input.2 + i, clone(input.1[i]))?
+            }
+            Ok(())
+        },
+    ))
     if let Committed(_) = wrote {} else {
         fail("search law: a batch did not commit")
     }
     // Within a projector a due tail goes before any merge (STORE-SPEC §1.14,
     // TEND-9), so the quanta up to the pass's publish open no merge.
     loop {
-        let Ok(debt) = store.tend(mut db,
-            store.Limits(rows: 4096, byte_limit: 16777216, postings: 4096)) else {
+        let Ok(
+            debt,
+        ) = store.tend(
+            mut db,
+            store.Limits(rows: 4096, byte_limit: 16777216, postings: 4096),
+        ) else {
             fail("search law: a tend quantum failed")
         }
         // A delta pass publishes with Folded, a rebuild with Published.
         match view debt.did {
             Projected(name, Folded(_)) if name == "body" => break,
             Projected(name, Published(_)) if name == "body" => break,
-            Projected(name, Idle) if name == "body" => fail(
-                "search law: the projector went idle unpublished"),
+            Projected(
+                name,
+                Idle,
+            ) if name == "body" => fail("search law: the projector went idle unpublished"),
             Idle => fail("search law: the store went idle unpublished"),
             _ => {},
         }
@@ -1596,8 +2007,11 @@ fn ceiling_skips_generations(clock: Clock, random: Random) -> Result[(), ()] wai
         // 200 rows, past BLOCK_UNITS, so the term splits into blocks.
         let mut low: List[Analyzed] = list.new()
         for i in 0u64 .. 200 {
-            let row = one_term(string.from("zeta"), 1 + (batch + i) % 2, 880 + (batch * 200 + i) %
-                41)
+            let row = one_term(
+                string.from("zeta"),
+                1 + (batch + i) % 2,
+                880 + (batch * 200 + i) % 41,
+            )
             list.push(mut rows, clone(row))
             list.push(mut low, take row)
         }
@@ -1613,13 +2027,25 @@ fn ceiling_skips_generations(clock: Clock, random: Random) -> Result[(), ()] wai
     let mut query: List[String] = list.new()
     list.push(mut query, string.from("zeta"))
     let ranking = analyzed_ranking(rows, query)
-    let ran = result.unwrap(store.run(mut db, None, store.copy_env(text), fn(mut tx, t) -> Result[(
-        List[search.Hit[u64]], List[u32]), store.Error] {
-        let hits = search.query(tx, t, "zeta", 5, search.defaults(), scoped fn(_id: u64) -> bool {
-            true
-        })?
-        Ok((take hits, search.generation_ids(tx, t)?))
-    }))
+    let ran = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        store.copy_env(text),
+        fn(mut tx, t) -> Result[(List[search.Hit[u64]], List[u32]), store.Error] {
+            let hits = search.query(
+                tx,
+                t,
+                "zeta",
+                5,
+                search.defaults(),
+                scoped fn(_id: u64) -> bool {
+                    true
+                },
+            )?
+            Ok((take hits, search.generation_ids(tx, t)?))
+        },
+    ))
     let Committed(take done) = take ran else {
         fail("search ceilings: the query did not commit")
     }
@@ -1664,19 +2090,38 @@ fn sparse_filter_ranks_filtered_rows(clock: Clock, random: Random) -> Result[(),
         list.push(mut rows, clone(row))
         list.push(mut tail, take row)
     }
-    let wrote = result.unwrap(store.run(mut db, None, (store.copy_env(docs), take tail), fn(mut tx,
-        input) -> Result[(), store.Error] {
-        for i in 0u64 .. list.len(input.1) {
-            store.put(mut tx, input.0, 2048 + i, clone(input.1[i]))?
-        }
-        Ok(())
-    }))
+    let wrote = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        (store.copy_env(docs), take tail),
+        fn(mut tx, input) -> Result[(), store.Error] {
+            for i in 0u64 .. list.len(input.1) {
+                store.put(mut tx, input.0, 2048 + i, clone(input.1[i]))?
+            }
+            Ok(())
+        },
+    ))
     if let Committed(_) = wrote {} else {
         fail("search filter: the tail did not commit")
     }
     // 10 of 2,048 folded keys (0.5%) and one tail key.
-    let chosen: Inline[u64, 11] = [5u64, 300u64, 301u64, 777u64, 1024u64, 1500u64, 1501u64, 1502u64,
-        1999u64, 2047u64, 2049u64]
+    let chosen: Inline[
+        u64,
+        11,
+    ] = [
+        5u64,
+        300u64,
+        301u64,
+        777u64,
+        1024u64,
+        1500u64,
+        1501u64,
+        1502u64,
+        1999u64,
+        2047u64,
+        2049u64,
+    ]
     let mut bits = std.bitset.new(2052)
     for key in chosen {
         std.bitset.set(mut bits, key)
@@ -1690,24 +2135,42 @@ fn sparse_filter_ranks_filtered_rows(clock: Clock, random: Random) -> Result[(),
         }
     }
     let held: std.bitset.BitSet = clone(bits)
-    let ran = result.unwrap(store.run(mut db, None, (store.copy_env(text), take held), fn(mut tx,
-        input) -> Result[(List[search.Hit[u64]], List[u32]), store.Error] {
-        let hits = search.query_filtered(tx, input.0, "zeta", 20, search.defaults(),
-            Only(clone(input.1)), scoped fn(key: u64) -> u64 {
-            key
-        }, scoped fn(_id: u64) -> bool {
-            true
-        })?
-        Ok((take hits, search.generation_ids(tx, input.0)?))
-    }))
+    let ran = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        (store.copy_env(text), take held),
+        fn(mut tx, input) -> Result[(List[search.Hit[u64]], List[u32]), store.Error] {
+            let hits = search.query_filtered(
+                tx,
+                input.0,
+                "zeta",
+                20,
+                search.defaults(),
+                Only(clone(input.1)),
+                scoped fn(key: u64) -> u64 {
+                    key
+                },
+                scoped fn(_id: u64) -> bool {
+                    true
+                },
+            )?
+            Ok((take hits, search.generation_ids(tx, input.0)?))
+        },
+    ))
     let Committed(take done) = take ran else {
         fail("search filter: the query did not commit")
     }
     let (hits, ids) = view done.value
-    let counted = result.unwrap(store.run(mut db, None, (store.copy_env(text), ids[0]), fn(mut tx,
-        input) -> Result[(u64, u64), store.Error] {
-        search.term_rows(tx, input.0, input.1, "zeta")
-    }))
+    let counted = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        (store.copy_env(text), ids[0]),
+        fn(mut tx, input) -> Result[(u64, u64), store.Error] {
+            search.term_rows(tx, input.0, input.1, "zeta")
+        },
+    ))
     let Committed(take tallied) = take counted else {
         fail("search filter: the count did not commit")
     }
@@ -1739,11 +2202,17 @@ fn rrf_list_order_does_not_change_fused_ranks() -> Result[(), ()] {
             let mut lists: List[(List[search.Hit[u64]], f64)] = list.new()
             list.push(mut lists, (singleton_hit(first_tie), 1.0))
             for i in 0u64 .. 3 {
-                list.push(mut lists, (singleton_hit(1), if i == large_at {
-                    9007199254740992.0
-                } else {
-                    1.0
-                }))
+                list.push(
+                    mut lists,
+                    (
+                        singleton_hit(1),
+                        if i == large_at {
+                            9007199254740992.0
+                        } else {
+                            1.0
+                        },
+                    ),
+                )
             }
             list.push(mut lists, (singleton_hit(5 - first_tie), 1.0))
             let fused = result.unwrap(search.rrf(std.codec.key_u64(), take lists, 0))
@@ -1797,19 +2266,25 @@ fn oracle_osa(a: List[char], b: List[char], prefix: u64) -> Option[u64] {
             } else {
                 let left = a[common + i - 1]
                 let right = b[common + j - 1]
-                let mut least = costs[(i - 1) * width + j - 1] + (if left == right {
-                    0u64
-                } else {
-                    1u64
-                })
+                let mut least = costs[(i - 1) * width + j - 1]
+                    + (
+                        if left == right {
+                            0u64
+                        } else {
+                            1u64
+                        }
+                    )
                 if costs[(i - 1) * width + j] < least {
                     least = costs[(i - 1) * width + j] + 1
                 }
                 if costs[i * width + j - 1] < least {
                     least = costs[i * width + j - 1] + 1
                 }
-                if i > 1 && j > 1 && left == b[common + j - 2] && right == a[common + i - 2] &&
-                    costs[(i - 2) * width + j - 2] < least {
+                if i > 1
+                    && j > 1
+                    && left == b[common + j - 2]
+                    && right == a[common + i - 2]
+                    && costs[(i - 2) * width + j - 2] < least {
                     least = costs[(i - 2) * width + j - 2] + 1
                 }
                 least
@@ -1820,17 +2295,39 @@ fn oracle_osa(a: List[char], b: List[char], prefix: u64) -> Option[u64] {
     Some(costs[m * width + n])
 }
 
-fn fuzzy_look[V](db: store.Db, text: search.Text[u64, V], query: String, k: u64, edits: u64,
-    prefix: u64, expansions: u64) -> Result[List[search.Hit[u64]], search.FuzzyError] waits {
+fn fuzzy_look[V](
+    db: store.Db,
+    text: search.Text[u64, V],
+    query: String,
+    k: u64,
+    edits: u64,
+    prefix: u64,
+    expansions: u64,
+) -> Result[List[search.Hit[u64]], search.FuzzyError] waits {
     let read = result.unwrap(store.reader(db))
     let env = (store.copy_env(text), store.copy_env(query), k, edits, prefix, expansions)
-    let looked = result.unwrap(store.look(read, store.snapshot(db), None, env, fn(tx, input) ->
-        Result[List[search.Hit[u64]], search.FuzzyError] {
-        search.query_fuzzy(tx, input.0, input.1, input.2, input.3, input.4, input.5,
-            search.defaults(), scoped fn(_id: u64) -> bool {
-            true
-        })
-    }))
+    let looked = result
+        .unwrap(store.look(
+        read,
+        store.snapshot(db),
+        None,
+        env,
+        fn(tx, input) -> Result[List[search.Hit[u64]], search.FuzzyError] {
+            search.query_fuzzy(
+                tx,
+                input.0,
+                input.1,
+                input.2,
+                input.3,
+                input.4,
+                input.5,
+                search.defaults(),
+                scoped fn(_id: u64) -> bool {
+                    true
+                },
+            )
+        },
+    ))
     let Seen(take found) = take looked else {
         fail("fuzzy law: the look did not run")
     }
@@ -1844,8 +2341,31 @@ fn fuzzy_prefix_seeks_match_full_osa_matrix(clock: Clock, random: Random) -> Res
     let (take opened, docs, text) = open_docs(clock, random, stop_the())
     let mut db = take opened
     let mut terms: List[String] = list.new()
-    for word in ["a", "ab", "abd", "ac", "az", "ba", "baa", "bac", "bad", "bca", "bcd", "caa", "ca",
-        "cab", "cba", "da", "dab", "zzzzzz", "éa", "éab", "éba", "ça", "èab"] {
+    for word in [
+        "a",
+        "ab",
+        "abd",
+        "ac",
+        "az",
+        "ba",
+        "baa",
+        "bac",
+        "bad",
+        "bca",
+        "bcd",
+        "caa",
+        "ca",
+        "cab",
+        "cba",
+        "da",
+        "dab",
+        "zzzzzz",
+        "éa",
+        "éab",
+        "éba",
+        "ça",
+        "èab",
+    ] {
         list.push(mut terms, string.from(word))
     }
     for code in 0u64 .. 243 {
@@ -1858,13 +2378,18 @@ fn fuzzy_prefix_seeks_match_full_osa_matrix(clock: Clock, random: Random) -> Res
         list.push(mut terms, take word)
     }
     let held: List[String] = clone(terms)
-    let loaded = result.unwrap(store.run(mut db, None, (store.copy_env(docs), take held), fn(mut tx,
-        input) -> Result[(), store.Error] {
-        for key in 0u64 .. list.len(input.1) {
-            store.put(mut tx, input.0, key, doc(input.1[key], true))?
-        }
-        Ok(())
-    }))
+    let loaded = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        (store.copy_env(docs), take held),
+        fn(mut tx, input) -> Result[(), store.Error] {
+            for key in 0u64 .. list.len(input.1) {
+                store.put(mut tx, input.0, key, doc(input.1[key], true))?
+            }
+            Ok(())
+        },
+    ))
     if let Committed(_) = loaded {} else {
         fail("fuzzy law: fixture write did not commit")
     }
@@ -1881,8 +2406,8 @@ fn fuzzy_prefix_seeks_match_full_osa_matrix(clock: Clock, random: Random) -> Res
                         }
                     }
                 }
-                let hits = result.unwrap(
-                    fuzzy_look(db, text, query, list.len(terms), edits, prefix, 1024))
+                let hits = result
+                    .unwrap(fuzzy_look(db, text, query, list.len(terms), edits, prefix, 1024))
                 let mut actual: List[u64] = list.new()
                 for hit in hits {
                     list.push(mut actual, hit.key)
@@ -1892,18 +2417,24 @@ fn fuzzy_prefix_seeks_match_full_osa_matrix(clock: Clock, random: Random) -> Res
             }
         }
     }
-    assert(match fuzzy_look(db, text, "abc", 1, 2, 0, 1) {
-        Error(TooManyExpansions(1)) => true,
-        _ => false,
-    })
-    assert(match fuzzy_look(db, text, "abc", 1, 3, 0, 1024) {
-        Error(EditLimit(3)) => true,
-        _ => false,
-    })
-    assert(match fuzzy_look(db, text, "abc", 1, 2, 0, 1025) {
-        Error(ExpansionLimit(1025)) => true,
-        _ => false,
-    })
+    assert(
+        match fuzzy_look(db, text, "abc", 1, 2, 0, 1) {
+            Error(TooManyExpansions(1)) => true,
+            _ => false,
+        },
+    )
+    assert(
+        match fuzzy_look(db, text, "abc", 1, 3, 0, 1024) {
+            Error(EditLimit(3)) => true,
+            _ => false,
+        },
+    )
+    assert(
+        match fuzzy_look(db, text, "abc", 1, 2, 0, 1025) {
+            Error(ExpansionLimit(1025)) => true,
+            _ => false,
+        },
+    )
     Ok(())
 }
 
@@ -1914,14 +2445,19 @@ fn fuzzy_prefix_seeks_match_full_osa_matrix(clock: Clock, random: Random) -> Res
 fn fuzzy_exact_beats_higher_bm25_one_edit(clock: Clock, random: Random) -> Result[(), ()] waits {
     let (take opened, docs, text) = open_analyzed(clock, random)
     let mut db = take opened
-    let loaded = result.unwrap(store.run(mut db, None, docs, fn(mut tx, table) -> Result[(),
-        store.Error] {
-        store.put(mut tx, table, 1u64, one_term(string.from("bed"), 100, 100))?
-        store.put(mut tx, table, 2u64, one_term(string.from("red"), 1, 100))?
-        let mut both = one_term(string.from("red"), 1, 100)
-        list.push(mut both.terms, (string.from("bed"), 1u64))
-        store.put(mut tx, table, 3u64, take both)
-    }))
+    let loaded = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        docs,
+        fn(mut tx, table) -> Result[(), store.Error] {
+            store.put(mut tx, table, 1u64, one_term(string.from("bed"), 100, 100))?
+            store.put(mut tx, table, 2u64, one_term(string.from("red"), 1, 100))?
+            let mut both = one_term(string.from("red"), 1, 100)
+            list.push(mut both.terms, (string.from("bed"), 1u64))
+            store.put(mut tx, table, 3u64, take both)
+        },
+    ))
     if let Committed(_) = loaded {} else {
         fail("fuzzy law: tier fixture write did not commit")
     }
@@ -1946,11 +2482,14 @@ fn hybrid_code(id: u64, row: Doc) -> Result[List[i8], Capacity] {
     let mut code: List[i8] = list.new()
     if id == 1 || id == 3 || id == LAST_ID {
         let value: i8 = int.narrow(string.byte_len(row.body))
-        list.push(mut code, if id == LAST_ID {
-            value - 1i8
-        } else {
-            value
-        })
+        list.push(
+            mut code,
+            if id == LAST_ID {
+                value - 1i8
+            } else {
+                value
+            },
+        )
     }
     Ok(take code)
 }
@@ -1959,30 +2498,62 @@ fn hybrid_code(id: u64, row: Doc) -> Result[List[i8], Capacity] {
 /// hits outside the vector window. Only the first three rows have vectors
 /// of the query width. Their exact dot-product order is 3, LAST_ID, 1.
 @test
-fn hybrid_fuses_exact_vectors_inside_the_lexical_window(clock: Clock, random: Random) -> Result[(),
-    ()] waits {
+fn hybrid_fuses_exact_vectors_inside_the_lexical_window(
+    clock: Clock,
+    random: Random,
+) -> Result[(), ()] waits {
     let (take opened, docs, text) = open_docs(clock, random, stop_the())
     let mut db = take opened
     load_fixture(mut db, docs)
     let reader = result.unwrap(store.reader(db))
-    let looked = result.unwrap(store.look(reader, store.snapshot(db), None, store.copy_env(text),
+    let looked = result
+        .unwrap(store.look(
+        reader,
+        store.snapshot(db),
+        None,
+        store.copy_env(text),
         fn(tx, index) -> Result[List[search.Hit[u64]], search.HybridError] {
-        let lexical = result.unwrap(search.query(tx, index, "red blue red", 10, search.defaults(),
-            scoped fn(_id: u64) -> bool {
-            true
-        }))
-        let mut query: List[i8] = list.new()
-        list.push(mut query, 1i8)
-        search.hybrid_rrf(tx, index, take lexical, query, 3, Dot, code.describe(hybrid_code), (1.0,
-            2.0), 1)
-    }))
+            let lexical = result
+                .unwrap(search.query(
+                tx,
+                index,
+                "red blue red",
+                10,
+                search.defaults(),
+                scoped fn(_id: u64) -> bool {
+                    true
+                },
+            ))
+            let mut query: List[i8] = list.new()
+            list.push(mut query, 1i8)
+            search.hybrid_rrf(
+                tx,
+                index,
+                take lexical,
+                query,
+                3,
+                Dot,
+                code.describe(hybrid_code),
+                (1.0, 2.0),
+                1,
+            )
+        },
+    ))
     let Seen(take found) = take looked else {
         fail("hybrid law: the look did not run")
     }
     let answer: Result[List[search.Hit[u64]], search.HybridError] = clone(found.value)
     let fused = result.unwrap(take answer)
-    let expected: Inline[(u64, f64), 5] = [(3u64, 1.0 + 1.0 / 3.0), (1u64, 1.0), (LAST_ID, 1.0 /
-        4.0 + 2.0 / 3.0), (2u64, 1.0 / 5.0), (4u64, 1.0 / 6.0)]
+    let expected: Inline[
+        (u64, f64),
+        5,
+    ] = [
+        (3u64, 1.0 + 1.0 / 3.0),
+        (1u64, 1.0),
+        (LAST_ID, 1.0 / 4.0 + 2.0 / 3.0),
+        (2u64, 1.0 / 5.0),
+        (4u64, 1.0 / 6.0),
+    ]
     let mut actual_keys: List[u64] = list.new()
     let mut expected_keys: List[u64] = list.new()
     for hit in fused {
@@ -2004,8 +2575,10 @@ fn hybrid_fuses_exact_vectors_inside_the_lexical_window(clock: Clock, random: Ra
 /// scores from wrapped values instead of refusing.
 /// oracle: LEB128 bounds a u64 at ten octets, the tenth at most 1.
 @test
-fn posting_block_varint_refuses_tenth_octet_overflow(clock: Clock, random: Random) -> Result[(),
-    store.Error] waits {
+fn posting_block_varint_refuses_tenth_octet_overflow(
+    clock: Clock,
+    random: Random,
+) -> Result[(), store.Error] waits {
     let (take opened, docs, text) = open_docs(clock, random, list.new())
     let mut db = take opened
     put_search_batch(mut db, docs, 0, 1)?
@@ -2022,8 +2595,9 @@ fn posting_block_varint_refuses_tenth_octet_overflow(clock: Clock, random: Rando
             list.push(mut packed, last)
             list.push(mut packed, 1u8)
             search.replace_packed(mut db, text, "red", take packed)?
-            if let Error(MigrationFault) = look_query(db, store.snapshot(db), docs, text, "red", 1,
-                params, Anyone) {} else {
+            if let Error(
+                MigrationFault,
+            ) = look_query(db, store.snapshot(db), docs, text, "red", 1, params, Anyone) {} else {
                 fail("query accepted a block varint exceeding 64 bits")
             }
         }
@@ -2038,14 +2612,24 @@ fn note_terms(_id: String, row: Doc) -> Result[search.Terms, Capacity] {
 }
 
 fn open_notes(clock: Clock, random: Random) -> (store.Db, Notes, search.Text[String, Doc]) waits {
-    let mut db = result.unwrap(store.memory(clock, random,
-        store.writer_opening(Memory, 1074790400u64, store.default_settings())))
+    let mut db = result
+        .unwrap(store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 1074790400u64, store.default_settings()),
+    ))
     let mut d = result.unwrap(store.declare(db, Migrate))
     let doc_codec: std.codec.Codec[Doc] = std.codec.of()
-    let mut decl = result.unwrap(
-        store.declare_table(mut d, "notes", std.codec.key_string(), doc_codec))
-    let text = result.unwrap(search.declare(mut d, mut decl, "body", search.tokenizer(stop_the()),
-        code.describe(note_terms)))
+    let mut decl = result
+        .unwrap(store.declare_table(mut d, "notes", std.codec.key_string(), doc_codec))
+    let text = result
+        .unwrap(search.declare(
+        mut d,
+        mut decl,
+        "body",
+        search.tokenizer(stop_the()),
+        code.describe(note_terms),
+    ))
     let notes = result.unwrap(store.finish(mut d, take decl))
     let _ = result.unwrap(store.seal(mut db, take d))
     (take db, notes, take text)
@@ -2055,10 +2639,27 @@ fn open_notes(clock: Clock, random: Random) -> (store.Db, Notes, search.Text[Str
 // sort as their rows do, share no long prefix, and a posting block holds
 // about ten of them.
 fn long_key(i: u64) -> String {
-    let digits: Inline[String, 16] = [string.from("0"), string.from("1"), string.from("2"),
-        string.from("3"), string.from("4"), string.from("5"), string.from("6"), string.from("7"),
-        string.from("8"), string.from("9"), string.from("a"), string.from("b"), string.from("c"),
-        string.from("d"), string.from("e"), string.from("f")]
+    let digits: Inline[
+        String,
+        16,
+    ] = [
+        string.from("0"),
+        string.from("1"),
+        string.from("2"),
+        string.from("3"),
+        string.from("4"),
+        string.from("5"),
+        string.from("6"),
+        string.from("7"),
+        string.from("8"),
+        string.from("9"),
+        string.from("a"),
+        string.from("b"),
+        string.from("c"),
+        string.from("d"),
+        string.from("e"),
+        string.from("f"),
+    ]
     let mut key = string.from("")
     for shift in [12u64, 8u64, 4u64, 0u64] {
         string.push(mut key, digits[(i >> shift) & 15])
@@ -2072,18 +2673,23 @@ fn long_key(i: u64) -> String {
 
 // Commits the steps over long keys: Some(body) puts row i, None deletes it.
 fn write_notes(mut db: store.Db, notes: Notes, take steps: List[(u64, Option[String])]) waits {
-    let wrote = result.unwrap(store.run(mut db, None, (store.copy_env(notes), take steps), fn(
-        mut tx, input) -> Result[(), store.Error] {
-        for (i, body) in input.1 {
-            match body {
-                Some(text) => store.put(mut tx, input.0, long_key(i), doc(text, true))?,
-                None => {
-                    let _ = store.delete(mut tx, input.0, long_key(i))?
-                },
+    let wrote = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        (store.copy_env(notes), take steps),
+        fn(mut tx, input) -> Result[(), store.Error] {
+            for (i, body) in input.1 {
+                match body {
+                    Some(text) => store.put(mut tx, input.0, long_key(i), doc(text, true))?,
+                    None => {
+                        let _ = store.delete(mut tx, input.0, long_key(i))?
+                    },
+                }
             }
-        }
-        Ok(())
-    }))
+            Ok(())
+        },
+    ))
     if let Committed(_) = wrote {} else {
         fail("search crossings: a write did not commit")
     }
@@ -2091,24 +2697,46 @@ fn write_notes(mut db: store.Db, notes: Notes, take steps: List[(u64, Option[Str
 
 // Checks O2 and the queries' top k against the model's brute force, keys
 // mapped to their long keys; returns the live generations' ids.
-fn check_notes(mut db: store.Db, text: search.Text[String, Doc], model: List[Option[String]]) ->
-    List[u32] waits {
-    let queries: Inline[String, 5] = [string.from("red"), string.from("shrink"), string.from(
-        "solo7 red"), string.from("shrink solo299 red"), string.from("solo650")]
+fn check_notes(
+    mut db: store.Db,
+    text: search.Text[String, Doc],
+    model: List[Option[String]],
+) -> List[u32] waits {
+    let queries: Inline[
+        String,
+        5,
+    ] = [
+        string.from("red"),
+        string.from("shrink"),
+        string.from("solo7 red"),
+        string.from("shrink solo299 red"),
+        string.from("solo650"),
+    ]
     let mut ids: List[u32] = list.new()
     for q in queries {
         let ranking = model_ranking(model, q)
         for k in [1u64, 13u64, 400u64] {
             let q_text: String = clone(q)
-            let ran = result.unwrap(store.run(mut db, None, (store.copy_env(text), take q_text, k),
+            let ran = result
+                .unwrap(store.run(
+                mut db,
+                None,
+                (store.copy_env(text), take q_text, k),
                 fn(mut tx, input) -> Result[(List[search.Hit[String]], List[u32]), store.Error] {
-                search.check_integrity(tx, input.0)?
-                let hits = search.query(tx, input.0, input.1, input.2, search.defaults(), scoped fn(
-                    _id: String) -> bool {
-                    true
-                })?
-                Ok((take hits, search.generation_ids(tx, input.0)?))
-            }))
+                    search.check_integrity(tx, input.0)?
+                    let hits = search.query(
+                        tx,
+                        input.0,
+                        input.1,
+                        input.2,
+                        search.defaults(),
+                        scoped fn(_id: String) -> bool {
+                            true
+                        },
+                    )?
+                    Ok((take hits, search.generation_ids(tx, input.0)?))
+                },
+            ))
             let Committed(take done) = take ran else {
                 fail("search crossings: a query did not commit")
             }
@@ -2122,8 +2750,9 @@ fn check_notes(mut db: store.Db, text: search.Text[String, Doc], model: List[Opt
                 fail("search crossings: the top k differs in length from brute-force BM25")
             }
             for i in 0u64 .. want {
-                if hits[i].key != long_key(ranking[i].0) || hits[i].passage != ranking[i].1 ||
-                    float.to_bits64(hits[i].score) != float.to_bits64(ranking[i].2) {
+                if hits[i].key != long_key(ranking[i].0)
+                    || hits[i].passage != ranking[i].1
+                    || float.to_bits64(hits[i].score) != float.to_bits64(ranking[i].2) {
                     fail("search crossings: the top k differs from brute-force BM25")
                 }
             }
@@ -2133,12 +2762,21 @@ fn check_notes(mut db: store.Db, text: search.Text[String, Doc], model: List[Opt
     take ids
 }
 
-fn note_rows(mut db: store.Db, text: search.Text[String, Doc], g: u32, term: String) -> (u64,
-    u64) waits {
-    let ran = result.unwrap(store.run(mut db, None, (store.copy_env(text), g, string.from(term)),
+fn note_rows(
+    mut db: store.Db,
+    text: search.Text[String, Doc],
+    g: u32,
+    term: String,
+) -> (u64, u64) waits {
+    let ran = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        (store.copy_env(text), g, string.from(term)),
         fn(mut tx, input) -> Result[(u64, u64), store.Error] {
-        search.term_rows(tx, input.0, input.1, input.2)
-    }))
+            search.term_rows(tx, input.0, input.1, input.2)
+        },
+    ))
     let Committed(take done) = take ran else {
         fail("search crossings: a count did not commit")
     }
@@ -2177,16 +2815,19 @@ fn inline_split_crossings(clock: Clock, random: Random) -> Result[(), ()] waits 
     // generation. A due tail goes before any merge (STORE-SPEC §1.14,
     // TEND-9), so the quanta up to the pass's publish open no merge.
     loop {
-        let Ok(debt) = store.tend(mut db,
-            store.Limits(rows: 1, byte_limit: 1048576, postings: 4096)) else {
+        let Ok(
+            debt,
+        ) = store.tend(mut db, store.Limits(rows: 1, byte_limit: 1048576, postings: 4096)) else {
             fail("search crossings: a tend quantum failed")
         }
         // A delta pass publishes with Folded, a rebuild with Published.
         match view debt.did {
             Projected(name, Folded(_)) if name == "body" => break,
             Projected(name, Published(_)) if name == "body" => break,
-            Projected(name, Idle) if name == "body" => fail(
-                "search crossings: the projector went idle unpublished"),
+            Projected(
+                name,
+                Idle,
+            ) if name == "body" => fail("search crossings: the projector went idle unpublished"),
             Idle => fail("search crossings: the store went idle unpublished"),
             _ => {},
         }

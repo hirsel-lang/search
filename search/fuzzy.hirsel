@@ -120,9 +120,16 @@ type Expansion {
     df: u64
 }
 
-fn expand_token(tx: store.Tx, stats: store.Aggregate[Term], token: String, edits: u64,
-    prefix_len: u64, limit: u64, mut indices: Map[String, u64], mut expansions: List[Expansion]) ->
-    Result[(), FuzzyError] {
+fn expand_token(
+    tx: store.Tx,
+    stats: store.Aggregate[Term],
+    token: String,
+    edits: u64,
+    prefix_len: u64,
+    limit: u64,
+    mut indices: Map[String, u64],
+    mut expansions: List[Expansion],
+) -> Result[(), FuzzyError] {
     let mut start = 0u64
     let mut prefix_count = 0u64
     let mut needle: List[char] = list.new()
@@ -143,8 +150,13 @@ fn expand_token(tx: store.Tx, stats: store.Aggregate[Term], token: String, edits
     }
     let mut lower = string.from(prefix)
     loop {
-        let mut terms = store.group_range(tx, stats, Included(Posting(take lower, list.new())),
-            clone(upper)) ?=> |e| Store(e)
+        let mut terms = store.group_range(
+            tx,
+            stats,
+            Included(Posting(take lower, list.new())),
+            clone(upper),
+        )
+            ?=> |e| Store(e)
         loop {
             let Some((take group, totals)) = store.next_group(mut terms) ?=> |e| Store(e) else {
                 return Ok(())
@@ -173,8 +185,10 @@ fn expand_token(tx: store.Tx, stats: store.Aggregate[Term], token: String, edits
                         return Error(TooManyExpansions(limit))
                     }
                     map.insert(mut indices, clone(term), slot)
-                    list.push(mut expansions,
-                        Expansion(term: take term, distance: distance, df: totals.sum))
+                    list.push(
+                        mut expansions,
+                        Expansion(term: take term, distance: distance, df: totals.sum),
+                    )
                 },
                 Outside => {},
             }
@@ -189,9 +203,17 @@ fn expand_token(tx: store.Tx, stats: store.Aggregate[Term], token: String, edits
 /// Unicode scalars after the first `prefix_len` scalars (or the whole token
 /// if shorter), which must match exactly. `max_expansions` counts distinct
 /// live terms across the query. A query exceeding it returns an error.
-pub fn query_fuzzy[K, V](tx: store.Tx, s: Text[K, V], text: String, k: u64, max_edits: u64,
-    prefix_len: u64, max_expansions: u64, params: Bm25, allows: scoped fn(K) -> bool) -> Result[
-    List[Hit[K]], FuzzyError] {
+pub fn query_fuzzy[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
+    text: String,
+    k: u64,
+    max_edits: u64,
+    prefix_len: u64,
+    max_expansions: u64,
+    params: Bm25,
+    allows: scoped fn(K) -> bool,
+) -> Result[List[Hit[K]], FuzzyError] {
     if max_edits > MAX_FUZZY_EDITS {
         return Error(EditLimit(max_edits))
     }
@@ -210,8 +232,16 @@ pub fn query_fuzzy[K, V](tx: store.Tx, s: Text[K, V], text: String, k: u64, max_
     let mut seen: std.set.Set[String] = std.set.new()
     for take token in tokenize(s.analyzer, text) {
         if std.set.insert(mut seen, clone(token)) {
-            expand_token(tx, s.stats, token, max_edits, prefix_len, max_expansions, mut indices,
-                mut expansions)?
+            expand_token(
+                tx,
+                s.stats,
+                token,
+                max_edits,
+                prefix_len,
+                max_expansions,
+                mut indices,
+                mut expansions,
+            )?
         }
     }
     let mut asked: std.set.Set[Bytes] = std.set.new()
@@ -219,29 +249,44 @@ pub fn query_fuzzy[K, V](tx: store.Tx, s: Text[K, V], text: String, k: u64, max_
         let mut terms: List[Weighted] = list.new()
         for expansion in expansions {
             if expansion.distance == distance {
-                list.push(mut terms, Weighted(term: clone(expansion.term),
-                    weight: inverse_frequency(documents, expansion.df)))
+                list.push(
+                    mut terms,
+                    Weighted(
+                        term: clone(expansion.term),
+                        weight: inverse_frequency(documents, expansion.df),
+                    ),
+                )
             }
         }
         if list.len(terms) == 0 {
             continue
         }
         let scoring = Scoring(terms: take terms, params: params, mean: mean)
-        let found = query_ranked(tx, s, k - list.len(hits), scoring, Every, scoped fn(_key: K) ->
-            u64 {
-            0
-        }, scoped fn(key: K, passage: u64) -> Result[Membership, store.Error] {
-            if std.set.insert(mut asked, identity(key_bytes(s.derived.primary, key), passage)) &&
-                allows(key) {
-                Ok(Individual)
-            } else {
-                Ok(Excluded)
-            }
-        }) ?=> |e| Store(e)
+        let found = query_ranked(
+            tx,
+            s,
+            k - list.len(hits),
+            scoring,
+            Every,
+            scoped fn(_key: K) -> u64 {
+                0
+            },
+            scoped fn(key: K, passage: u64) -> Result[Membership, store.Error] {
+                if std.set.insert(mut asked, identity(key_bytes(s.derived.primary, key), passage))
+                    && allows(key) {
+                    Ok(Individual)
+                } else {
+                    Ok(Excluded)
+                }
+            },
+        )
+            ?=> |e| Store(e)
         let tier: f64 = float.from_int(max_edits - distance)
         for take Hit(key: take key, passage: passage, score: score) in take found {
-            list.push(mut hits, Hit(key: take key, passage: passage, score: tier + 0.5 * (score /
-                (1.0 + score))))
+            list.push(
+                mut hits,
+                Hit(key: take key, passage: passage, score: tier + 0.5 * (score / (1.0 + score))),
+            )
         }
         if list.len(hits) == k {
             break

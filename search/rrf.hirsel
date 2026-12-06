@@ -27,8 +27,11 @@ fn identity(raw: Bytes, passage: u64) -> Bytes {
 /// first rank. Equal fused scores rank in the supplied key codec's order,
 /// then by passage. Overflow refuses ranks whose
 /// denominator exceeds u64 or fused scores outside the finite f64 range.
-pub fn rrf[K](primary: std.codec.Key[K], take lists: List[(List[Hit[K]], f64)],
-    rank_constant: u64) -> Result[List[Hit[K]], RrfError] {
+pub fn rrf[K](
+    primary: std.codec.Key[K],
+    take lists: List[(List[Hit[K]], f64)],
+    rank_constant: u64,
+) -> Result[List[Hit[K]], RrfError] {
     let mut parts: List[RankedHit[K]] = list.new()
     for take (take hits, weight) in take lists {
         if !std.float.is_finite(weight) || float.lt(weight, 0.0) {
@@ -45,8 +48,14 @@ pub fn rrf[K](primary: std.codec.Key[K], take lists: List[(List[Hit[K]], f64)],
                 }
                 let divisor: f64 = float.from_int(denominator)
                 let part = (weight + 0.0) / divisor
-                list.push(mut parts, RankedHit(raw: take raw,
-                    hit: Hit(key: take key, passage: passage, score: part), member: Individual))
+                list.push(
+                    mut parts,
+                    RankedHit(
+                        raw: take raw,
+                        hit: Hit(key: take key, passage: passage, score: part),
+                        member: Individual,
+                    ),
+                )
             }
         }
     }
@@ -99,9 +108,17 @@ fn by_vector_rank[K](a: VectorRank[K], b: VectorRank[K]) -> Order {
 /// passage's vector is its row's, so the passages of one row tie in the
 /// vector ranking and rank there by passage.
 /// The weights are in lexical, vector order.
-pub fn hybrid_rrf[K, V](tx: store.Tx, s: Text[K, V], take lexical: List[Hit[K]], q: List[i8],
-    window: u64, metric: vector.Metric, extract: StaticFn[fn(K, V) -> Result[List[i8], Capacity]],
-    weights: (f64, f64), rank_constant: u64) -> Result[List[Hit[K]], HybridError] {
+pub fn hybrid_rrf[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
+    take lexical: List[Hit[K]],
+    q: List[i8],
+    window: u64,
+    metric: vector.Metric,
+    extract: StaticFn[fn(K, V) -> Result[List[i8], Capacity]],
+    weights: (f64, f64),
+    rank_constant: u64,
+) -> Result[List[Hit[K]], HybridError] {
     let count = if window < list.len(lexical) {
         window
     } else {
@@ -121,14 +138,21 @@ pub fn hybrid_rrf[K, V](tx: store.Tx, s: Text[K, V], take lexical: List[Hit[K]],
         for take key in take keys {
             let passage = lexical[i].passage
             if let Some(row) = view rows[i] {
-                let code = (code.callable(extract))(key, row) ?=> |c| Vector(
-                    Store(Full(Allocation(c))))
+                let code = (code.callable(extract))(key, row)
+                    ?=> |c| Vector(Store(Full(Allocation(c))))
                 if list.len(code) != list.len(q) {
                     return Error(Vector(Dimensions(list.len(q), list.len(code))))
                 }
                 let raw = key_bytes(primary, key)
-                list.push(mut ranked_vectors, VectorRank(key: take key, raw: take raw,
-                    passage: passage, score: vector.score(metric, q, code)))
+                list.push(
+                    mut ranked_vectors,
+                    VectorRank(
+                        key: take key,
+                        raw: take raw,
+                        passage: passage,
+                        score: vector.score(metric, q, code),
+                    ),
+                )
             }
             i += 1
         }

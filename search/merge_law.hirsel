@@ -1,33 +1,45 @@
 // A page resumed after "a" must emit its extension, including a winning
 // tombstone. Reading the winning mention a second time adds a Point.
 pub fn check_merge_page[K, V](mut db: store.Db, s: Text[K, V]) -> Result[(), store.Error] waits {
-    let Committed(_) = store.run(mut db, None, store.copy_env(s), fn(mut tx, env) -> Result[(),
-        store.Error] {
-        let mentions = view env.derived.mentions
-        let mut spans: List[(u64, u64)] = list.new()
-        list.push(mut spans, (0u64, 1u64))
-        let present = pack_analysis(Analysis(passages: take spans, terms: list.new()))
-        store.put(mut tx, mentions, (1u32, b"a"), Masked)?
-        store.put(mut tx, mentions, (1u32, b"a\x00"), Present(take present))?
-        store.put(mut tx, mentions, (2u32, b"a\x00"), Masked)
-    })? else {
+    let Committed(
+        _,
+    ) = store.run(
+        mut db,
+        None,
+        store.copy_env(s),
+        fn(mut tx, env) -> Result[(), store.Error] {
+            let mentions = view env.derived.mentions
+            let mut spans: List[(u64, u64)] = list.new()
+            list.push(mut spans, (0u64, 1u64))
+            let present = pack_analysis(Analysis(passages: take spans, terms: list.new()))
+            store.put(mut tx, mentions, (1u32, b"a"), Masked)?
+            store.put(mut tx, mentions, (1u32, b"a\x00"), Present(take present))?
+            store.put(mut tx, mentions, (2u32, b"a\x00"), Masked)
+        },
+    )? else {
         fail("search merge seed did not commit")
     }
-    let Committed(done) = store.run(mut db, None, store.copy_env(s), fn(mut tx, env) -> Result[(),
-        store.Error] {
-        let mut inputs: List[u32] = list.new()
-        list.push(mut inputs, 1u32)
-        list.push(mut inputs, 2u32)
-        let page = store.Merge(inputs: take inputs, into: 3, masks: true, resume: Some(b"a"))
-        let limits = store.Limits(rows: 1, byte_limit: 4096, postings: 4096)
-        if fold_merge(mut tx, env.derived, page, limits)? != Some(b"a\x00") {
-            fail("search merge resumed at the wrong key")
-        }
-        let Some(Masked) = store.fetch(tx, env.derived.mentions, (3u32, b"a\x00"))? else {
-            fail("search merge lost the winning mask")
-        }
-        Ok(())
-    })? else {
+    let Committed(
+        done,
+    ) = store.run(
+        mut db,
+        None,
+        store.copy_env(s),
+        fn(mut tx, env) -> Result[(), store.Error] {
+            let mut inputs: List[u32] = list.new()
+            list.push(mut inputs, 1u32)
+            list.push(mut inputs, 2u32)
+            let page = store.Merge(inputs: take inputs, into: 3, masks: true, resume: Some(b"a"))
+            let limits = store.Limits(rows: 1, byte_limit: 4096, postings: 4096)
+            if fold_merge(mut tx, env.derived, page, limits)? != Some(b"a\x00") {
+                fail("search merge resumed at the wrong key")
+            }
+            let Some(Masked) = store.fetch(tx, env.derived.mentions, (3u32, b"a\x00"))? else {
+                fail("search merge lost the winning mask")
+            }
+            Ok(())
+        },
+    )? else {
         fail("search merge did not commit")
     }
     let (_, id) = store.table_identity(s.derived.mentions)
@@ -68,16 +80,27 @@ pub fn folded_rows[K, V](tx: store.Tx, s: Text[K, V]) -> Result[u64, store.Error
 // generation mentions already, as a put of its current value. A replayed
 // page must change nothing the projector would not write anyway. Returns
 // how many merges and generations it replayed into.
-pub fn replay_pages[K, V](mut tx: store.Tx, s: Text[K, V], limit: u64) -> Result[(u64, u64),
-    store.Error] {
+pub fn replay_pages[K, V](
+    mut tx: store.Tx,
+    s: Text[K, V],
+    limit: u64,
+) -> Result[(u64, u64), store.Error] {
     let row = store.projection_row(tx, s.projection)?
     let mut merges = 0u64
     let mut replayed = 0u64
     if let Some(merge) = view row.merge {
-        let page = store.Merge(inputs: clone(merge.inputs), into: merge.into, masks: merge.masks,
-            resume: None)
-        let _ = fold_merge(mut tx, s.derived, page,
-            store.Limits(rows: limit, byte_limit: 16777216, postings: 4096))?
+        let page = store.Merge(
+            inputs: clone(merge.inputs),
+            into: merge.into,
+            masks: merge.masks,
+            resume: None,
+        )
+        let _ = fold_merge(
+            mut tx,
+            s.derived,
+            page,
+            store.Limits(rows: limit, byte_limit: 16777216, postings: 4096),
+        )?
         merges += 1
     }
     let mut ids: List[u32] = list.new()
@@ -102,8 +125,13 @@ pub fn replay_pages[K, V](mut tx: store.Tx, s: Text[K, V], limit: u64) -> Result
         }
         let mut pending: List[Folded] = list.new()
         for take (take key, take value) in take rows {
-            if let Some(take held) = fold_change(mut tx, s.derived,
-                store.Delta(generation: g, at: 0, key: take key, value: Some(take value)))? {
+            if let Some(
+                take held,
+            ) = fold_change(
+                mut tx,
+                s.derived,
+                store.Delta(generation: g, at: 0, key: take key, value: Some(take value)),
+            )? {
                 list.push(mut pending, take held)
             }
         }
@@ -148,14 +176,19 @@ pub fn block_reads[K, V](s: Text[K, V], reads: List[store.Read], g: u32) -> (u64
 
 // How many fences `term`'s TermMeta holds in generation `g`, none when it is
 // inline, and how many `blocks` rows it owns there.
-pub fn term_rows[K, V](tx: store.Tx, s: Text[K, V], g: u32, term: String) -> Result[(u64, u64),
-    store.Error] {
+pub fn term_rows[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
+    g: u32,
+    term: String,
+) -> Result[(u64, u64), store.Error] {
     let fences = match store.fetch(tx, s.derived.meta, (g, string.from(term)))? {
         Some(Split(held)) => list.len(held),
         _ => 0u64,
     }
-    let low: store.Bound[(u32, String, Bytes, u64)] = Included((g, string.from(term), list.new(),
-        0u64))
+    let low: store.Bound[
+        (u32, String, Bytes, u64),
+    ] = Included((g, string.from(term), list.new(), 0u64))
     let high: store.Bound[(u32, String, Bytes, u64)] = Unbounded
     let mut cursor = store.range(tx, s.derived.blocks, low, high)?
     let mut rows = 0u64
@@ -170,45 +203,63 @@ pub fn term_rows[K, V](tx: store.Tx, s: Text[K, V], g: u32, term: String) -> Res
 
 // Replaces the packed bytes of `term`'s first block in its first generation:
 // the inline payload of an inline term, else its first `blocks` row.
-pub fn replace_packed[K, V](mut db: store.Db, s: Text[K, V], term: String, take packed: Bytes) ->
-    Result[(), store.Error] waits {
-    let Committed(_) = store.run(mut db, None, (store.copy_env(s), string.from(term), take packed),
+pub fn replace_packed[K, V](
+    mut db: store.Db,
+    s: Text[K, V],
+    term: String,
+    take packed: Bytes,
+) -> Result[(), store.Error] waits {
+    let Committed(
+        _,
+    ) = store.run(
+        mut db,
+        None,
+        (store.copy_env(s), string.from(term), take packed),
         fn(mut tx, input) -> Result[(), store.Error] {
-        let derived = view input.0.derived
-        let found = {
-            let low: store.Bound[(u32, String)] = Unbounded
-            let high: store.Bound[(u32, String)] = Unbounded
-            let mut rows = store.range(tx, derived.meta, low, high)?
-            let mut found: Option[((u32, String), TermMeta)] = None
-            while let Some((take key, take meta)) = store.next_in(tx, mut rows)? {
-                if key.1 == input.1 {
-                    found = Some((take key, take meta))
-                    break
-                }
-            }
-            take found
-        }
-        let Some((take key, take meta)) = take found else {
-            fail("search law: the projector left no such term")
-        }
-        match take meta {
-            Inline(take pairs, _) => store.put(mut tx, derived.meta, take key,
-                Inline(take pairs, clone(input.2))),
-            Split(_) => {
-                let low: store.Bound[(u32, String, Bytes, u64)] = Included((key.0, clone(key.1),
-                    list.new(), 0u64))
-                let high: store.Bound[(u32, String, Bytes, u64)] = Unbounded
-                let first = {
-                    let mut blocks = store.range(tx, derived.blocks, low, high)?
-                    let Some((take first, _)) = store.next_in(tx, mut blocks)? else {
-                        fail("search law: a split term has no block")
+            let derived = view input.0.derived
+            let found = {
+                let low: store.Bound[(u32, String)] = Unbounded
+                let high: store.Bound[(u32, String)] = Unbounded
+                let mut rows = store.range(tx, derived.meta, low, high)?
+                let mut found: Option[((u32, String), TermMeta)] = None
+                while let Some((take key, take meta)) = store.next_in(tx, mut rows)? {
+                    if key.1 == input.1 {
+                        found = Some((take key, take meta))
+                        break
                     }
-                    take first
                 }
-                store.put(mut tx, derived.blocks, take first, PostingBlock(packed: clone(input.2)))
-            },
-        }
-    })? else {
+                take found
+            }
+            let Some((take key, take meta)) = take found else {
+                fail("search law: the projector left no such term")
+            }
+            match take meta {
+                Inline(
+                    take pairs,
+                    _,
+                ) => store.put(mut tx, derived.meta, take key, Inline(take pairs, clone(input.2))),
+                Split(_) => {
+                    let low: store.Bound[
+                        (u32, String, Bytes, u64),
+                    ] = Included((key.0, clone(key.1), list.new(), 0u64))
+                    let high: store.Bound[(u32, String, Bytes, u64)] = Unbounded
+                    let first = {
+                        let mut blocks = store.range(tx, derived.blocks, low, high)?
+                        let Some((take first, _)) = store.next_in(tx, mut blocks)? else {
+                            fail("search law: a split term has no block")
+                        }
+                        take first
+                    }
+                    store.put(
+                        mut tx,
+                        derived.blocks,
+                        take first,
+                        PostingBlock(packed: clone(input.2)),
+                    )
+                },
+            }
+        },
+    )? else {
         fail("search law: the block write did not commit")
     }
     Ok(())
@@ -240,9 +291,12 @@ fn mention_line(raw: Bytes, packed: Bytes) -> Bytes {
 }
 
 fn sort_lines(mut lines: List[Bytes]) {
-    std.list.sort(mut lines, scoped fn(a: Bytes, b: Bytes) -> Order {
-        list.compare_bytes(a, b)
-    })
+    std.list.sort(
+        mut lines,
+        scoped fn(a: Bytes, b: Bytes) -> Order {
+            list.compare_bytes(a, b)
+        },
+    )
 }
 
 fn analysis_lines(mut out: List[Bytes], raw: Bytes, analysis: Analysis) {
@@ -285,8 +339,13 @@ fn check_frontier(frontier: List[(u64, u64)], run: Run, s: u64, e: u64) {
 // `term`'s postings in generation `g`, after its row, blocks and fences are
 // checked: the caps, a block per fence count, keys that name each block's
 // last posting, posting order across blocks, and frontiers that bound them.
-fn term_run[K, V](tx: store.Tx, s: Text[K, V], g: u32, term: String, meta: TermMeta) -> Result[Run,
-    store.Error] {
+fn term_run[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
+    g: u32,
+    term: String,
+    meta: TermMeta,
+) -> Result[Run, store.Error] {
     let mut run = empty_run()
     match meta {
         Inline(pairs, packed) => {
@@ -301,8 +360,9 @@ fn term_run[K, V](tx: store.Tx, s: Text[K, V], g: u32, term: String, meta: TermM
             if count == 0 || (count > 1 && encoded_bytes(meta)? > TERM_BYTES) {
                 fail("search integrity: a split TermMeta is empty or exceeds its page")
             }
-            let low: store.Bound[(u32, String, Bytes, u64)] = Included((g, string.from(term),
-                list.new(), 0u64))
+            let low: store.Bound[
+                (u32, String, Bytes, u64),
+            ] = Included((g, string.from(term), list.new(), 0u64))
             let high: store.Bound[(u32, String, Bytes, u64)] = Unbounded
             let mut cursor = store.range(tx, s.derived.blocks, low, high)?
             let mut at = 0u64
@@ -319,8 +379,13 @@ fn term_run[K, V](tx: store.Tx, s: Text[K, V], g: u32, term: String, meta: TermM
                 if end - start > 1 && size > BLOCK_BYTES {
                     fail("search integrity: a posting block exceeds its page")
                 }
-                if start > 0 && !precedes(run.units[run.unit_of[start - 1]], run.passages[start -
-                    1], run.units[run.unit_of[start]], run.passages[start]) {
+                if start > 0
+                    && !precedes(
+                        run.units[run.unit_of[start - 1]],
+                        run.passages[start - 1],
+                        run.units[run.unit_of[start]],
+                        run.passages[start],
+                    ) {
                     fail("search integrity: blocks are out of posting order")
                 }
                 if !ends_with(run, key.2, key.3) {
@@ -446,8 +511,8 @@ pub fn check_integrity[K, V](tx: store.Tx, s: Text[K, V]) -> Result[(), store.Er
     if written != list.len(live) {
         fail("search integrity: `postings` differs from the postings the fold wrote")
     }
-    if store.totals(tx, s.stats, Corpus)?.sum != tokens || store.totals(tx, s.stats,
-        Passages(list.new()))?.sum != passages_held {
+    if store.totals(tx, s.stats, Corpus)?.sum != tokens
+        || store.totals(tx, s.stats, Passages(list.new()))?.sum != passages_held {
         fail("search integrity: the corpus sums differ from the live passages")
     }
     for (term, count) in frequency {

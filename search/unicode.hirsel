@@ -4,7 +4,10 @@
 // CaseFolding.txt SHA-256 a004797658a457bec4dc11683e39f69249ea3b595b752dbea6721c4c9f587b0d
 const WORD_RANGES_COUNT: u64 = 1102
 
-const WORD_RANGES: Inline[(u32, u32, u8), 1102] = [
+const WORD_RANGES: Inline[
+    (u32, u32, u8),
+    1102,
+] = [
     (34, 34, 9),
     (39, 39, 8),
     (44, 44, 6),
@@ -1111,7 +1114,10 @@ const WORD_RANGES: Inline[(u32, u32, u8), 1102] = [
 
 const FOLD_RUNS_COUNT: u64 = 710
 
-const FOLD_RUNS: Inline[(u32, u32, i32), 710] = [
+const FOLD_RUNS: Inline[
+    (u32, u32, i32),
+    710,
+] = [
     (65, 90, 32),
     (181, 181, 775),
     (192, 214, 32),
@@ -1826,7 +1832,10 @@ const FOLD_RUNS: Inline[(u32, u32, i32), 710] = [
 
 const FOLD_EXPANSIONS_COUNT: u64 = 105
 
-const FOLD_EXPANSIONS: Inline[(u32, u32, u32, u32), 105] = [
+const FOLD_EXPANSIONS: Inline[
+    (u32, u32, u32, u32),
+    105,
+] = [
     (223, 115, 115, 0),
     (304, 105, 775, 0),
     (329, 700, 110, 0),

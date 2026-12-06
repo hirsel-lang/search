@@ -86,8 +86,11 @@ fn low_mask(width: u64) -> u64 {
     }
 }
 
-const VARINT: bitpack.VarintPolicy = bitpack.VarintPolicy(max_octets: 10,
-    max_value: 0xffffffffffffffffu64, minimal: false)
+const VARINT: bitpack.VarintPolicy = bitpack.VarintPolicy(
+    max_octets: 10,
+    max_value: 0xffffffffffffffffu64,
+    minimal: false,
+)
 
 fn varint_size(x: u64) -> u64 {
     result.unwrap(bitpack.uleb128_len(x, VARINT))
@@ -98,11 +101,14 @@ fn varint_size(x: u64) -> u64 {
 fn put_varint(mut out: Bytes, x: u64) {
     let n = varint_size(x)
     if list.capacity(out) - list.len(out) < n {
-        list.reserve(mut out, if list.len(out) > n {
-            list.len(out)
-        } else {
-            n
-        })
+        list.reserve(
+            mut out,
+            if list.len(out) > n {
+                list.len(out)
+            } else {
+                n
+            },
+        )
     }
     result.unwrap(bitpack.put_uleb128(mut out, x, VARINT))
 }
@@ -228,8 +234,13 @@ type Run {
 }
 
 fn empty_run() -> Run {
-    Run(units: list.new(), unit_of: list.new(), passages: list.new(), tfs: list.new(),
-        lengths: list.new())
+    Run(
+        units: list.new(),
+        unit_of: list.new(),
+        passages: list.new(),
+        tfs: list.new(),
+        lengths: list.new(),
+    )
 }
 
 fn run_len(r: Run) -> u64 {
@@ -295,15 +306,18 @@ type Column {
 }
 
 fn widened(c: Column, value: u64) -> Column {
-    Column(least: if value < c.least {
-        value
-    } else {
-        c.least
-    }, most: if value > c.most {
-        value
-    } else {
-        c.most
-    })
+    Column(
+        least: if value < c.least {
+            value
+        } else {
+            c.least
+        },
+        most: if value > c.most {
+            value
+        } else {
+            c.most
+        },
+    )
 }
 
 fn column_bytes(c: Column, n: u64) -> u64 {
@@ -599,16 +613,20 @@ fn merge_cheapest(fences: List[Fence]) -> List[Fence] {
     let n = list.len(fences)
     let mut pick = 0u64
     for at in 1u64 .. n - 1 {
-        if fences[at].blocks + fences[at + 1].blocks < fences[pick].blocks + fences[pick +
-            1].blocks {
+        if fences[at].blocks + fences[at + 1].blocks
+            < fences[pick].blocks + fences[pick + 1].blocks {
             pick = at
         }
     }
     let mut pairs: List[(u64, u64)] = clone(fences[pick].frontier)
     list.append(mut pairs, fences[pick + 1].frontier)
     let right = view fences[pick + 1]
-    let merged = Fence(last: clone(right.last), passage: right.passage,
-        blocks: fences[pick].blocks + right.blocks, frontier: bounding(take pairs))
+    let merged = Fence(
+        last: clone(right.last),
+        passage: right.passage,
+        blocks: fences[pick].blocks + right.blocks,
+        frontier: bounding(take pairs),
+    )
     let mut kept: List[Fence] = list.with_capacity(n - 1)
     for at in 0u64 .. n {
         if at == pick {
@@ -790,8 +808,10 @@ pub fn passages(analyzer: Tokenizer, texts: List[(u64, String)]) -> Terms {
 /// ordinal. None when the passages are out of order, a term repeats or holds
 /// no passage, a term frequency is zero, or a term names a passage the row
 /// lacks.
-pub fn counted(take spans: List[(u64, u64)], take terms: List[(String, List[(u64, u64)])]) ->
-    Option[Terms] {
+pub fn counted(
+    take spans: List[(u64, u64)],
+    take terms: List[(String, List[(u64, u64)])],
+) -> Option[Terms] {
     let mut tokens = 0u64
     for i in 0u64 .. list.len(spans) {
         if i > 0 && spans[i].0 <= spans[i - 1].0 {
@@ -872,8 +892,11 @@ fn group_schema(mut s: std.codec.Schema) -> Result[(), std.codec.EncodeError] {
 }
 
 fn group_key() -> std.codec.Key[Term] {
-    std.codec.key_make(code.describe(encode_group), code.describe(decode_group),
-        code.describe(group_schema))
+    std.codec.key_make(
+        code.describe(encode_group),
+        code.describe(decode_group),
+        code.describe(group_schema),
+    )
 }
 
 fn suffixed(name: String, suffix: String) -> String {
@@ -882,8 +905,13 @@ fn suffixed(name: String, suffix: String) -> String {
     take full
 }
 
-fn sub_table[J, W](mut d: store.Declare, name: String, suffix: String, take key: std.codec.Key[J],
-    take value: std.codec.Codec[W]) -> Result[store.Table[J, W], store.Error] {
+fn sub_table[J, W](
+    mut d: store.Declare,
+    name: String,
+    suffix: String,
+    take key: std.codec.Key[J],
+    take value: std.codec.Codec[W],
+) -> Result[store.Table[J, W], store.Error] {
     let decl = store.declare_table(mut d, suffixed(name, suffix), take key, take value)?
     store.finish(mut d, take decl)
 }
@@ -895,9 +923,13 @@ fn sub_table[J, W](mut d: store.Declare, name: String, suffix: String, take key:
 /// normally `Ok(search.analyze(analyzer, text))` or
 /// `Ok(search.passages(analyzer, texts))`. `query` tokenizes query text with
 /// `analyzer`, so `terms` must analyze rows with the same one.
-pub fn declare[K, V](mut d: store.Declare, mut t: store.TableDecl[K, V], name: String,
-    take analyzer: Tokenizer, terms: StaticFn[fn(K, V) -> Result[Terms, Capacity]]) -> Result[Text[
-    K, V], store.Error] {
+pub fn declare[K, V](
+    mut d: store.Declare,
+    mut t: store.TableDecl[K, V],
+    name: String,
+    take analyzer: Tokenizer,
+    terms: StaticFn[fn(K, V) -> Result[Terms, Capacity]],
+) -> Result[Text[K, V], store.Error] {
     let docs = store.declared_table(t)?
     let stats = store.aggregate(mut d, mut t, suffixed(name, ".stats"), terms, group_key())?
     let projection = store.projection(mut d, name)?
@@ -910,19 +942,42 @@ pub fn declare[K, V](mut d: store.Declare, mut t: store.TableDecl[K, V], name: S
     let mention_key: std.codec.Key[(u32, Bytes)] = std.codec.key_of()
     let mention_value: std.codec.Codec[Mention] = std.codec.of()
     let mentions = sub_table(mut d, name, ".mentions", take mention_key, take mention_value)?
-    let derived = Derived(meta: take meta, blocks: take blocks, mentions: take mentions,
-        primary: store.key_codec(docs), terms: terms)
-    let applier: StaticFn[fn(mut store.Tx, Derived[K, V], mut store.FoldPage[K, V]) -> Result[(),
-        store.Error]] = code.describe(fold_apply)
-    let merger: StaticFn[fn(mut store.Tx, Derived[K, V], store.Merge, store.Limits) -> Result[
-        Option[Bytes], store.Error]] = code.describe(fold_merge)
-    let dropper: StaticFn[fn(mut store.Tx, Derived[K, V], u32, store.Limits) -> Result[bool,
-        store.Error]] = code.describe(fold_drop)
-    let fold: store.Fold[Derived[K, V], K, V, store.Error] = store.Fold(env: clone(derived),
-        apply: applier, merge: merger, drop: dropper)
+    let derived = Derived(
+        meta: take meta,
+        blocks: take blocks,
+        mentions: take mentions,
+        primary: store.key_codec(docs),
+        terms: terms,
+    )
+    let applier: StaticFn[
+        fn(mut store.Tx, Derived[K, V], mut store.FoldPage[K, V]) -> Result[(), store.Error],
+    ] = code.describe(fold_apply)
+    let merger: StaticFn[
+        fn(
+            mut store.Tx,
+            Derived[K, V],
+            store.Merge,
+            store.Limits,
+        ) -> Result[Option[Bytes], store.Error],
+    ] = code.describe(fold_merge)
+    let dropper: StaticFn[
+        fn(mut store.Tx, Derived[K, V], u32, store.Limits) -> Result[bool, store.Error],
+    ] = code.describe(fold_drop)
+    let fold: store.Fold[
+        Derived[K, V],
+        K,
+        V,
+        store.Error,
+    ] = store.Fold(env: clone(derived), apply: applier, merge: merger, drop: dropper)
     store.projector(mut d, projection, docs, Local, fold, CADENCE, FOLD_STEPS)?
-    Ok(Text(docs: take docs, stats: take stats, projection: take projection, derived: take derived,
-        name: string.from(name), analyzer: take analyzer))
+    Ok(Text(
+        docs: take docs,
+        stats: take stats,
+        projection: take projection,
+        derived: take derived,
+        name: string.from(name),
+        analyzer: take analyzer,
+    ))
 }
 
 /// The store's handle on the statistics aggregate.
@@ -937,8 +992,11 @@ pub fn statistics[K, V](s: Text[K, V]) -> store.Aggregate[Term] {
 /// Each change is its own schema commit, so a failure leaves the earlier
 /// ones applied; calling again finishes the rest, since a table already at
 /// `r` is left as it is.
-pub fn set_residency[K, V](mut db: store.Db, s: Text[K, V], r: store.Residency) -> Result[(),
-    store.Error] waits {
+pub fn set_residency[K, V](
+    mut db: store.Db,
+    s: Text[K, V],
+    r: store.Residency,
+) -> Result[(), store.Error] waits {
     let (_, stats) = store.aggregate_identity(s.stats)
     let (_, meta) = store.table_identity(s.derived.meta)
     let (_, blocks) = store.table_identity(s.derived.blocks)
@@ -962,11 +1020,14 @@ pub fn rebuild[K, V](mut db: store.Db, s: Text[K, V]) -> Result[(), store.Error]
 // Appends `ordinals`' LEB128 deltas: the first ordinal, then each one's gap
 // past the one before it less one.
 fn put_ordinal(mut out: Bytes, first: bool, before: u64, ordinal: u64) {
-    put_varint(mut out, if first {
-        ordinal
-    } else {
-        ordinal - before - 1
-    })
+    put_varint(
+        mut out,
+        if first {
+            ordinal
+        } else {
+            ordinal - before - 1
+        },
+    )
 }
 
 fn take_ordinal(b: Bytes, mut at: u64, first: bool, before: u64) -> Result[u64, store.Error] {
@@ -1125,16 +1186,28 @@ fn key_bytes[K](primary: std.codec.Key[K], key: K) -> Bytes {
 
 // Writes postings [s, e) of `run` as a block row of `term` in generation `g`
 // and returns its fence, whose frontier bounds `pairs` too.
-fn put_block[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, term: String, run: Run, s: u64,
-    e: u64, take pairs: List[(u64, u64)]) -> Result[Fence, store.Error] {
+fn put_block[K, V](
+    mut tx: store.Tx,
+    env: Derived[K, V],
+    g: u32,
+    term: String,
+    run: Run,
+    s: u64,
+    e: u64,
+    take pairs: List[(u64, u64)],
+) -> Result[Fence, store.Error] {
     let mut bounded = take pairs
     for i in s .. e {
         list.push(mut bounded, (run.tfs[i], run.lengths[i]))
     }
     let last: Bytes = clone(run.units[run.unit_of[e - 1]])
     let passage = run.passages[e - 1]
-    store.put(mut tx, env.blocks, (g, string.from(term), clone(last), passage),
-        encode_block(run, s, e))?
+    store.put(
+        mut tx,
+        env.blocks,
+        (g, string.from(term), clone(last), passage),
+        encode_block(run, s, e),
+    )?
     Ok(Fence(last: take last, passage: passage, blocks: 1, frontier: bounding(take bounded)))
 }
 
@@ -1173,8 +1246,9 @@ fn layout(b: Bytes) -> Result[Layout, store.Error] {
             return Error(MigrationFault)
         }
         let tail = list.slice(b, at, at + suffix)
-        if u > 0 && list.compare_bytes(tail, list.slice(previous, shared, list.len(previous))) !=
-            Greater {
+        if u > 0
+            && list.compare_bytes(tail, list.slice(previous, shared, list.len(previous)))
+                != Greater {
             return Error(MigrationFault)
         }
         list.truncate(mut previous, shared)
@@ -1208,8 +1282,15 @@ fn layout(b: Bytes) -> Result[Layout, store.Error] {
     if at != list.len(b) {
         return Error(MigrationFault)
     }
-    Ok(Layout(units: units, postings: n, entries: entries, entries_end: entries_end,
-        last: take previous, last_count: last_count, columns: take columns))
+    Ok(Layout(
+        units: units,
+        postings: n,
+        entries: entries,
+        entries_end: entries_end,
+        last: take previous,
+        last_count: last_count,
+        columns: take columns,
+    ))
 }
 
 // The passage of the last posting of the block `l` lays out.
@@ -1252,11 +1333,14 @@ fn appended(entries: List[(u64, u64, u64)]) -> Appended {
     let mut pairs: List[(u64, u64)] = list.with_capacity(n)
     for i in 0u64 .. n {
         let (passage, tf, length) = entries[i]
-        list.push(mut columns[0], if i == 0 {
-            passage
-        } else {
-            passage - entries[i - 1].0 - 1
-        })
+        list.push(
+            mut columns[0],
+            if i == 0 {
+                passage
+            } else {
+                passage - entries[i - 1].0 - 1
+            },
+        )
         list.push(mut columns[1], int.wrapping_sub(tf, 1u64))
         list.push(mut columns[2], length)
         list.push(mut pairs, (tf, length))
@@ -1277,8 +1361,13 @@ fn spliced(b: Bytes, l: Layout, raw: Bytes, a: Appended) -> Option[Bytes] {
     }
     let shared = common_prefix(l.last, raw)
     let suffix = list.len(raw) - shared
-    let mut size = varint_size(units) + varint_size(n) + (l.entries_end - l.entries) + varint_size(
-        shared) + varint_size(suffix) + suffix + varint_size(k)
+    let mut size = varint_size(units)
+        + varint_size(n)
+        + (l.entries_end - l.entries)
+        + varint_size(shared)
+        + varint_size(suffix)
+        + suffix
+        + varint_size(k)
     for column in 0u64 .. 3 {
         let (width, least, _) = l.columns[column]
         let room = low_mask(width)
@@ -1332,8 +1421,9 @@ type Folded {
 }
 
 fn folded(take raw: Bytes, analysis: Analysis) -> Result[Folded, store.Error] {
-    let mut terms: List[(String, List[(u64, u64, u64)])] = list.with_capacity(
-        list.len(analysis.terms))
+    let mut terms: List[
+        (String, List[(u64, u64, u64)]),
+    ] = list.with_capacity(list.len(analysis.terms))
     for (term, occurs) in analysis.terms {
         let mut entries: List[(u64, u64, u64)] = list.with_capacity(list.len(occurs))
         for (passage, tf) in occurs {
@@ -1359,8 +1449,13 @@ fn row_postings(row: Folded) -> u64 {
 
 // Deletes the open block as it was stored, before the block it grew into is
 // put under its new last key.
-fn drop_open[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, term: String, take stored: Option[(
-    Bytes, u64)]) -> Result[(), store.Error] {
+fn drop_open[K, V](
+    mut tx: store.Tx,
+    env: Derived[K, V],
+    g: u32,
+    term: String,
+    take stored: Option[(Bytes, u64)],
+) -> Result[(), store.Error] {
     let Some((take last, passage)) = take stored else {
         return Error(MigrationFault)
     }
@@ -1383,8 +1478,14 @@ fn drop_open[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, term: String, t
 // fit TERM_BYTES. A fence's frontier bounds every posting of its blocks
 // already, so bounding it with only the new postings gives the frontier of
 // the whole block.
-fn append_units[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, term: String, rows: List[
-    Folded], units: List[(u64, u64)]) -> Result[(), store.Error] {
+fn append_units[K, V](
+    mut tx: store.Tx,
+    env: Derived[K, V],
+    g: u32,
+    term: String,
+    rows: List[Folded],
+    units: List[(u64, u64)],
+) -> Result[(), store.Error] {
     let at = (g, string.from(term))
     let n = list.len(units)
     let mut next = 0u64
@@ -1434,8 +1535,13 @@ fn append_units[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, term: String
             }
             let open_last: Bytes = clone(held[count - 1].last)
             let open_passage = held[count - 1].passage
-            let Some(PostingBlock(packed: take opened)) = store.fetch(tx, env.blocks, (g,
-                string.from(term), clone(open_last), open_passage))? else {
+            let Some(
+                PostingBlock(packed: take opened),
+            ) = store.fetch(
+                tx,
+                env.blocks,
+                (g, string.from(term), clone(open_last), open_passage),
+            )? else {
                 return Error(MigrationFault)
             }
             let mut packed = take opened
@@ -1467,8 +1573,17 @@ fn append_units[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, term: String
             }
             if next == n {
                 drop_open(mut tx, env, g, term, replace(mut stored, None))?
-                store.put(mut tx, env.blocks, (g, string.from(term), clone(fences[count - 1].last),
-                    fences[count - 1].passage), PostingBlock(packed: take packed))?
+                store.put(
+                    mut tx,
+                    env.blocks,
+                    (
+                        g,
+                        string.from(term),
+                        clone(fences[count - 1].last),
+                        fences[count - 1].passage,
+                    ),
+                    PostingBlock(packed: take packed),
+                )?
                 let meta = coarsened(take fences)?
                 return store.put(mut tx, env.meta, at, meta)
             }
@@ -1511,8 +1626,16 @@ fn append_units[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, term: String
                 drop_open(mut tx, env, g, term, replace(mut stored, None))?
                 let i = list.len(fences) - 1
                 let blocks = fences[i].blocks
-                let mut fence = put_block(mut tx, env, g, term, run, s, e,
-                    clone(fences[i].frontier))?
+                let mut fence = put_block(
+                    mut tx,
+                    env,
+                    g,
+                    term,
+                    run,
+                    s,
+                    e,
+                    clone(fences[i].frontier),
+                )?
                 fence.blocks = blocks
                 fences[i] = take fence
             }
@@ -1531,8 +1654,12 @@ fn append_units[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, term: String
 // Writes the postings of `rows`, in increasing key, into generation `g`:
 // each term's once, with one read and one write of its TermMeta however many
 // of the rows hold it.
-fn write_rows[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, rows: List[Folded]) -> Result[(),
-    store.Error] {
+fn write_rows[K, V](
+    mut tx: store.Tx,
+    env: Derived[K, V],
+    g: u32,
+    rows: List[Folded],
+) -> Result[(), store.Error] {
     let mut order: List[String] = list.new()
     let mut slots: Map[String, u64] = map.new()
     let mut units: List[List[(u64, u64)]] = list.new()
@@ -1562,8 +1689,11 @@ fn write_rows[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, rows: List[Fol
 // Folds one change into its generation. A put is the row's postings, which
 // the returned row writes; a delete is a mask over older generations. A key
 // the generation mentions already is folded already.
-fn fold_change[K, V](mut tx: store.Tx, env: Derived[K, V], delta: store.Delta[K, V]) -> Result[
-    Option[Folded], store.Error] {
+fn fold_change[K, V](
+    mut tx: store.Tx,
+    env: Derived[K, V],
+    delta: store.Delta[K, V],
+) -> Result[Option[Folded], store.Error] {
     let raw = key_bytes(env.primary, delta.key)
     let g = delta.generation
     if let Some(_) = store.fetch(tx, env.mentions, (g, clone(raw)))? {
@@ -1586,8 +1716,11 @@ fn fold_change[K, V](mut tx: store.Tx, env: Derived[K, V], delta: store.Delta[K,
 // count toward the page's postings limit (TEND-3), one per distinct term per
 // passage of a put and none for a mask or an already folded key, and the
 // page's rows write each term's TermMeta once.
-fn fold_apply[K, V](mut tx: store.Tx, env: Derived[K, V], mut page: store.FoldPage[K, V]) -> Result[
-    (), store.Error] {
+fn fold_apply[K, V](
+    mut tx: store.Tx,
+    env: Derived[K, V],
+    mut page: store.FoldPage[K, V],
+) -> Result[(), store.Error] {
     let mut rows: List[Folded] = list.new()
     let mut written = 0u64
     let mut g = 0u32
@@ -1605,47 +1738,65 @@ fn fold_apply[K, V](mut tx: store.Tx, env: Derived[K, V], mut page: store.FoldPa
 // output generation mentions already is merged already. The walk writes each
 // row's mention and counts its postings toward `limits.postings`, then the
 // page's rows write their postings as a fold page does.
-fn fold_merge[K, V](mut tx: store.Tx, env: Derived[K, V], merge: store.Merge,
-    limits: store.Limits) -> Result[Option[Bytes], store.Error] {
+fn fold_merge[K, V](
+    mut tx: store.Tx,
+    env: Derived[K, V],
+    merge: store.Merge,
+    limits: store.Limits,
+) -> Result[Option[Bytes], store.Error] {
     let start: store.Bound[Bytes] = match merge.resume {
         Some(raw) => Excluded(clone(raw)),
         None => Unbounded,
     }
     let present: Log[Folded] = log.new()
-    let resume = store.merge_generations(mut tx, env.mentions, merge.inputs, start, limits,
-        scoped fn(mut out: store.Tx, key: Bytes, take mention: Mention) -> Result[u64,
-        store.Error] {
-        let mask = match view mention {
-            Masked => true,
-            Present(_) => false,
-        }
-        if mask && !merge.masks {
-            return Ok(0)
-        }
-        if let Some(_) = store.fetch(out, env.mentions, (merge.into, clone(key)))? {
-            return Ok(0)
-        }
-        let row = match view mention {
-            Masked => None,
-            Present(packed) => Some(folded(clone(key), unpack_analysis(packed)?)?),
-        }
-        store.put(mut out, env.mentions, (merge.into, clone(key)), take mention)?
-        match take row {
-            None => Ok(0),
-            Some(take kept) => {
-                let count = row_postings(kept)
-                log.append(present, take kept)
-                Ok(count)
-            },
-        }
-    })?
+    let resume = store.merge_generations(
+        mut tx,
+        env.mentions,
+        merge.inputs,
+        start,
+        limits,
+        scoped fn(
+            mut out: store.Tx,
+            key: Bytes,
+            take mention: Mention,
+        ) -> Result[u64, store.Error] {
+            let mask = match view mention {
+                Masked => true,
+                Present(_) => false,
+            }
+            if mask && !merge.masks {
+                return Ok(0)
+            }
+            if let Some(_) = store.fetch(out, env.mentions, (merge.into, clone(key)))? {
+                return Ok(0)
+            }
+            let row = match view mention {
+                Masked => None,
+                Present(packed) => Some(folded(clone(key), unpack_analysis(packed)?)?),
+            }
+            store.put(mut out, env.mentions, (merge.into, clone(key)), take mention)?
+            match take row {
+                None => Ok(0),
+                Some(take kept) => {
+                    let count = row_postings(kept)
+                    log.append(present, take kept)
+                    Ok(count)
+                },
+            }
+        },
+    )?
     write_rows(mut tx, env, merge.into, log.finish(take present))?
     Ok(resume)
 }
 
 // Deletes at most `rows` rows of `t` in [low, high); true while rows remain.
-fn drop_rows[J, W](mut tx: store.Tx, t: store.Table[J, W], take low: J, take high: J, rows: u64) ->
-    Result[bool, store.Error] {
+fn drop_rows[J, W](
+    mut tx: store.Tx,
+    t: store.Table[J, W],
+    take low: J,
+    take high: J,
+    rows: u64,
+) -> Result[bool, store.Error] {
     let (take keys, remains) = {
         let mut cursor = store.range(tx, t, Included(take low), Excluded(take high))?
         let mut keys: List[J] = list.new()
@@ -1667,11 +1818,20 @@ fn drop_rows[J, W](mut tx: store.Tx, t: store.Table[J, W], take low: J, take hig
     Ok(remains)
 }
 
-fn fold_drop[K, V](mut tx: store.Tx, env: Derived[K, V], g: u32, limits: store.Limits) -> Result[
-    bool, store.Error] {
+fn fold_drop[K, V](
+    mut tx: store.Tx,
+    env: Derived[K, V],
+    g: u32,
+    limits: store.Limits,
+) -> Result[bool, store.Error] {
     let next = g + 1
-    if drop_rows(mut tx, env.blocks, (g, string.from(""), b"", 0u64), (next, string.from(""), b"",
-        0u64), limits.rows)? {
+    if drop_rows(
+        mut tx,
+        env.blocks,
+        (g, string.from(""), b"", 0u64),
+        (next, string.from(""), b"", 0u64),
+        limits.rows,
+    )? {
         return Ok(true)
     }
     if drop_rows(mut tx, env.meta, (g, string.from("")), (next, string.from("")), limits.rows)? {
@@ -1773,8 +1933,12 @@ pub fn rank(texts: List[String], text: String, params: Bm25) -> List[Hit[u64]] {
 /// `max_chars` scalars long, that starts at the earliest query term of the
 /// window covering the most distinct query terms, or the document's head when
 /// no term matches. `…` marks a side where words were cut.
-pub fn snippet(analyzer: Tokenizer, query_text: String, document_text: String, max_chars: u64) ->
-    String {
+pub fn snippet(
+    analyzer: Tokenizer,
+    query_text: String,
+    document_text: String,
+    max_chars: u64,
+) -> String {
     let mut slots: Map[String, u64] = map.new()
     for take term in tokenize(analyzer, query_text) {
         if !map.contains(slots, term) {
@@ -1787,16 +1951,19 @@ pub fn snippet(analyzer: Tokenizer, query_text: String, document_text: String, m
     let mut matched: List[(u64, u64)] = list.new()
     let mut byte_at = 0u64
     let mut scalar_at = 0u64
-    visit_words(document_text, scoped fn(take word: String, start: u64, end: u64) {
-        let first = scalars_to(document_text, mut byte_at, mut scalar_at, start)
-        let last = scalars_to(document_text, mut byte_at, mut scalar_at, end)
-        if !dropped(analyzer, word) {
-            if let Some(slot) = map.get(slots, word) {
-                list.push(mut matched, (list.len(spans), slot))
+    visit_words(
+        document_text,
+        scoped fn(take word: String, start: u64, end: u64) {
+            let first = scalars_to(document_text, mut byte_at, mut scalar_at, start)
+            let last = scalars_to(document_text, mut byte_at, mut scalar_at, end)
+            if !dropped(analyzer, word) {
+                if let Some(slot) = map.get(slots, word) {
+                    list.push(mut matched, (list.len(spans), slot))
+                }
             }
-        }
-        list.push(mut spans, (start, end, first, last))
-    })
+            list.push(mut spans, (start, end, first, last))
+        },
+    )
     let count = list.len(spans)
     if count == 0u64 {
         return string.new()
@@ -1898,8 +2065,8 @@ fn ranked[K](left: RankedHit[K], right: RankedHit[K]) -> Order {
 }
 
 fn position_order(left: Hit[u64], right: Hit[u64]) -> Order {
-    if float.gt(left.score, right.score) || (float.eq(left.score, right.score) && left.key <
-        right.key) {
+    if float.gt(left.score, right.score)
+        || (float.eq(left.score, right.score) && left.key < right.key) {
         Less
     } else if float.lt(left.score, right.score) || left.key > right.key {
         Greater
@@ -2000,8 +2167,12 @@ fn passage_scores(scoring: Scoring, analysis: Analysis) -> List[(u64, f64)] {
                 let Some(index) = passage_index(analysis.passages, ordinal) else {
                     continue
                 }
-                let value = contribution(scoring.params,
-                    length_norm(scoring, analysis.passages[index].1), weighted.weight, tf)
+                let value = contribution(
+                    scoring.params,
+                    length_norm(scoring, analysis.passages[index].1),
+                    weighted.weight,
+                    tf,
+                )
                 let mut fresh = true
                 if let Some(slot) = map.get(slots, ordinal) {
                     scores[slot].1 += value
@@ -2028,14 +2199,21 @@ fn enters[K](best: List[RankedHit[K]], k: u64, raw: Bytes, passage: u64, score: 
         return true
     }
     let worst = view best[0]
-    float.gt(score, worst.hit.score) || (float.eq(score, worst.hit.score) && precedes(raw, passage,
-        worst.raw, worst.hit.passage))
+    float.gt(score, worst.hit.score)
+        || (
+            float.eq(score, worst.hit.score) && precedes(raw, passage, worst.raw, worst.hit.passage)
+        )
 }
 
 // Offers each scored passage of the row at `raw` to the heap.
-fn offer_passages[K](mut best: List[RankedHit[K]], k: u64, primary: std.codec.Key[K], raw: Bytes,
-    scores: List[(u64, f64)], qualify: scoped fn(K, u64) -> Result[Membership, store.Error]) ->
-    Result[(), store.Error] {
+fn offer_passages[K](
+    mut best: List[RankedHit[K]],
+    k: u64,
+    primary: std.codec.Key[K],
+    raw: Bytes,
+    scores: List[(u64, f64)],
+    qualify: scoped fn(K, u64) -> Result[Membership, store.Error],
+) -> Result[(), store.Error] {
     for (passage, score) in scores {
         if enters(best, k, raw, passage, score) {
             let key = std.codec.decode_key(primary, raw) ?=> Decode
@@ -2043,8 +2221,15 @@ fn offer_passages[K](mut best: List[RankedHit[K]], k: u64, primary: std.codec.Ke
             if let Excluded = member {
                 continue
             }
-            keep_hit(mut best, k, RankedHit(raw: clone(raw),
-                hit: Hit(key: take key, passage: passage, score: score), member: take member))
+            keep_hit(
+                mut best,
+                k,
+                RankedHit(
+                    raw: clone(raw),
+                    hit: Hit(key: take key, passage: passage, score: score),
+                    member: take member,
+                ),
+            )
         }
     }
     Ok(())
@@ -2052,9 +2237,17 @@ fn offer_passages[K](mut best: List[RankedHit[K]], k: u64, primary: std.codec.Ke
 
 // Scores a row read from the source: the tail's rows, or every row when the
 // transaction has no published base.
-fn score_row[K, V](mut best: List[RankedHit[K]], k: u64, s: Text[K, V], scoring: Scoring, key: K,
-    value: V, filter: Filter, ordinal: scoped fn(K) -> u64, qualify: scoped fn(K, u64) -> Result[
-    Membership, store.Error]) -> Result[(), store.Error] {
+fn score_row[K, V](
+    mut best: List[RankedHit[K]],
+    k: u64,
+    s: Text[K, V],
+    scoring: Scoring,
+    key: K,
+    value: V,
+    filter: Filter,
+    ordinal: scoped fn(K) -> u64,
+    qualify: scoped fn(K, u64) -> Result[Membership, store.Error],
+) -> Result[(), store.Error] {
     if !admits(filter, ordinal, key) {
         return Ok(())
     }
@@ -2077,57 +2270,101 @@ const TAIL_PAGE: store.Limits = store.Limits(rows: 256, byte_limit: 1048576, pos
 /// pruning leaves passages that cannot reach the top `k` unscored and
 /// unasked. While the statistics build the query answers `NotReady` with
 /// their name.
-pub fn query[K, V](tx: store.Tx, s: Text[K, V], text: String, k: u64, params: Bm25,
-    allows: scoped fn(K) -> bool) -> Result[List[Hit[K]], store.Error] {
-    query_filtered(tx, s, text, k, params, Every, scoped fn(_key: K) -> u64 {
-        0
-    }, allows)
+pub fn query[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
+    text: String,
+    k: u64,
+    params: Bm25,
+    allows: scoped fn(K) -> bool,
+) -> Result[List[Hit[K]], store.Error] {
+    query_filtered(
+        tx,
+        s,
+        text,
+        k,
+        params,
+        Every,
+        scoped fn(_key: K) -> u64 {
+            0
+        },
+        allows,
+    )
 }
 
 /// `query` over only the rows `filter` holds. A row's ordinal is `ordinal(key)`,
 /// and an ordinal at or past the bitset's length is not in the filter. A row
 /// outside the filter is never scored or asked about, and a fence of posting
 /// blocks with no row in it is passed without scoring a posting.
-pub fn query_filtered[K, V](tx: store.Tx, s: Text[K, V], text: String, k: u64, params: Bm25,
-    filter: Filter, ordinal: scoped fn(K) -> u64, allows: scoped fn(K) -> bool) -> Result[List[Hit[
-    K]], store.Error] {
+pub fn query_filtered[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
+    text: String,
+    k: u64,
+    params: Bm25,
+    filter: Filter,
+    ordinal: scoped fn(K) -> u64,
+    allows: scoped fn(K) -> bool,
+) -> Result[List[Hit[K]], store.Error] {
     if k == 0 {
         return Ok(list.new())
     }
     let Some(take scoring) = scoring_of(tx, s, text, params)? else {
         return Ok(list.new())
     }
-    query_ranked(tx, s, k, scoring, filter, ordinal, scoped fn(key: K, _passage: u64) -> Result[
-        Membership, store.Error] {
-        if allows(key) {
-            Ok(Individual)
-        } else {
-            Ok(Excluded)
-        }
-    })
+    query_ranked(
+        tx,
+        s,
+        k,
+        scoring,
+        filter,
+        ordinal,
+        scoped fn(key: K, _passage: u64) -> Result[Membership, store.Error] {
+            if allows(key) {
+                Ok(Individual)
+            } else {
+                Ok(Excluded)
+            }
+        },
+    )
 }
 
 /// Rank the best eligible representative of each group. `qualify` is asked
 /// about a row's key and passage. A full heap contains k distinct
 /// representatives, so its worst hit also bounds unseen groups.
-pub fn query_groups[K, V](tx: store.Tx, s: Text[K, V], text: String, k: u64, params: Bm25,
-    qualify: scoped fn(K, u64) -> Result[Membership, store.Error]) -> Result[List[Hit[K]],
-    store.Error] {
+pub fn query_groups[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
+    text: String,
+    k: u64,
+    params: Bm25,
+    qualify: scoped fn(K, u64) -> Result[Membership, store.Error],
+) -> Result[List[Hit[K]], store.Error] {
     if k == 0 {
         return Ok(list.new())
     }
     let Some(take scoring) = scoring_of(tx, s, text, params)? else {
         return Ok(list.new())
     }
-    query_ranked(tx, s, k, scoring, Every, scoped fn(_key: K) -> u64 {
-        0
-    }, qualify)
+    query_ranked(
+        tx,
+        s,
+        k,
+        scoring,
+        Every,
+        scoped fn(_key: K) -> u64 {
+            0
+        },
+        qualify,
+    )
 }
 
 // The corpus's passage count and mean passage length, None while it holds
 // no token.
-fn corpus_of(tx: store.Tx, stats: store.Aggregate[Term]) -> Result[Option[(u64, f64)],
-    store.Error] {
+fn corpus_of(
+    tx: store.Tx,
+    stats: store.Aggregate[Term],
+) -> Result[Option[(u64, f64)], store.Error] {
     let tokens = store.totals(tx, stats, Corpus)?.sum
     if tokens == 0 {
         return Ok(None)
@@ -2142,15 +2379,22 @@ fn corpus_of(tx: store.Tx, stats: store.Aggregate[Term]) -> Result[Option[(u64, 
 }
 
 // The passages that hold `term`.
-fn document_frequency(tx: store.Tx, stats: store.Aggregate[Term], take term: String) -> Result[u64,
-    store.Error] {
+fn document_frequency(
+    tx: store.Tx,
+    stats: store.Aggregate[Term],
+    take term: String,
+) -> Result[u64, store.Error] {
     Ok(store.totals(tx, stats, Posting(term, list.new()))?.sum)
 }
 
 // The query's terms with a nonzero document frequency and their weights,
 // None when the corpus or the query has no term.
-fn scoring_of[K, V](tx: store.Tx, s: Text[K, V], text: String, params: Bm25) -> Result[Option[
-    Scoring], store.Error] {
+fn scoring_of[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
+    text: String,
+    params: Bm25,
+) -> Result[Option[Scoring], store.Error] {
     let Some((documents, mean)) = corpus_of(tx, s.stats)? else {
         return Ok(None)
     }
@@ -2162,8 +2406,10 @@ fn scoring_of[K, V](tx: store.Tx, s: Text[K, V], text: String, params: Bm25) -> 
         }
         let df = document_frequency(tx, s.stats, clone(term))?
         if df != 0 {
-            list.push(mut terms,
-                Weighted(term: take term, weight: inverse_frequency(documents, df)))
+            list.push(
+                mut terms,
+                Weighted(term: take term, weight: inverse_frequency(documents, df)),
+            )
         }
     }
     if list.len(terms) == 0 {
@@ -2176,9 +2422,14 @@ fn scoring_of[K, V](tx: store.Tx, s: Text[K, V], text: String, params: Bm25) -> 
 /// predicate that requires every analyzed term. `qualify` still checks the
 /// full predicate. A missing term proves there can be no match. Ties use the
 /// first query term.
-pub fn query_rarest[K, V](tx: store.Tx, s: Text[K, V], text: String, k: u64, params: Bm25,
-    qualify: scoped fn(K, u64) -> Result[Membership, store.Error]) -> Result[List[Hit[K]],
-    store.Error] {
+pub fn query_rarest[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
+    text: String,
+    k: u64,
+    params: Bm25,
+    qualify: scoped fn(K, u64) -> Result[Membership, store.Error],
+) -> Result[List[Hit[K]], store.Error] {
     if k == 0 {
         return Ok(list.new())
     }
@@ -2204,9 +2455,17 @@ pub fn query_rarest[K, V](tx: store.Tx, s: Text[K, V], text: String, k: u64, par
     let mut terms: List[Weighted] = list.new()
     list.push(mut terms, Weighted(term: take term, weight: inverse_frequency(documents, df)))
     let scoring = Scoring(terms: take terms, params: params, mean: mean)
-    query_ranked(tx, s, k, scoring, Every, scoped fn(_key: K) -> u64 {
-        0
-    }, qualify)
+    query_ranked(
+        tx,
+        s,
+        k,
+        scoring,
+        Every,
+        scoped fn(_key: K) -> u64 {
+            0
+        },
+        qualify,
+    )
 }
 
 // A generation's ceiling stands above every score a passage of it can take.
@@ -2219,8 +2478,12 @@ const CEILING_SLACK: f64 = 1.0000000000000036
 
 // Each query term's TermMeta in generation `g`, in query order, and the
 // generation's ceiling under `scoring`, None when it holds no query term.
-fn generation_terms[K, V](tx: store.Tx, s: Text[K, V], scoring: Scoring, g: u32) -> Result[(Option[
-    f64], List[Option[TermMeta]]), store.Error] {
+fn generation_terms[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
+    scoring: Scoring,
+    g: u32,
+) -> Result[(Option[f64], List[Option[TermMeta]]), store.Error] {
     let mut metas: List[Option[TermMeta]] = list.with_capacity(list.len(scoring.terms))
     let mut sum: f64 = 0.0
     let mut held = false
@@ -2264,15 +2527,22 @@ fn by_ceiling(left: (f64, u64), right: (f64, u64)) -> Order {
     }
 }
 
-fn query_ranked[K, V](tx: store.Tx, s: Text[K, V], k: u64, scoring: Scoring, filter: Filter,
-    ordinal: scoped fn(K) -> u64, qualify: scoped fn(K, u64) -> Result[Membership, store.Error]) ->
-    Result[List[Hit[K]], store.Error] {
+fn query_ranked[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
+    k: u64,
+    scoring: Scoring,
+    filter: Filter,
+    ordinal: scoped fn(K) -> u64,
+    qualify: scoped fn(K, u64) -> Result[Membership, store.Error],
+) -> Result[List[Hit[K]], store.Error] {
     let mut best: List[RankedHit[K]] = list.new()
     let mut tail: std.set.Set[Bytes] = std.set.new()
     let mut resume: Option[Bytes] = None
     loop {
-        let Some(take page) = store.read_tail(tx, s.projection, s.docs, take resume,
-            TAIL_PAGE)? else {
+        let Some(
+            take page,
+        ) = store.read_tail(tx, s.projection, s.docs, take resume, TAIL_PAGE)? else {
             // No published base for this transaction: score every row.
             let mut rows = store.range(tx, s.docs, Unbounded, Unbounded)?
             while let Some((take key, take value)) = store.next_in(tx, mut rows)? {
@@ -2312,8 +2582,20 @@ fn query_ranked[K, V](tx: store.Tx, s: Text[K, V], k: u64, scoring: Scoring, fil
             break
         }
         let found = replace(mut metas[at], list.new())
-        block_max_generation(mut best, k, tx, s, scoring, generations, at, take found, tail, filter,
-            ordinal, qualify)?
+        block_max_generation(
+            mut best,
+            k,
+            tx,
+            s,
+            scoring,
+            generations,
+            at,
+            take found,
+            tail,
+            filter,
+            ordinal,
+            qualify,
+        )?
     }
     Ok(ranked_hits(take best))
 }

@@ -13,35 +13,52 @@ pkg_v1.Package(
         ("unicode.hirsel", "search"),
     ],
     dependencies: [
-        ("bitpack", Published(
-            package: "hirsel.ai/bitpack",
-            major: 1,
-            root: "sha256:fd8965f3285d418d92a77a72f13fec1166fd287a48ddbdaaf9a6a02c5b851416",
-            locator: Git(url: "https://github.com/hirsel-lang/bitpack",
-                rev: "0d14540a5197a5ca7c7786be5d10043b02a8585d", reference: None, dir: None),
-            authority: [],
-        )),
+        (
+            "bitpack",
+            Published(
+                package: "hirsel.ai/bitpack",
+                major: 1,
+                root: "sha256:fd8965f3285d418d92a77a72f13fec1166fd287a48ddbdaaf9a6a02c5b851416",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/bitpack",
+                    rev: "0d14540a5197a5ca7c7786be5d10043b02a8585d",
+                    reference: None,
+                    dir: None,
+                ),
+                authority: [],
+            ),
+        ),
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("store", Toolchain(package: "store", major: 1, authority: [])),
-        ("vector", Published(
-            package: "hirsel.ai/vector",
-            major: 1,
-            root: "sha256:d39abde76f56c31354ce6bb09ee075621b46b27786f559837ad2c36122823bd0",
-            locator: Git(
-                url: "https://github.com/hirsel-lang/vector",
-                rev: "865c13e41c59bed7fda7948f050e8ab5b1c6c9b6",
-                reference: None,
-                dir: None,
+        (
+            "vector",
+            Published(
+                package: "hirsel.ai/vector",
+                major: 1,
+                root: "sha256:d39abde76f56c31354ce6bb09ee075621b46b27786f559837ad2c36122823bd0",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/vector",
+                    rev: "865c13e41c59bed7fda7948f050e8ab5b1c6c9b6",
+                    reference: None,
+                    dir: None,
+                ),
+                authority: [Dir, Clock, Random],
             ),
-            authority: [Dir, Clock, Random],
-        )),
+        ),
     ],
     tests: Some(Tests(
-        sources: [("merge_law.hirsel", "search"), ("tests.hirsel", "tests"), ("example.hirsel",
-            "example")],
+        sources: [
+            ("merge_law.hirsel", "search"),
+            ("tests.hirsel", "tests"),
+            ("example.hirsel", "example"),
+        ],
         root_limit: Some(67108864),
         grants: [Clock, Random, Tasks, Dir(".")],
-        runs: [("hirsel.ai/search@1/tests/block_max_differential", TestRun(
-            root_limit: Some(268435456)))],
+        runs: [
+            (
+                "hirsel.ai/search@1/tests/block_max_differential",
+                TestRun(root_limit: Some(268435456)),
+            ),
+        ],
     )),
 )
