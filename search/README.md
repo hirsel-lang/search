@@ -327,7 +327,8 @@ Each query scores every row in the unprojected tail. Projector steps move those 
   `…`, and stop words never count toward the window.
 - `block_max_differential` runs seeded histories over 2,400 multi-line rows
   with a skewed vocabulary, so a term spans several blocks, with projector
-  pages of 1 to 300 rows that stop mid-pass and mid-merge, replayed pages
+  pages of 1 to 300 rows and a `Limits.postings` drawn from 1 to 4,096,
+  so fold and merge pages stop mid-pass and mid-merge on either, replayed pages
   (an open merge's output again from its start, and every mentioned row
   folded again), rebuilds, filters and `k` from 0 to 129. Each query, inside
   the writing transaction or through a look, must equal the same
@@ -355,7 +356,8 @@ Each query scores every row in the unprojected tail. Projector steps move those 
   passages of `red` and querying it Cold for its top 1, which scores one
   fence of a term that spans dozens of blocks. The law fails if no history
   published, merged, rebuilt, tied two passages of a row, reached idle,
-  replayed a merge and a generation, reopened its Tiered twin or loaded a
+  replayed a merge and a generation, stopped a fold page on its postings
+  limit, reopened its Tiered twin or loaded a
   Cold frame in a look.
 - `inline_split_crossings` folds 300 rows under 404-byte keys a page at a
   time, so `red` and `shrink` grow one open block, close blocks, and

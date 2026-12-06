@@ -933,14 +933,26 @@ type Diff {
     idle: u64,
     merge_replays: u64,
     replays: u64,
+    posting_pages: u64,
     tiered_reopens: u64,
     cold_looks: u64
 }
 
-// Tends the store up to `rounds` quanta with pages of 1 to 300 rows, so
-// passes and merges stop between pages, and replays the written pages after
-// a quarter of the quanta, while a pass or merge is open; true when its
-// debt reached idle. The disk twin takes the same replays and quanta.
+// A quantum's `Limits.postings`: from 1 posting, so most pages stop on the
+// postings limit, through a few blocks' worth, to above any page.
+fn draw_postings(mut state: u64) -> u64 {
+    match draw(mut state) % 4 {
+        0 => 1 + draw(mut state) % 8,
+        1 => 1 + draw(mut state) % 512,
+        _ => 4096,
+    }
+}
+
+// Tends the store up to `rounds` quanta with pages of 1 to 300 rows and a
+// drawn postings limit, so passes and merges stop between pages, and replays
+// the written pages after a quarter of the quanta, while a pass or merge is
+// open; true when its debt reached idle. The disk twin takes the same
+// replays and quanta.
 fn step_body(
     mut db: store.Db,
     text: search.Text[u64, Doc],
@@ -952,12 +964,14 @@ fn step_body(
     for _ in 0u64 .. rounds {
         if draw(mut state) % 4 == 0 {
             let limit = 1 + draw(mut state) % 300
-            replay(mut db, text, limit, mut tally)
+            let postings = draw_postings(mut state)
+            replay(mut db, text, limit, postings, mut tally)
             let mut ignored = new_diff()
-            replay(mut twin.db, twin.text, limit, mut ignored)
+            replay(mut twin.db, twin.text, limit, postings, mut ignored)
         }
         let rows = 1 + draw(mut state) % 300
-        let limits = store.Limits(rows: rows, byte_limit: 1048576, postings: 4096)
+        let postings = draw_postings(mut state)
+        let limits = store.Limits(rows: rows, byte_limit: 1048576, postings: postings)
         if let Error(_) = store.tend(mut twin.db, limits) {
             fail("search differential: a disk twin's tend quantum failed")
         }
@@ -967,6 +981,9 @@ fn step_body(
         match view debt.did {
             Projected(_, Published(_)) => {
                 tally.published += 1
+            },
+            Projected(_, Paged(n)) if n > 0 && n < rows => {
+                tally.posting_pages += 1
             },
             Projected(_, Merged(_)) => {
                 tally.merged += 1
@@ -1210,14 +1227,20 @@ fn most_postings(model: List[Option[String]]) -> u64 {
 }
 
 // Replays the projector's written pages (`search.replay_pages`).
-fn replay(mut db: store.Db, text: search.Text[u64, Doc], limit: u64, mut tally: Diff) waits {
+fn replay(
+    mut db: store.Db,
+    text: search.Text[u64, Doc],
+    limit: u64,
+    postings: u64,
+    mut tally: Diff,
+) waits {
     let ran = result
         .unwrap(store.run(
         mut db,
         Some(DIFF_STEPS),
-        (store.copy_env(text), limit),
+        (store.copy_env(text), limit, postings),
         fn(mut tx, input) -> Result[(u64, u64), store.Error] {
-            search.replay_pages(mut tx, input.0, input.1)
+            search.replay_pages(mut tx, input.0, input.1, input.2)
         },
     ))
     let Committed(take done) = take ran else {
@@ -1268,6 +1291,7 @@ fn new_diff() -> Diff {
         idle: 0,
         merge_replays: 0,
         replays: 0,
+        posting_pages: 0,
         tiered_reopens: 0,
         cold_looks: 0,
     )
@@ -1559,7 +1583,8 @@ fn diff_history(
 /// equal bound for a key that wins the tie, a key a newer
 /// generation or the tail rewrote or deleted scored from an older generation,
 /// a merge that drops a mask over an older generation or keeps an older
-/// mention, or a tail that leaves out the transaction's own writes, rank
+/// mention, a fold or merge page ended on its postings limit that skips or
+/// repeats a row where the next page resumes, or a tail that leaves out the transaction's own writes, rank
 /// differently from the exhaustive BM25 ranking over every row. At
 /// idle, a block, TermMeta or mention that a fold page, a replayed page or a
 /// merge wrote wrong fails O2's recompute, and a cadence that lets
@@ -1599,10 +1624,11 @@ fn block_max_differential(
         || tally.idle == 0
         || tally.merge_replays == 0
         || tally.replays == 0
+        || tally.posting_pages == 0
         || tally.tiered_reopens == 0
         || tally.cold_looks == 0 {
         fail(
-            "search differential: a history never published, merged, rebuilt, queried without a base, queried its own writes, held a deep term, tied at k, filtered, tied two passages of a row, reached idle, replayed a merge and a generation, reopened a Tiered twin or faulted a Cold page",
+            "search differential: a history never published, merged, rebuilt, queried without a base, queried its own writes, held a deep term, tied at k, filtered, tied two passages of a row, reached idle, replayed a merge and a generation, stopped a fold page on its postings limit, reopened a Tiered twin or faulted a Cold page",
         )
     }
     Ok(())

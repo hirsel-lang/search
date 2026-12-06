@@ -123,7 +123,7 @@ pub fn folded_rows[K, V](tx: store.Tx, s: Text[K, V]) -> Result[u64, store.Error
 }
 
 // Replays pages the projector has written: an open merge's output again
-// from its first key for up to `limit` rows, and every row a live or open
+// from its first key for up to `limit` rows or `posting_limit` postings, and every row a live or open
 // generation mentions already, as a put of its current value. A replayed
 // page must change nothing the projector would not write anyway. Returns
 // how many merges and generations it replayed into.
@@ -131,6 +131,7 @@ pub fn replay_pages[K, V](
     mut tx: store.Tx,
     s: Text[K, V],
     limit: u64,
+    posting_limit: u64,
 ) -> Result[(u64, u64), store.Error] {
     let row = store.projection_row(tx, s.projection)?
     let mut merges = 0u64
@@ -146,7 +147,7 @@ pub fn replay_pages[K, V](
             mut tx,
             s.derived,
             page,
-            store.Limits(rows: limit, byte_limit: 16777216, postings: 4096),
+            store.Limits(rows: limit, byte_limit: 16777216, postings: posting_limit),
         )?
         merges += 1
     }
