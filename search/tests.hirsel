@@ -195,7 +195,9 @@ const PROJECTED_DOCS: u64 = 1024
 
 const TAIL_DOCS: u64 = 50
 
-const FORM_B_STEPS: u64 = 1500000
+// The published look with its 50-row tail needs about 34k steps; the
+// unpublished look tokenizes the whole corpus in about 1.4M.
+const FORM_B_STEPS: u64 = 300000
 
 fn put_search_batch(
     mut db: store.Db,
@@ -394,25 +396,26 @@ fn snapshot_bm25(clock: Clock, random: Random) -> Result[(), ()] waits {
     let mut stop_words: List[String] = list.new()
     list.push(mut stop_words, string.from("THE"))
     let analyzer = search.tokenizer(clone(stop_words))
-    let tokens = search.tokenize(analyzer, "THE Straße ΟΣ İ can't 3.14 中日 カタカナ foo_bar ___")
+    let tokens = search.tokenize(analyzer, "THE Straße ΟΣ İ can't 3.14 v12.5 中日 カタカナ foo_bar ___")
     let expected: Inline[
         String,
-        9,
+        10,
     ] = [
         string.from("strasse"),
         string.from("οσ"),
         string.from("i\u{307}"),
         string.from("can't"),
         string.from("3.14"),
+        string.from("v12.5"),
         string.from("中"),
         string.from("日"),
         string.from("カタカナ"),
         string.from("foo_bar"),
     ]
-    if list.len(tokens) != 9 {
+    if list.len(tokens) != 10 {
         fail("Unicode tokenizer count")
     }
-    for i in 0u64 .. 9 {
+    for i in 0u64 .. 10 {
         if tokens[i] != expected[i] {
             fail("Unicode tokenizer vector")
         }
@@ -1115,7 +1118,8 @@ fn diff_look(db: store.Db, text: search.Text[u64, Doc], q: String, k: u64, m: u6
 // from packs (`store.tiered_faults`) are at most what the query's own reads
 // can reach. Each index row it read (`search.query_reads`: the stats rows
 // for Corpus, Passages and one Posting per term, one TermMeta per term and
-// generation, each block of each fence it scored, each mention it fetched)
+// generation, one fences row per such term whose blocks closed, each closed
+// block of each fence it scored, each mention it fetched)
 // lies on one root-to-leaf path. The fixture's derived tables are at most
 // three pages tall (a few hundred leaves under 4 KiB branches of short
 // keys), so a row adds at most its leaf and one branch below a root that
@@ -1165,12 +1169,12 @@ fn tiered_look(
         Error(take problem) => return Error(take problem),
     }
     let mut tables = 0u64
-    for rows in [reads.stats, reads.metas, reads.blocks, reads.mentions] {
+    for rows in [reads.stats, reads.metas, reads.fences, reads.blocks, reads.mentions] {
         if rows != 0 {
             tables += 1
         }
     }
-    let rows = reads.stats + reads.metas + reads.blocks + reads.mentions
+    let rows = reads.stats + reads.metas + reads.fences + reads.blocks + reads.mentions
     if faults > 2 * rows + tables {
         fail("search O3: a Tiered look loaded more frames than its own reads reach")
     }
@@ -2921,14 +2925,15 @@ fn note_rows(
     done.value
 }
 
-/// bug: a term that stays inline past one block's caps, a split whose open
-/// block loses or repeats postings when a fold page re-keys it, a TermMeta
-/// past its page that keeps every fence, a merge that leaves a term split
-/// though one block holds it, or a term of one row that writes a `blocks`
-/// row, ranks differently from brute-force BM25 or fails O2's recompute.
+/// bug: an open block that grows past one block's caps, loses or repeats
+/// postings when a fold page closes it, a fences row past its page that
+/// keeps every fence, a merge that leaves a term with closed blocks though
+/// one block holds it, or a term of one row that writes a `blocks` or
+/// fences row, ranks differently from brute-force BM25 or fails O2's
+/// recompute.
 /// oracle: brute-force BM25 over the model rows and O2's fresh fold; the
 /// write script: 300 long keys hold `red` and `shrink` (thirty blocks of
-/// about ten keys, past the nine fences a TermMeta page holds), each `soloI`
+/// about ten keys, past the nine fences a fences page holds), each `soloI`
 /// is one row's, and the deletes leave `shrink` two rows.
 @test
 fn inline_split_crossings(clock: Clock, random: Random) -> Result[(), ()] waits {
@@ -2949,8 +2954,8 @@ fn inline_split_crossings(clock: Clock, random: Random) -> Result[(), ()] waits 
         model[i] = Some(take body)
     }
     write_notes(mut db, notes, take steps)
-    // One row a page, so `red` and `shrink` grow inline, then split, in one
-    // generation. A due tail goes before any merge (STORE-SPEC §1.14,
+    // One row a page, so `red` and `shrink` grow an open block, then close
+    // blocks, in one generation. A due tail goes before any merge (STORE-SPEC §1.14,
     // TEND-9), so the quanta up to the pass's publish open no merge.
     loop {
         let Ok(

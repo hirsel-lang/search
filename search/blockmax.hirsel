@@ -6,13 +6,12 @@
 // the consumed windows is at `at`. Only this fence can have a cached bound
 // or loaded postings: under a filter, only the postings of the units the
 // filter holds. `pos` is the current posting and `stop` is the first past
-// the window. An inline term's one block is decoded with its TermMeta and
-// waits in `held` until the fence loads.
+// the window. The last fence is the open block's, which waits packed in
+// `open`, read with its TermMeta, until the fence loads.
 type Cursor {
     fences: List[Fence],
     heads: List[u64],
-    inline: bool,
-    held: Run,
+    open: Bytes,
     at: u64,
     maximum: f64,
     bounded: bool,
@@ -24,30 +23,21 @@ type Cursor {
     head: u64
 }
 
-fn term_cursor(take meta: Option[TermMeta]) -> Result[Cursor, store.Error] {
+fn term_cursor(take found: Option[Held]) -> Result[Cursor, store.Error] {
     let mut fences: List[Fence] = list.new()
-    let mut held = empty_run()
-    let mut inline = false
-    match take meta {
-        None => {},
-        Some(Inline(take pairs, take packed)) => {
-            decode_block(PostingBlock(packed: take packed), mut held)?
-            let n = run_len(held)
-            let last: Bytes = clone(held.units[held.unit_of[n - 1]])
-            list.push(
-                mut fences,
-                Fence(
-                    last: take last,
-                    passage: held.passages[n - 1],
-                    blocks: 1,
-                    frontier: take pairs,
-                ),
-            )
-            inline = true
-        },
-        Some(Split(take found)) => {
-            fences = take found
-        },
+    let mut open: Bytes = list.new()
+    if let Some(
+        Held(meta: TermMeta(frontier: take frontier, packed: take packed, ..), fences: take closed),
+    ) = take found {
+        fences = take closed
+        let l = layout(packed)?
+        let passage = last_passage(packed, l)?
+        let Layout(last: take last, ..) = take l
+        list.push(
+            mut fences,
+            Fence(last: take last, passage: passage, blocks: 1, frontier: take frontier),
+        )
+        open = take packed
     }
     let mut heads: List[u64] = list.with_capacity(list.len(fences))
     for fence in fences {
@@ -56,8 +46,7 @@ fn term_cursor(take meta: Option[TermMeta]) -> Result[Cursor, store.Error] {
     Ok(Cursor(
         fences: take fences,
         heads: take heads,
-        inline: inline,
-        held: take held,
+        open: take open,
         at: 0,
         maximum: 0.0,
         bounded: false,
@@ -197,9 +186,9 @@ fn posting_contribution(scoring: Scoring, weight: f64, c: Cursor) -> f64 {
 }
 
 // Counts the blocks rows a cursor's fence holds before it is read: none for
-// an inline term, whose one block is its TermMeta.
+// its last fence, whose one block is the open block in the TermMeta.
 fn trace_fence(mut trace: Trace, c: Cursor) {
-    if !c.loaded && !c.inline {
+    if !c.loaded && c.at + 1 < list.len(c.fences) {
         trace.blocks += c.fences[c.at].blocks
     }
 }
@@ -277,9 +266,9 @@ fn admitted[K](
     Ok(take out)
 }
 
-// Reads fence `at`'s blocks and stands on its first posting past `low`: an
-// inline term's one block, a fence of one block by its key, else the range
-// of block keys from the previous fence's end through its own. Under a
+// Reads fence `at`'s blocks and stands on its first posting past `low`: the
+// open block, a fence of one block by its key, else the range of block keys
+// from the previous fence's end through its own. Under a
 // filter it keeps only the postings of the units the filter holds.
 fn load[K, V](
     tx: store.Tx,
@@ -295,8 +284,8 @@ fn load[K, V](
     let last: Bytes = clone(c.fences[c.at].last)
     let passage = c.fences[c.at].passage
     let blocks = c.fences[c.at].blocks
-    if c.inline {
-        run = replace(mut c.held, empty_run())
+    if c.at + 1 == list.len(c.fences) {
+        decode_block(PostingBlock(packed: replace(mut c.open, list.new())), mut run)?
     } else if blocks == 1 {
         let Some(
             block,
@@ -424,7 +413,7 @@ fn block_max_generation[K, V](
     scoring: Scoring,
     generations: List[store.Generation],
     at: u64,
-    take metas: List[Option[TermMeta]],
+    take metas: List[Option[Held]],
     tail: std.set.Set[Bytes],
     filter: Filter,
     ordinal: scoped fn(K) -> u64,

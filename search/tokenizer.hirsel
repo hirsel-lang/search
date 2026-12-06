@@ -161,6 +161,29 @@ pub fn visit_words(text: String, visit: scoped fn(take String, u64, u64)) {
             push_folded(mut word, scalar)
             has_word = has_word || kind != Connector
             prior = kind
+            if kind == Letter || kind == Number {
+                // The lowercase ASCII letters and digits that follow link into
+                // this word one by one, each folding to itself and leaving
+                // prior its own class, so the run is taken whole.
+                let (end, last) = ascii_run(text, at)
+                if end > at {
+                    string.push(mut word, string.slice(text, at, end))
+                    prior = last
+                    at = end
+                }
+                // A space that another such letter or digit follows neither
+                // links nor bridges: the word ends at it and the next starts
+                // after it, so each run is taken whole without the scalar walk.
+                let b = string.as_bytes(text)
+                while at + 1 < list.len(b) && b[at] == 32u8 && ascii_alnum(b[at + 1]) {
+                    visit(take word, start, at)
+                    start = at + 1
+                    let (run_end, run_last) = ascii_run(text, start)
+                    word = string.from(string.slice(text, start, run_end))
+                    prior = run_last
+                    at = run_end
+                }
+            }
         } else {
             prior = Other
         }
@@ -168,6 +191,31 @@ pub fn visit_words(text: String, visit: scoped fn(take String, u64, u64)) {
     if has_word {
         visit(take word, start, string.byte_len(text))
     }
+}
+
+fn ascii_alnum(c: u8) -> bool {
+    (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+}
+
+// The end of the run of lowercase ASCII letters and digits from `at`, and
+// the class of its last byte.
+fn ascii_run(text: String, at: u64) -> (u64, WordClass) noalloc {
+    let b = string.as_bytes(text)
+    let n = list.len(b)
+    let mut end = at
+    let mut last: WordClass = Other
+    while end < n {
+        let c = b[end]
+        if c >= 97u8 && c <= 122u8 {
+            last = Letter
+        } else if c >= 48u8 && c <= 57u8 {
+            last = Number
+        } else {
+            break
+        }
+        end += 1
+    }
+    (end, last)
 }
 
 fn word_class(c: char) -> WordClass {

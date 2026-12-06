@@ -58,11 +58,13 @@ pub fn check_merge_page[K, V](mut db: store.Db, s: Text[K, V]) -> Result[(), sto
 }
 
 /// The index rows a `query` read (README O3's fault budget): statistics
-/// totals, TermMeta fetches, the posting blocks of the fences it scored and
-/// mention fetches, each counted where the query asks for the row.
+/// totals, TermMeta fetches, fences fetches, the closed posting blocks of the
+/// fences it scored and mention fetches, each counted where the query asks
+/// for the row.
 pub type QueryReads {
     stats: u64,
     metas: u64,
+    fences: u64,
     blocks: u64,
     mentions: u64
 }
@@ -95,6 +97,7 @@ pub fn query_reads[K, V](
         QueryReads(
             stats: trace.stats,
             metas: trace.metas,
+            fences: trace.fences,
             blocks: trace.blocks,
             mentions: trace.mentions,
         ),
@@ -218,17 +221,17 @@ pub fn block_reads[K, V](s: Text[K, V], reads: List[store.Read], g: u32) -> (u64
     counts
 }
 
-// How many fences `term`'s TermMeta holds in generation `g`, none when it is
-// inline, and how many `blocks` rows it owns there.
+// How many fences `term`'s fences row holds in generation `g`, none when it
+// has none, and how many `blocks` rows, its closed blocks, it owns there.
 pub fn term_rows[K, V](
     tx: store.Tx,
     s: Text[K, V],
     g: u32,
     term: String,
 ) -> Result[(u64, u64), store.Error] {
-    let fences = match store.fetch(tx, s.derived.meta, (g, string.from(term)))? {
-        Some(Split(held)) => list.len(held),
-        _ => 0u64,
+    let fences = match store.fetch(tx, s.derived.fences, (g, string.from(term)))? {
+        Some(held) => list.len(held),
+        None => 0u64,
     }
     let low: store.Bound[
         (u32, String, Bytes, u64),
@@ -246,7 +249,8 @@ pub fn term_rows[K, V](
 }
 
 // Replaces the packed bytes of `term`'s first block in its first generation:
-// the inline payload of an inline term, else its first `blocks` row.
+// its TermMeta's open block when no block closed before it, else its first
+// `blocks` row.
 pub fn replace_packed[K, V](
     mut db: store.Db,
     s: Text[K, V],
@@ -278,11 +282,17 @@ pub fn replace_packed[K, V](
                 fail("search law: the projector left no such term")
             }
             match take meta {
-                Inline(
-                    take pairs,
-                    _,
-                ) => store.put(mut tx, derived.meta, take key, Inline(take pairs, clone(input.2))),
-                Split(_) => {
+                TermMeta(
+                    closed: false,
+                    frontier: take frontier,
+                    ..,
+                ) => store.put(
+                    mut tx,
+                    derived.meta,
+                    take key,
+                    TermMeta(closed: false, frontier: take frontier, packed: clone(input.2)),
+                ),
+                TermMeta(closed: true, ..) => {
                     let low: store.Bound[
                         (u32, String, Bytes, u64),
                     ] = Included((key.0, clone(key.1), list.new(), 0u64))
@@ -380,9 +390,10 @@ fn check_frontier(frontier: List[(u64, u64)], run: Run, s: u64, e: u64) {
     }
 }
 
-// `term`'s postings in generation `g`, after its row, blocks and fences are
-// checked: the caps, a block per fence count, keys that name each block's
-// last posting, posting order across blocks, and frontiers that bound them.
+// `term`'s postings in generation `g`, after its rows, blocks and fences are
+// checked: the caps, a block per fence count, keys that name each closed
+// block's last posting, posting order across blocks through the open one,
+// and frontiers that bound them.
 fn term_run[K, V](
     tx: store.Tx,
     s: Text[K, V],
@@ -391,70 +402,89 @@ fn term_run[K, V](
     meta: TermMeta,
 ) -> Result[Run, store.Error] {
     let mut run = empty_run()
-    match meta {
-        Inline(pairs, packed) => {
-            if encoded_bytes(meta)? > TERM_BYTES {
-                fail("search integrity: an inline TermMeta exceeds its page")
+    let fences = match store.fetch(tx, s.derived.fences, (g, string.from(term)))? {
+        Some(held) => {
+            if !meta.closed
+                || list.len(held) == 0
+                || (list.len(held) > 1 && encoded_bytes(held)? > TERM_BYTES) {
+                fail("search integrity: a fences row is stray, empty or exceeds its page")
             }
-            decode_block(PostingBlock(packed: clone(packed)), mut run)?
-            check_frontier(pairs, run, 0, run_len(run))
+            held
         },
-        Split(fences) => {
-            let count = list.len(fences)
-            if count == 0 || (count > 1 && encoded_bytes(meta)? > TERM_BYTES) {
-                fail("search integrity: a split TermMeta is empty or exceeds its page")
+        None => {
+            if meta.closed {
+                fail("search integrity: a term whose blocks closed has no fences row")
             }
-            let low: store.Bound[
-                (u32, String, Bytes, u64),
-            ] = Included((g, string.from(term), list.new(), 0u64))
-            let high: store.Bound[(u32, String, Bytes, u64)] = Unbounded
-            let mut cursor = store.range(tx, s.derived.blocks, low, high)?
-            let mut at = 0u64
-            let mut within = 0u64
-            let mut opened = 0u64
-            while let Some((take key, take block)) = store.next_in(tx, mut cursor)? {
-                if key.0 != g || key.1 != term {
-                    break
-                }
-                let size = encoded_bytes(block)?
-                let start = run_len(run)
-                decode_block(block, mut run)?
-                let end = run_len(run)
-                if end - start > 1 && size > BLOCK_BYTES {
-                    fail("search integrity: a posting block exceeds its page")
-                }
-                if start > 0
-                    && !precedes(
-                        run.units[run.unit_of[start - 1]],
-                        run.passages[start - 1],
-                        run.units[run.unit_of[start]],
-                        run.passages[start],
-                    ) {
-                    fail("search integrity: blocks are out of posting order")
-                }
-                if !ends_with(run, key.2, key.3) {
-                    fail("search integrity: a block's key does not name its last posting")
-                }
-                if at >= count {
-                    fail("search integrity: a block lies past the last fence")
-                }
-                within += 1
-                let fence = view fences[at]
-                if fence.last == key.2 && fence.passage == key.3 {
-                    if within != fence.blocks {
-                        fail("search integrity: a fence counts its blocks wrong")
-                    }
-                    check_frontier(fence.frontier, run, opened, end)
-                    at += 1
-                    within = 0
-                    opened = end
-                }
-            }
-            if at != count || within != 0 {
-                fail("search integrity: a fence names no block")
-            }
+            list.new()
         },
     }
+    let count = list.len(fences)
+    let low: store.Bound[
+        (u32, String, Bytes, u64),
+    ] = Included((g, string.from(term), list.new(), 0u64))
+    let high: store.Bound[(u32, String, Bytes, u64)] = Unbounded
+    let mut cursor = store.range(tx, s.derived.blocks, low, high)?
+    let mut at = 0u64
+    let mut within = 0u64
+    let mut opened = 0u64
+    while let Some((take key, take block)) = store.next_in(tx, mut cursor)? {
+        if key.0 != g || key.1 != term {
+            break
+        }
+        let size = encoded_bytes(block)?
+        let start = run_len(run)
+        decode_block(block, mut run)?
+        let end = run_len(run)
+        if end - start > 1 && size > BLOCK_BYTES {
+            fail("search integrity: a posting block exceeds its page")
+        }
+        if start > 0
+            && !precedes(
+                run.units[run.unit_of[start - 1]],
+                run.passages[start - 1],
+                run.units[run.unit_of[start]],
+                run.passages[start],
+            ) {
+            fail("search integrity: blocks are out of posting order")
+        }
+        if !ends_with(run, key.2, key.3) {
+            fail("search integrity: a block's key does not name its last posting")
+        }
+        if at >= count {
+            fail("search integrity: a block lies past the last fence")
+        }
+        within += 1
+        let fence = view fences[at]
+        if fence.last == key.2 && fence.passage == key.3 {
+            if within != fence.blocks {
+                fail("search integrity: a fence counts its blocks wrong")
+            }
+            check_frontier(fence.frontier, run, opened, end)
+            at += 1
+            within = 0
+            opened = end
+        }
+    }
+    if at != count || within != 0 {
+        fail("search integrity: a fence names no block")
+    }
+    let open = PostingBlock(packed: clone(meta.packed))
+    let size = encoded_bytes(open)?
+    decode_block(open, mut run)?
+    let end = run_len(run)
+    if end - opened > 1 && size > BLOCK_BYTES {
+        fail("search integrity: an open block exceeds its page")
+    }
+    if opened > 0
+        && !precedes(
+            run.units[run.unit_of[opened - 1]],
+            run.passages[opened - 1],
+            run.units[run.unit_of[opened]],
+            run.passages[opened],
+        ) {
+        fail("search integrity: the open block precedes a closed one")
+    }
+    check_frontier(meta.frontier, run, opened, end)
     Ok(take run)
 }
 
@@ -516,6 +546,19 @@ pub fn check_integrity[K, V](tx: store.Tx, s: Text[K, V]) -> Result[(), store.Er
                     map.insert(mut frequency, clone(key.1), count + 1)
                 }
                 list.push(mut decoded, take line)
+            }
+        }
+        {
+            let mut rows = store.range(
+                tx,
+                s.derived.fences,
+                Included((g, string.from(""))),
+                Excluded((g + 1, string.from(""))),
+            )?
+            while let Some((take key, _)) = store.next_in(tx, mut rows)? {
+                let Some(_) = store.fetch(tx, s.derived.meta, take key)? else {
+                    fail("search integrity: a fences row has no TermMeta")
+                }
             }
         }
         sort_lines(mut decoded)

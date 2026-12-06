@@ -57,11 +57,12 @@ a row's analysis writes, one per distinct term per passage that holds it.
   passages that hold it, its document frequency. It changes in the same
   transaction as the row. The store records the revision of `terms`, so a
   changed analyzer, row codec or default rebuilds it at the next `Migrate`.
-- `name`, a projector over the table, with three plain Store tables:
-  `name.terms`, one TermMeta row per generation and term; `name.blocks`,
-  the posting blocks of the terms too large to hold inline, keyed by
-  generation, term, and the block's last key and passage; and
-  `name.mentions`, each generation's packed row analyses and delete masks.
+- `name`, a projector over the table, with four plain Store tables:
+  `name.terms`, one TermMeta row per generation and term, holding its open
+  block; `name.fences`, the fences of the terms with closed blocks;
+  `name.blocks`, the closed posting blocks, keyed by generation, term, and
+  the block's last key and passage; and `name.mentions`, each generation's
+  packed row analyses and delete masks.
 
 An index written by an earlier version of this package is not read: its
 tables are undeclared, so declare the projector under a new name (or drop
@@ -79,17 +80,19 @@ less the base at that width. The columns are the passage (the ordinal where
 a posting opens its key, else its gap past the previous passage less one),
 the term frequency less one, and the passage's token count.
 
-A TermMeta row fits one 4,096-byte page. A term whose postings fit one
-block holds that block inline with its frontier: the few (tf, least token
-count) pairs, at most eight, such that every posting has a tf at most some
-pair's and a token count at least its. A term of one row therefore owns
-exactly one row. A larger term is split: its blocks go to `name.blocks`, and
-its TermMeta holds fences in posting order, each the last key and passage
-of a run of blocks, how many blocks the run holds and their frontier. When
-the fences outgrow the page, the neighbors covering the fewest blocks merge,
-their frontiers bounded together. A fold that grows a term past one block
-moves it from inline to split in the same transaction; a merge, which
-writes a fresh generation, writes a term that one block holds inline.
+A term's TermMeta row holds its last block, the open one, with its
+frontier: the few (tf, least token count) pairs, at most eight, such that
+every posting has a tf at most some pair's and a token count at least its.
+It also says whether blocks closed before it. A term whose postings fit one
+block therefore owns exactly one row. A larger term's closed blocks go to
+`name.blocks`, and its `name.fences` row holds fences over them in posting
+order, each the last key and passage of a run of blocks, how many blocks the
+run holds and their frontier. A fences row fits one 4,096-byte page: when
+the fences outgrow it, the neighbors covering the fewest blocks merge,
+their frontiers bounded together. Only the open block grows, so a fold
+page rewrites a term's fences only when one of its blocks closes; a merge,
+which writes a fresh generation, writes a term that one block holds in its
+TermMeta alone.
 
 ### Mentions
 
@@ -126,8 +129,8 @@ the store's aggregate handle.
 
 `search.set_residency(mut db, s, r)` sets every table `declare` derived for
 `s` to `store.Residency` `r` (`Memory` or `Tiered`): `name.stats`,
-`name.terms`, `name.blocks` and `name.mentions`, each through
-`store.set_residency`. The source table and any other index on it keep
+`name.terms`, `name.fences`, `name.blocks` and `name.mentions`, each
+through `store.set_residency`. The source table and any other index on it keep
 their own residency, so a table that a query scans in full, such as a
 symbol table under a gram band, stays Memory while its postings go Tiered.
 Each change is its own schema commit; if one fails, calling again finishes
@@ -269,15 +272,17 @@ terms that differ. The corpus group is one row, so every insert, delete and chan
 a token count rewrites it, and the store's one writer serializes those
 writes. A projector step folds a page of changed rows into a generation,
 recording each row's mention and appending the page's postings to each
-term's inline block or open last block, reading and rewriting each term's
-TermMeta row once per page however many of the page's rows hold the term.
+term's open block, reading and rewriting each term's TermMeta row once per
+page however many of the page's rows hold the term, and its fences row only
+when a block closes.
 A merge writes the newest mention of each key into one generation, and its
 page's postings the same way.
 
 A query reads one group per distinct query term and scores the tail's rows.
-Then it reads each live generation's TermMeta row for each query term, and
-takes the generation's ceiling: per term the greatest contribution over its
-inline frontier or its fences' frontiers, raised by 2^-48 to cover the rounding between a frontier pair and
+Then it reads each live generation's TermMeta row, and the fences row of a
+term with closed blocks, for each query term, and takes the generation's
+ceiling: per term the greatest contribution over its open block's and its
+fences' frontiers, raised by 2^-48 to cover the rounding between a frontier pair and
 the pairs it dominates, summed in query order. It visits the generations by
 ceiling, highest first, so the `k`-th score rises early; once the heap is
 full, a generation whose ceiling is below the `k`-th score, and every one
@@ -328,7 +333,8 @@ Each query scores every row in the unprojected tail. Projector steps move those 
   the writing transaction or through a look, must equal the same
   brute-force ranking exactly. At each idle,
   `check_integrity` recomputes the index (O2): every generation's TermMeta
-  rows and blocks decode, within the page caps, fence counts and frontiers,
+  and fences rows and blocks decode, within the page caps, fence counts and
+  frontiers,
   to exactly its mentions' postings; each key's newest mention is its row's
   fresh analysis; the live postings are a fresh fold's, as many as
   `search.postings` counts for the rows; and the statistics'
@@ -342,7 +348,8 @@ Each query scores every row in the unprojected tail. Projector steps move those 
   (O3). Every look on the twin is also held to a fault budget: the frames
   its transaction loaded from packs (`store.tiered_faults`) are at most two
   per index row the query's own trace says it read (statistics totals,
-  TermMeta fetches, the blocks of each fence it scored, mention fetches)
+  TermMeta and fences fetches, the closed blocks of each fence it scored,
+  mention fetches)
   plus one root per derived table it touched, since the fixture's trees are
   at most three pages tall. The first history ends by giving every row 20
   passages of `red` and querying it Cold for its top 1, which scores one
@@ -351,10 +358,10 @@ Each query scores every row in the unprojected tail. Projector steps move those 
   replayed a merge and a generation, reopened its Tiered twin or loaded a
   Cold frame in a look.
 - `inline_split_crossings` folds 300 rows under 404-byte keys a page at a
-  time, so `red` and `shrink` grow inline, split, and coarsen past the
-  fences a TermMeta page holds, and each `soloI`, a term of one row, owns
-  exactly its TermMeta row. Deleting all but two `shrink` rows and merging
-  must leave `shrink` inline again. Each stage must pass `check_integrity`
+  time, so `red` and `shrink` grow one open block, close blocks, and
+  coarsen past the fences a fences page holds, and each `soloI`, a term of
+  one row, owns exactly its TermMeta row. Deleting all but two `shrink` rows
+  and merging must leave `shrink` one open block again. Each stage must pass `check_integrity`
   and equal brute-force BM25.
 - `packed_scores_rank_parity` projects 150 rows that carry their own
   analyses, with term frequencies 1 to 10^6, token counts 1 to 10^9, ties
