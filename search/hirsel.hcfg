@@ -1,7 +1,7 @@
 pkg_v1.Package(
     name: "hirsel.ai/search",
     version: "1.0.0",
-    min_hirsel: "0.4.5",
+    min_hirsel: "0.4.6",
     description: Some("BM25, fuzzy matching, and hybrid reranking over Store tables."),
     charge: ChargeV1,
     sources: [
