@@ -741,8 +741,10 @@ const POSTING_TAG: u8 = 2u8
 // generation whose rows are at most once the rows of the generations after
 // it. At rest each generation then holds more rows than every newer one
 // together, so G live generations hold at least 2^G - 1 folded rows: G is
-// at most floor(log2(R + 1)) for R rows, or one.
-const CADENCE: store.Cadence = store.Cadence(tail: 1, ratio: 1)
+// at most floor(log2(R + 1)) for R rows, or one. Writes faster than a step
+// stop at 8 live generations: there a due tail waits and a merge runs, so at
+// about 3.9 MiB per extra generation the extras hold at most 27.3 MiB.
+const CADENCE: store.Cadence = store.Cadence(tail: 1, ratio: 1, generations: 8)
 
 // Every commit of the fold is bounded at this many steps (STORE-SPEC §1.14
 // "Driving"); a page of `limits.rows` changes stays far below it.

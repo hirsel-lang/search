@@ -112,6 +112,13 @@ least `2^G - 1` folded rows: `G <= floor(log2(R + 1))` for `R` folded rows,
 or one. Store's maintenance enforces it; a step can leave a due merge
 pending until the next.
 
+Writes that outpace the projector cannot grow the count past 8
+(`generations: 8`): at 8 live generations a due tail stays in the tail,
+where readers read it, and the step merges the run closest to due instead
+(STORE-SPEC §1.14 "The cap"). At the 3.9 MiB T0 measured per extra
+generation, the 7 generations past the first hold at most 27.3 MiB
+(28,626,125 bytes), plus an open merge's output, which no reader reads.
+
 The runner's head steps the projector as `store.tend(mut db, limits)` quanta,
 and a program without a runner calls `tend` itself until `store.idle(debt)`
 (STORE-SPEC §1.14 "Driving", §11.12a). A present row writes
