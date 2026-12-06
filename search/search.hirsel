@@ -2306,10 +2306,26 @@ pub fn query_filtered[K, V](
     ordinal: scoped fn(K) -> u64,
     allows: scoped fn(K) -> bool,
 ) -> Result[List[Hit[K]], store.Error] {
+    let mut trace = no_trace()
+    query_traced_filtered(tx, s, text, k, params, filter, ordinal, allows, mut trace)
+}
+
+// `query_filtered`, counting the index rows it reads in `trace`.
+fn query_traced_filtered[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
+    text: String,
+    k: u64,
+    params: Bm25,
+    filter: Filter,
+    ordinal: scoped fn(K) -> u64,
+    allows: scoped fn(K) -> bool,
+    mut trace: Trace,
+) -> Result[List[Hit[K]], store.Error] {
     if k == 0 {
         return Ok(list.new())
     }
-    let Some(take scoring) = scoring_of(tx, s, text, params)? else {
+    let Some(take scoring) = scoring_of(tx, s, text, params, mut trace)? else {
         return Ok(list.new())
     }
     query_ranked(
@@ -2326,6 +2342,7 @@ pub fn query_filtered[K, V](
                 Ok(Excluded)
             }
         },
+        mut trace,
     )
 }
 
@@ -2343,7 +2360,8 @@ pub fn query_groups[K, V](
     if k == 0 {
         return Ok(list.new())
     }
-    let Some(take scoring) = scoring_of(tx, s, text, params)? else {
+    let mut trace = no_trace()
+    let Some(take scoring) = scoring_of(tx, s, text, params, mut trace)? else {
         return Ok(list.new())
     }
     query_ranked(
@@ -2356,7 +2374,24 @@ pub fn query_groups[K, V](
             0
         },
         qualify,
+        mut trace,
     )
+}
+
+// The index rows one query read, by the table `set_residency` makes Tiered:
+// statistics totals, TermMeta fetches (one per term per generation), the
+// posting blocks of the fences it scored, and mention fetches. The query
+// counts each where it asks for the row, so a fault budget can be set from
+// it rather than from the faults.
+type Trace {
+    stats: u64,
+    metas: u64,
+    blocks: u64,
+    mentions: u64
+}
+
+fn no_trace() -> Trace {
+    Trace(stats: 0, metas: 0, blocks: 0, mentions: 0)
 }
 
 // The corpus's passage count and mean passage length, None while it holds
@@ -2364,11 +2399,14 @@ pub fn query_groups[K, V](
 fn corpus_of(
     tx: store.Tx,
     stats: store.Aggregate[Term],
+    mut trace: Trace,
 ) -> Result[Option[(u64, f64)], store.Error] {
+    trace.stats += 1
     let tokens = store.totals(tx, stats, Corpus)?.sum
     if tokens == 0 {
         return Ok(None)
     }
+    trace.stats += 1
     let passages_held = store.totals(tx, stats, Passages(list.new()))?.sum
     if passages_held == 0 {
         return Error(MigrationFault)
@@ -2383,7 +2421,9 @@ fn document_frequency(
     tx: store.Tx,
     stats: store.Aggregate[Term],
     take term: String,
+    mut trace: Trace,
 ) -> Result[u64, store.Error] {
+    trace.stats += 1
     Ok(store.totals(tx, stats, Posting(term, list.new()))?.sum)
 }
 
@@ -2394,8 +2434,9 @@ fn scoring_of[K, V](
     s: Text[K, V],
     text: String,
     params: Bm25,
+    mut trace: Trace,
 ) -> Result[Option[Scoring], store.Error] {
-    let Some((documents, mean)) = corpus_of(tx, s.stats)? else {
+    let Some((documents, mean)) = corpus_of(tx, s.stats, mut trace)? else {
         return Ok(None)
     }
     let mut seen: std.set.Set[String] = std.set.new()
@@ -2404,7 +2445,7 @@ fn scoring_of[K, V](
         if !std.set.insert(mut seen, clone(term)) {
             continue
         }
-        let df = document_frequency(tx, s.stats, clone(term))?
+        let df = document_frequency(tx, s.stats, clone(term), mut trace)?
         if df != 0 {
             list.push(
                 mut terms,
@@ -2433,12 +2474,13 @@ pub fn query_rarest[K, V](
     if k == 0 {
         return Ok(list.new())
     }
-    let Some((documents, mean)) = corpus_of(tx, s.stats)? else {
+    let mut trace = no_trace()
+    let Some((documents, mean)) = corpus_of(tx, s.stats, mut trace)? else {
         return Ok(list.new())
     }
     let mut rarest: Option[(String, u64)] = None
     for take term in tokenize(s.analyzer, text) {
-        let df = document_frequency(tx, s.stats, clone(term))?
+        let df = document_frequency(tx, s.stats, clone(term), mut trace)?
         if df == 0 {
             return Ok(list.new())
         }
@@ -2465,6 +2507,7 @@ pub fn query_rarest[K, V](
             0
         },
         qualify,
+        mut trace,
     )
 }
 
@@ -2483,11 +2526,13 @@ fn generation_terms[K, V](
     s: Text[K, V],
     scoring: Scoring,
     g: u32,
+    mut trace: Trace,
 ) -> Result[(Option[f64], List[Option[TermMeta]]), store.Error] {
     let mut metas: List[Option[TermMeta]] = list.with_capacity(list.len(scoring.terms))
     let mut sum: f64 = 0.0
     let mut held = false
     for weighted in scoring.terms {
+        trace.metas += 1
         let found = store.fetch(tx, s.derived.meta, (g, clone(weighted.term)))?
         if let Some(meta) = view found {
             let most = match meta {
@@ -2535,6 +2580,7 @@ fn query_ranked[K, V](
     filter: Filter,
     ordinal: scoped fn(K) -> u64,
     qualify: scoped fn(K, u64) -> Result[Membership, store.Error],
+    mut trace: Trace,
 ) -> Result[List[Hit[K]], store.Error] {
     let mut best: List[RankedHit[K]] = list.new()
     let mut tail: std.set.Set[Bytes] = std.set.new()
@@ -2570,7 +2616,7 @@ fn query_ranked[K, V](
     let mut order: List[(f64, u64)] = list.with_capacity(list.len(generations))
     let mut metas: List[List[Option[TermMeta]]] = list.with_capacity(list.len(generations))
     for at in 0u64 .. list.len(generations) {
-        let (ceiling, take found) = generation_terms(tx, s, scoring, generations[at].id)?
+        let (ceiling, take found) = generation_terms(tx, s, scoring, generations[at].id, mut trace)?
         if let Some(bound) = ceiling {
             list.push(mut order, (bound, at))
         }
@@ -2595,6 +2641,7 @@ fn query_ranked[K, V](
             filter,
             ordinal,
             qualify,
+            mut trace,
         )?
     }
     Ok(ranked_hits(take best))

@@ -57,6 +57,50 @@ pub fn check_merge_page[K, V](mut db: store.Db, s: Text[K, V]) -> Result[(), sto
     Ok(())
 }
 
+/// The index rows a `query` read (README O3's fault budget): statistics
+/// totals, TermMeta fetches, the posting blocks of the fences it scored and
+/// mention fetches, each counted where the query asks for the row.
+pub type QueryReads {
+    stats: u64,
+    metas: u64,
+    blocks: u64,
+    mentions: u64
+}
+
+// `query`, and the index rows it read.
+pub fn query_reads[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
+    text: String,
+    k: u64,
+    params: Bm25,
+    allows: scoped fn(K) -> bool,
+) -> Result[(List[Hit[K]], QueryReads), store.Error] {
+    let mut trace = no_trace()
+    let hits = query_traced_filtered(
+        tx,
+        s,
+        text,
+        k,
+        params,
+        Every,
+        scoped fn(_key: K) -> u64 {
+            0
+        },
+        allows,
+        mut trace,
+    )?
+    Ok((
+        take hits,
+        QueryReads(
+            stats: trace.stats,
+            metas: trace.metas,
+            blocks: trace.blocks,
+            mentions: trace.mentions,
+        ),
+    ))
+}
+
 // The live generations' ids, oldest first.
 pub fn generation_ids[K, V](tx: store.Tx, s: Text[K, V]) -> Result[List[u32], store.Error] {
     let mut ids: List[u32] = list.new()

@@ -196,6 +196,14 @@ fn posting_contribution(scoring: Scoring, weight: f64, c: Cursor) -> f64 {
     )
 }
 
+// Counts the blocks rows a cursor's fence holds before it is read: none for
+// an inline term, whose one block is its TermMeta.
+fn trace_fence(mut trace: Trace, c: Cursor) {
+    if !c.loaded && !c.inline {
+        trace.blocks += c.fences[c.at].blocks
+    }
+}
+
 // Reads the cursor's fence if it is not read, and sets `stop` to its first
 // posting past the window's end.
 fn ready_cursor[K, V](
@@ -379,11 +387,13 @@ fn masked[K, V](
     at: u64,
     tail: std.set.Set[Bytes],
     raw: Bytes,
+    mut trace: Trace,
 ) -> Result[bool, store.Error] {
     if std.set.contains(tail, raw) {
         return Ok(true)
     }
     for newer in at + 1 .. list.len(generations) {
+        trace.mentions += 1
         if let Some(_) = store.fetch(tx, s.derived.mentions, (generations[newer].id, clone(raw)))? {
             return Ok(true)
         }
@@ -419,6 +429,7 @@ fn block_max_generation[K, V](
     filter: Filter,
     ordinal: scoped fn(K) -> u64,
     qualify: scoped fn(K, u64) -> Result[Membership, store.Error],
+    mut trace: Trace,
 ) -> Result[(), store.Error] {
     let g = generations[at].id
     let terms = list.len(scoring.terms)
@@ -535,6 +546,7 @@ fn block_max_generation[K, V](
         }
         for i in 0u64 .. terms {
             if lead[i] {
+                trace_fence(mut trace, cursors[i])
                 ready_cursor(
                     tx,
                     s,
@@ -592,6 +604,7 @@ fn block_max_generation[K, V](
                 for i in 0u64 .. terms {
                     if inside[i] && !lead[i] {
                         if !ready[i] {
+                            trace_fence(mut trace, cursors[i])
                             ready_cursor(
                                 tx,
                                 s,
@@ -622,7 +635,7 @@ fn block_max_generation[K, V](
                     if mask_answer != None && mask_key == key {
                         hidden = option.unwrap(mask_answer)
                     } else {
-                        hidden = masked(tx, s, generations, at, tail, key)?
+                        hidden = masked(tx, s, generations, at, tail, key, mut trace)?
                         mask_key = clone(key)
                         mask_answer = Some(hidden)
                     }

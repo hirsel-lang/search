@@ -336,12 +336,20 @@ Each query scores every row in the unprojected tail. Projector steps move those 
   generations must also meet the cadence's bound. Each history also drives
   a disk twin through the same writes, projector steps, replays and
   rebuilds; after its first publish `search.set_residency` makes the twin's
-  derived tables Tiered, and every few rounds the twin closes and reopens,
-  so its pages are read Cold from its packs. Every query on the twin must
-  equal the in-memory store's hits, keys, passages and score bits (O3). The
-  law fails if no history published, merged, rebuilt, tied two passages of
-  a row, reached idle, replayed a merge and a generation, or reopened its
-  Tiered twin.
+  derived tables Tiered, and every few rounds the twin cuts, closes and
+  reopens, so its pages are read Cold from its packs. Every query on the
+  twin must equal the in-memory store's hits, keys, passages and score bits
+  (O3). Every look on the twin is also held to a fault budget: the frames
+  its transaction loaded from packs (`store.tiered_faults`) are at most two
+  per index row the query's own trace says it read (statistics totals,
+  TermMeta fetches, the blocks of each fence it scored, mention fetches)
+  plus one root per derived table it touched, since the fixture's trees are
+  at most three pages tall. The first history ends by giving every row 20
+  passages of `red` and querying it Cold for its top 1, which scores one
+  fence of a term that spans dozens of blocks. The law fails if no history
+  published, merged, rebuilt, tied two passages of a row, reached idle,
+  replayed a merge and a generation, reopened its Tiered twin or loaded a
+  Cold frame in a look.
 - `inline_split_crossings` folds 300 rows under 404-byte keys a page at a
   time, so `red` and `shrink` grow inline, split, and coarsen past the
   fences a TermMeta page holds, and each `soloI`, a term of one row, owns

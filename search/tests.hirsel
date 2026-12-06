@@ -930,7 +930,8 @@ type Diff {
     idle: u64,
     merge_replays: u64,
     replays: u64,
-    tiered_reopens: u64
+    tiered_reopens: u64,
+    cold_looks: u64
 }
 
 // Tends the store up to `rounds` quanta with pages of 1 to 300 rows, so
@@ -1110,6 +1111,75 @@ fn diff_look(db: store.Db, text: search.Text[u64, Doc], q: String, k: u64, m: u6
     }
 }
 
+// A look on the twin, held to O3's fault budget: the frames its Tx loaded
+// from packs (`store.tiered_faults`) are at most what the query's own reads
+// can reach. Each index row it read (`search.query_reads`: the stats rows
+// for Corpus, Passages and one Posting per term, one TermMeta per term and
+// generation, each block of each fence it scored, each mention it fetched)
+// lies on one root-to-leaf path. The fixture's derived tables are at most
+// three pages tall (a few hundred leaves under 4 KiB branches of short
+// keys), so a row adds at most its leaf and one branch below a root that
+// each table it touches loads once. The twin's filter is pure, so it
+// fetches nothing to qualify a row.
+fn tiered_look(
+    db: store.Db,
+    text: search.Text[u64, Doc],
+    q: String,
+    k: u64,
+    m: u64,
+    mut tally: Diff,
+) -> Found waits {
+    let read_handle = result.unwrap(store.reader(db))
+    let looked = result
+        .unwrap(store.look(
+        read_handle,
+        store.snapshot(db),
+        Some(DIFF_STEPS),
+        (store.copy_env(text), store.copy_env(q), k, m),
+        fn(
+            tx,
+            input,
+        ) -> (Result[(List[search.Hit[u64]], search.QueryReads), store.Error], Option[u64]) {
+            let ranked = search.query_reads(
+                tx,
+                input.0,
+                input.1,
+                input.2,
+                search.defaults(),
+                scoped fn(id: u64) -> bool {
+                    admits(input.3, id)
+                },
+            )
+            (ranked, store.tiered_faults(tx))
+        },
+    ))
+    let Seen(take seen) = take looked else {
+        fail("search O3: the look did not run")
+    }
+    let (take ranked, counted) = clone(seen.value)
+    let Some(faults) = counted else {
+        fail("search O3: a look's Tx counts its Cold faults")
+    }
+    let (take hits, reads) = match take ranked {
+        Ok(take done) => take done,
+        Error(take problem) => return Error(take problem),
+    }
+    let mut tables = 0u64
+    for rows in [reads.stats, reads.metas, reads.blocks, reads.mentions] {
+        if rows != 0 {
+            tables += 1
+        }
+    }
+    let rows = reads.stats + reads.metas + reads.blocks + reads.mentions
+    if faults > 2 * rows + tables {
+        fail("search O3: a Tiered look loaded more frames than its own reads reach")
+    }
+    if faults != 0 {
+        tally.cold_looks += 1
+    }
+    Ok(take hits)
+}
+
 fn admitted(take ranking: List[(u64, u64, f64)], m: u64) -> List[(u64, u64, f64)] {
     let mut kept: List[(u64, u64, f64)] = list.new()
     for (key, passage, score) in ranking {
@@ -1195,6 +1265,7 @@ fn new_diff() -> Diff {
         merge_replays: 0,
         replays: 0,
         tiered_reopens: 0,
+        cold_looks: 0,
     )
 }
 
@@ -1222,10 +1293,14 @@ fn open_twin(d: Dir, tasks: Tasks, clock: Clock, random: Random, mut name: Strin
     Twin(db: take db, docs: docs, text: take text, directory: directory, options: options)
 }
 
-// Closes the twin and opens its directory again, so every Tiered page and
-// block it reads next comes Cold from its packs.
+// Cuts the twin, closes it and opens its directory again, so every Tiered
+// page and block it reads next comes Cold from its packs: without the cut,
+// open would replay the journal into the Tiered tables and leave their
+// pages in the cache.
 fn reopen_twin(tasks: Tasks, clock: Clock, random: Random, take twin: Twin) -> Twin waits {
-    let Twin(db: take db, directory: directory, options: options, ..) = take twin
+    let Twin(db: take closing, directory: directory, options: options, ..) = take twin
+    let mut db = take closing
+    let _ = result.unwrap(store.checkpoint(mut db))
     result.unwrap(store.close(take db))
     let mut reopened = result.unwrap(store.open(tasks, directory, clock, random, options))
     let (
@@ -1257,20 +1332,68 @@ fn same_hits(memory: Found, twin: Found) {
     }
 }
 
+// Gives every row 20 passages of "red", so the term spans dozens of blocks
+// and fences, and tends both twins to idle: a top-1 "red" query then scores
+// one fence where a cursor that loads the whole term faults every block.
+fn deepen(
+    mut db: store.Db,
+    docs: Docs,
+    text: search.Text[u64, Doc],
+    mut twin: Twin,
+    mut model: List[Option[String]],
+    mut state: u64,
+    mut tally: Diff,
+) waits {
+    let mut steps: List[Step] = list.new()
+    for key in 0u64 .. KEYS {
+        let mut body = string.from("red")
+        for _ in 0u64 .. 19 {
+            string.push(mut body, "\nred")
+        }
+        model[key] = Some(clone(body))
+        list.push(mut steps, Put(key, take body))
+    }
+    let twin_steps: List[Step] = clone(steps)
+    let _ = diff_run(mut db, docs, text, take steps, string.from("red"), 0, 0)
+    let _ = diff_run(mut twin.db, twin.docs, twin.text, take twin_steps, string.from("red"), 0, 0)
+    let mut idle = false
+    for _ in 0u64 .. 40 {
+        if step_body(mut db, text, mut twin, mut state, 1000, mut tally) {
+            idle = true
+            break
+        }
+    }
+    if !idle {
+        fail("search differential: the deep rows never reached idle")
+    }
+    let limits = store.Limits(rows: 300, byte_limit: 1048576, postings: 4096)
+    for _ in 0u64 .. 2000 {
+        let Ok(debt) = store.tend(mut twin.db, limits) else {
+            fail("search differential: a disk twin's tend quantum failed")
+        }
+        if store.idle(debt) {
+            return
+        }
+    }
+    fail("search differential: the deep rows never reached idle on the disk twin")
+}
+
 // One seeded history over KEYS rows: a bulk load, then rounds that write a
 // batch of puts and deletes, step the projector a few pages or to idle,
 // sometimes request a rebuild of its generations, and query inside the
 // writing transaction or through a look after it, with or without a filter.
 // A disk twin takes every write, step, replay and rebuild. Once the Memory
 // twin first publishes, `search.set_residency` makes the twin's derived
-// tables Tiered; every few rounds after that the twin closes and reopens,
-// and a look on both twins follows at once (O3).
+// tables Tiered; every few rounds after that the twin cuts, closes and
+// reopens, and a look on both twins follows at once (O3). A `deep` history
+// ends by deepening "red" and querying it Cold for its top 1.
 fn diff_history(
     d: Dir,
     tasks: Tasks,
     clock: Clock,
     random: Random,
     seed: u64,
+    deep: bool,
     mut tally: Diff,
 ) waits {
     let (take opened, docs, text) = open_docs(clock, random, stop_the())
@@ -1344,7 +1467,7 @@ fn diff_history(
             diff_run(mut twin.db, twin.docs, twin.text, take twin_steps, q, k, m)
         } else {
             let _ = diff_run(mut twin.db, twin.docs, twin.text, take twin_steps, q, 0, 0)
-            diff_look(twin.db, twin.text, q, k, m)
+            tiered_look(twin.db, twin.text, q, k, m, mut tally)
         }
         same_hits(found, twin_found)
         let ranking = admitted(model_ranking(model, q), m)
@@ -1406,10 +1529,19 @@ fn diff_history(
                 let probe_q = draw_query(mut probe)
                 same_hits(
                     diff_look(db, text, probe_q, 129, 0),
-                    diff_look(twin.db, twin.text, probe_q, 129, 0),
+                    tiered_look(twin.db, twin.text, probe_q, 129, 0, mut tally),
                 )
             }
         }
+    }
+    if deep && tiered {
+        deepen(mut db, docs, text, mut twin, mut model, mut state, mut tally)
+        let reopened = reopen_twin(tasks, clock, random, take twin)
+        twin = take reopened
+        same_hits(
+            diff_look(db, text, string.from("red"), 1, 0),
+            tiered_look(twin.db, twin.text, string.from("red"), 1, 0, mut tally),
+        )
     }
     result.unwrap(store.close(take db))
     let Twin(db: take twin_db, ..) = take twin
@@ -1435,6 +1567,11 @@ fn diff_history(
 /// makes the Tiered twin rank differently from the Memory twin after
 /// `search.set_residency`, its cuts and a reopen.
 /// oracle (O3): the Memory twin's hits, keys, passages and score bits.
+/// O3 faults: a cursor that loads more of a posting list than it scores, or
+/// a read past its key, makes a Cold look load more frames than its own
+/// reads reach (`tiered_look`).
+/// oracle (O3 faults): the query's own trace of the index rows it read and
+/// the fixture's tree height; never the counter.
 @test
 fn block_max_differential(
     d: Dir,
@@ -1444,7 +1581,7 @@ fn block_max_differential(
 ) -> Result[(), ()] waits {
     let mut tally = new_diff()
     for seed in 0u64 .. 3 {
-        diff_history(d, tasks, clock, random, seed * 104729 + 17, mut tally)
+        diff_history(d, tasks, clock, random, seed * 104729 + 17, seed == 0, mut tally)
     }
     if tally.published < 6
         || tally.merged == 0
@@ -1458,9 +1595,10 @@ fn block_max_differential(
         || tally.idle == 0
         || tally.merge_replays == 0
         || tally.replays == 0
-        || tally.tiered_reopens == 0 {
+        || tally.tiered_reopens == 0
+        || tally.cold_looks == 0 {
         fail(
-            "search differential: a history never published, merged, rebuilt, queried without a base, queried its own writes, held a deep term, tied at k, filtered, tied two passages of a row, reached idle, replayed a merge and a generation or reopened a Tiered twin",
+            "search differential: a history never published, merged, rebuilt, queried without a base, queried its own writes, held a deep term, tied at k, filtered, tied two passages of a row, reached idle, replayed a merge and a generation, reopened a Tiered twin or faulted a Cold page",
         )
     }
     Ok(())

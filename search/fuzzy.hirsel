@@ -224,7 +224,8 @@ pub fn query_fuzzy[K, V](
     if k == 0 {
         return Ok(take hits)
     }
-    let Some((documents, mean)) = corpus_of(tx, s.stats) ?=> |e| Store(e) else {
+    let mut trace = no_trace()
+    let Some((documents, mean)) = corpus_of(tx, s.stats, mut trace) ?=> |e| Store(e) else {
         return Ok(take hits)
     }
     let mut indices: Map[String, u64] = map.new()
@@ -279,6 +280,7 @@ pub fn query_fuzzy[K, V](
                     Ok(Excluded)
                 }
             },
+            mut trace,
         )
             ?=> |e| Store(e)
         let tier: f64 = float.from_int(max_edits - distance)
