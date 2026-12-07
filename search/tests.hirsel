@@ -2129,8 +2129,8 @@ fn fold_batch(
     if let Committed(_) = wrote {} else {
         fail("search law: a batch did not commit")
     }
-    // Within a projector a due tail goes before any merge (STORE-SPEC §1.14,
-    // TEND-9), so the quanta up to the pass's publish open no merge.
+    // Below the generation cap, a due tail folds before another merge
+    // quantum (STORE-SPEC §1.14, TEND-9).
     loop {
         let Ok(
             debt,
@@ -2171,7 +2171,9 @@ fn ceiling_skips_generations(clock: Clock, random: Random) -> Result[(), ()] wai
     let (take opened, docs, text) = open_analyzed(clock, random)
     let mut db = take opened
     let mut rows: List[Analyzed] = list.new()
-    for batch in 0u64 .. 16 {
+    // Leave the last of the eight live generations for the high scorers.
+    let low_generations = 7u64
+    for batch in 0u64 .. low_generations {
         // 200 rows, past BLOCK_UNITS, so the term splits into blocks.
         let mut low: List[Analyzed] = list.new()
         for i in 0u64 .. 200 {
@@ -2186,12 +2188,14 @@ fn ceiling_skips_generations(clock: Clock, random: Random) -> Result[(), ()] wai
         fold_batch(mut db, docs, batch * 200, low)
     }
     let mut high: List[Analyzed] = list.new()
-    for i in 0u64 .. 8 {
+    // Also fill a closed posting block in the winning generation; a short
+    // generation would serve all its postings from the open block in TermMeta.
+    for i in 0u64 .. 200 {
         let row = one_term(string.from("zeta"), 40 + i % 3, 12 + i)
         list.push(mut rows, clone(row))
         list.push(mut high, take row)
     }
-    fold_batch(mut db, docs, 16 * 200, high)
+    fold_batch(mut db, docs, low_generations * 200, high)
     let mut query: List[String] = list.new()
     list.push(mut query, string.from("zeta"))
     let ranking = analyzed_ranking(rows, query)
@@ -2218,13 +2222,17 @@ fn ceiling_skips_generations(clock: Clock, random: Random) -> Result[(), ()] wai
         fail("search ceilings: the query did not commit")
     }
     let (hits, ids) = view done.value
-    if list.len(ids) != 17 {
-        fail("search ceilings: the law needs seventeen live generations")
+    if list.len(ids) != low_generations + 1 {
+        fail("search ceilings: the law needs eight live generations")
     }
     if !exact(hits, ranking, 5) {
         fail("search ceilings: the top five differ from brute-force BM25")
     }
-    for at in 0u64 .. 16 {
+    let (_, high_blocks) = search.block_reads(text, done.reads, ids[low_generations])
+    if high_blocks == 0 {
+        fail("search ceilings: the winning generation did not read its posting block")
+    }
+    for at in 0u64 .. low_generations {
         let (_, blocks) = search.block_reads(text, done.reads, ids[at])
         if blocks != 0 {
             fail("search ceilings: a generation below the floor read its posting blocks")

@@ -381,10 +381,10 @@ Each query scores every row in the unprojected tail. Projector steps move those 
   and an unsorted, repeated stop list. Over an index with an 8-byte bound,
   `query` and `query_rarest` must equal brute-force BM25 over the analyses
   without the dropped terms, including queries that name a dropped term.
-- `ceiling_skips_generations` folds sixteen low-scoring generations of
-  split terms and then one high-scoring generation, and requires the top
-  five to equal brute-force BM25 with no block read in the sixteen low
-  generations.
+- `ceiling_skips_generations` fills the eight-generation cap with seven
+  low-scoring generations of split terms and one high-scoring generation.
+  The top five must equal brute-force BM25, with no block reads in the
+  low-scoring generations.
 - `sparse_filter_ranks_filtered_rows` filters 2,048 projected rows and four
   tail rows to 0.5% of their keys, requires the hits to equal brute-force
   BM25 over the filter's rows, and reads each block at most once.

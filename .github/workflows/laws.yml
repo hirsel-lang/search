@@ -9,15 +9,12 @@ permissions:
   contents: read
 
 jobs:
-  released-toolchain:
-    uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@main
-    with:
-      package-paths: |-
-        hybrid
-        search
-      package-allow: '{"search":"Dir,Clock,Random"}'
+  toolchain:
+    # Keep the same Store revision in qualification and publication.
+    uses: hirsel-lang/registry/.github/workflows/toolchain.yml@c6d04911ed7c6ddfcfea62773e2fc851a268a75f
 
   laws:
+    needs: toolchain
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -26,7 +23,24 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@c0d19bc1976d1e777f43f163c7fe201866ac9b8c # v0.4.4-pre
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: hirsel-toolchain
+          path: ${{ runner.temp }}
+      - name: Install the pinned toolchain
+        run: |
+          mkdir "$RUNNER_TEMP/hirsel"
+          tar --zstd -xf "$RUNNER_TEMP/hirsel.tar.zst" -C "$RUNNER_TEMP/hirsel"
+          printf '%s\n' "$RUNNER_TEMP/hirsel" >> "$GITHUB_PATH"
+      - name: Add each package with the pinned toolchain
+        run: |
+          source="github:$GITHUB_REPOSITORY"
+          scratch=$(mktemp -d "$RUNNER_TEMP/hirsel-consumer.XXXXXXXX")
+          cd "$scratch"
+          hirsel new consumer
+          cd consumer
+          hirsel add "$source/hybrid@$GITHUB_SHA" </dev/null
+          hirsel add "$source/search@$GITHUB_SHA" --allow Dir,Clock,Random </dev/null
       - name: Fetch locked dependencies
         run: hirsel fetch . --locked
       - name: Check packages and run laws
