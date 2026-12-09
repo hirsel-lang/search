@@ -43,7 +43,8 @@ passage before it) and makes each one a passage; ordinals may leave gaps,
 such as a line number or a section id. `search.counted(spans, terms)` builds
 the analysis of a row its caller counted itself, and answers `None` for an
 analysis no tokenizer could produce. `search.Term` is opaque, so these are
-the only ways to make `Terms`. `search.postings(terms)` counts the postings
+the only ways to make `Terms`, with `search.fields` below.
+`search.postings(terms)` counts the postings
 a row's analysis writes, one per distinct term per passage that holds it.
 
 `terms` must analyze rows with the analyzer that `declare` receives, because
@@ -51,6 +52,20 @@ a row's analysis writes, one per distinct term per passage that holds it.
 `search.positional` analyzer keeps positions for `Phrase` clauses, and its
 `terms` must use that analyzer with `analyze` or `passages`, because a row
 without positions fails its fold.
+
+### Field boosts
+
+`search.fields(analyzer, texts)` takes `(ordinal, text, boost)` triples,
+joined into passages as `passages` joins texts, and counts each token of a
+text `boost` times, in its term's frequency and in its passage's length.
+BM25 over the result is simple BM25F (Robertson, Zaragoza and Taylor, 2004)
+with one `k1` and `b` across fields, as Lucene's `CombinedFieldQuery`
+scores: a title with boost 3 and a body with boost 1 make `red` in the
+title worth three in the body, and the title's length three times its
+tokens. Boosts are whole numbers, so the index keeps its integer
+statistics. `fields` answers `None` for a zero boost, a frequency or length
+past `u64`, or a `positional` analyzer, since a boosted token has no single
+position.
 
 `declare` puts these records on the table:
 
@@ -327,31 +342,37 @@ scores. Pass the lexical weight first and the vector weight second.
 
 ## Snippets
 
-`search.snippet(analyzer, query_text, document_text, max_chars)` returns a
-plain-text excerpt of a hit's document that shows why it matched. `query` and
+`search.snippet(analyzer, terms, document_text, max_chars)` returns a
+`search.Snippet` of a hit's document that shows why it matched. `query` and
 `Hit` carry no snippet: fetch the row and call `snippet` with the analyzer
-the index uses, so the stop words and case folding match.
+the index uses, so the stop words, case folding and filters match.
+`terms` are analyzed query terms with positive weights, normally
+`search.snippet_terms(tx, s, query_text)`: each distinct term the query
+analyzes to, weighted by its inverse document frequency over the index, as
+BM25 weighs it. Compute them once per query and reuse them for every hit;
+`snippet` itself reads no store, so a hit's snippet costs no round trip.
 
-The analyzer tokenizes both texts once. A document word counts when its
-folded form is a query term that is not a stop word. Among windows that begin
-and end on counted words and span at most `max_chars` Unicode scalars, from
-the first word's first scalar to the last word's last, `snippet` picks the
-one that covers the most distinct query terms. Ties go to the earliest
-window. It slides one window over the counted words, so it is linear in the
-document's length. With no counted word, the window starts at the
-document's first word.
+The analyzer tokenizes the document once. A document word counts when it
+analyzes to one of `terms`. Among windows that begin and end on counted
+words and span at most `max_chars` Unicode scalars, from the first word's
+first scalar to the last word's last, `snippet` picks the one whose
+distinct terms weigh the most, so one rare term beats two common ones that
+together weigh less. Weights are summed in the order of `terms` for every
+window, so windows over the same terms tie exactly, and ties go to the
+earliest window. With no counted word, the window starts at the document's
+first word.
 
-The snippet runs from the window's first word through the last document word,
-stop words included, that ends within `max_chars` scalars of the window's
-start. It begins and ends on word boundaries, never inside a word or a UTF-8
-sequence, and leading or trailing punctuation outside those words is dropped.
-`…` goes before it when a word precedes it and after it when a word follows
-it. The ellipses do not count toward `max_chars`. A document with no words
-gives the empty string. If the first word alone is longer than `max_chars`,
-the snippet is `…`.
-
-The result is plain text: the document's own characters and `…`, with no
-markup and no offsets.
+The excerpt runs from the window's first word through the last document
+word, stop words included, that ends within `max_chars` scalars of the
+window's start. It begins and ends on word boundaries, never inside a word
+or a UTF-8 sequence, and leading or trailing punctuation outside those words
+is dropped. `Snippet.text` is the excerpt with `…` before it when a word
+precedes it and after it when a word follows it; the ellipses do not count
+toward `max_chars`. `start` and `end` are the excerpt's byte range in the
+document, and `spans` the byte range of each counted word inside it, in
+order, for a caller to highlight. A document with no words gives empty text
+and no spans. If the first word alone is longer than `max_chars`, the text
+is `…` and the range is empty.
 
 ## Cost
 
@@ -431,8 +452,17 @@ Each query scores every row in the unprojected tail. Projector steps move those 
   prefix's own term, multibyte and case-folded completions, a term just past
   the range, a deleted term and a stop word as the last word. The expansion
   budget must refuse at one fewer than the completions and at 1,025.
+- `bm25f_field_boosts_rank_as_hand_counted_analyses` indexes articles with a
+  title boosted 3 over a body and requires `query` to rank as brute-force
+  BM25 over the same rows counted by hand, score bits included. `fields`
+  must refuse a zero boost, an overflowing length and a positional analyzer.
+- `snippet_weighs_terms_by_inverse_frequency` checks `snippet_terms`'
+  weights against inverse document frequencies computed by hand over the
+  fixture, then that a later rare term beats an earlier common one, that two
+  common terms beat one rarer one, and the hand-counted byte range and spans
+  across a two-byte scalar.
 - `snippet_best_window`, `snippet_multibyte`, `snippet_no_match` and
-  `snippet_stop_words` check hand-counted snippets: a later window with more
+  `snippet_stop_words` check hand-counted snippets with equal weights: a later window with more
   distinct terms beats an earlier match, scalars rather than bytes bound the
   window across Greek and emoji, an unmatched document gives its head with
   `…`, and stop words never count toward the window.

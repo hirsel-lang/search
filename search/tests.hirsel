@@ -1788,8 +1788,6 @@ fn search_merge_page(clock: Clock, random: Random) -> Result[(), store.Error] wa
     store.close(take db)
 }
 
-// Expected snippets below are counted by hand in scalars from the first
-// word of the window to the end of its last word.
 /// bug: a Porter2 step, condition or exception disagrees with Snowball's
 /// English stemmer on its own vocabulary.
 @test
@@ -1806,6 +1804,8 @@ fn ascii_fold_matches_lucene_foldings() -> Result[(), ()] {
     Ok(())
 }
 
+// Expected snippets below are counted by hand in scalars from the first
+// word of the window to the end of its last word.
 fn expect_snippet(
     stop_words: List[String],
     q: String,
@@ -1813,9 +1813,67 @@ fn expect_snippet(
     max_chars: u64,
     expected: String,
 ) {
-    if search.snippet(search.tokenizer(stop_words), q, body, max_chars) != expected {
+    let analyzer = search.tokenizer(stop_words)
+    let mut terms: List[(String, f64)] = list.new()
+    for take term in search.tokenize(analyzer, q) {
+        list.push(mut terms, (take term, 1.0))
+    }
+    if search.snippet(analyzer, terms, body, max_chars).text != expected {
         fail("snippet differs from the hand-counted window")
     }
+}
+
+/// bug: the window counts query terms instead of weighing them by inverse
+/// document frequency, its weights are not the index's, or its spans miss
+/// a counted word, include an uncounted one or are not byte offsets.
+/// Over the fixture's six rows, red and blue each lie in four and green in
+/// three, so green weighs ln 2 and red and blue ln(1 + 2.5/4.5) each.
+@test
+fn snippet_weighs_terms_by_inverse_frequency(clock: Clock, random: Random) -> Result[(), ()] waits {
+    let (take opened, docs, text) = open_docs(clock, random, stop_the())
+    let mut db = take opened
+    load_fixture(mut db, docs)
+    let read = result.unwrap(store.reader(db))
+    let looked = result
+        .unwrap(store.look(
+        read,
+        store.snapshot(db),
+        None,
+        store.copy_env(text),
+        fn(tx, s) -> Result[List[(String, f64)], store.Error] {
+            search.snippet_terms(tx, s, "Red the green red GREEN zebra")
+        },
+    ))
+    let Seen(take found) = take looked else {
+        fail("snippet law: the look did not run")
+    }
+    let terms = result.unwrap(clone(found.value))
+    let common = float.log1p(2.5 / 4.5)
+    let rare = float.log1p(1.0)
+    let unseen = float.log1p(6.5 / 0.5)
+    assert(list.len(terms) == 3)
+    assert(terms[0].0 == "red" && float.le(float.abs(terms[0].1 - common), 0.000000000001))
+    assert(terms[1].0 == "green" && float.le(float.abs(terms[1].1 - rare), 0.000000000001))
+    assert(terms[2].0 == "zebra" && float.le(float.abs(terms[2].1 - unseen), 0.000000000001))
+    let analyzer = search.tokenizer(stop_the())
+    // red 0..3 alone weighs less than green 14..19, which counting would
+    // tie and give to the earlier window.
+    let one = search.snippet(analyzer, terms, "red one two x green end", 5)
+    assert(one.text == "…green…" && one.start == 14 && one.end == 19)
+    assert(list.len(one.spans) == 1 && one.spans[0] == (14u64, 19u64))
+    // red and blue 23..31 together outweigh green 0..5 alone.
+    let mut both: List[(String, f64)] = list.new()
+    list.push(mut both, (string.from("green"), rare))
+    list.push(mut both, (string.from("red"), common))
+    list.push(mut both, (string.from("blue"), common))
+    let two = search.snippet(analyzer, both, "green one two three four Red  blüe blue", 15)
+    assert(two.text == "…Red  blüe blue" && two.start == 25 && two.end == 40)
+    assert(
+        list.len(two.spans) == 2
+            && two.spans[0] == (25u64, 28u64)
+            && two.spans[1] == (36u64, 40u64),
+    )
+    Ok(())
 }
 
 @test
@@ -2855,6 +2913,141 @@ fn fuzzy_exact_beats_higher_bm25_one_edit(clock: Clock, random: Random) -> Resul
     assert(float.gt(hits[1].score, hits[2].score))
     let top = result.unwrap(fuzzy_look(db, text, "red", 1, 1, 0, 2))
     assert(top[0].key == 2)
+    Ok(())
+}
+
+type Article: codec + send {
+    title: String,
+    body: String
+}
+
+fn boosted(title: String, body: String) -> List[(u64, String, u64)] {
+    let mut fields: List[(u64, String, u64)] = list.new()
+    list.push(mut fields, (0u64, string.from(title), 3u64))
+    list.push(mut fields, (0u64, string.from(body), 1u64))
+    take fields
+}
+
+fn article_terms(_id: u64, row: Article) -> Result[search.Terms, Capacity] {
+    let Some(
+        take parts,
+    ) = search.fields(search.tokenizer(list.new()), boosted(row.title, row.body)) else {
+        fail("bm25f law: an article does not analyze")
+    }
+    Ok(take parts)
+}
+
+fn hand_row(length: u64, terms: List[(String, u64)]) -> Analyzed {
+    let mut held: List[(String, u64)] = list.new()
+    for (term, tf) in terms {
+        list.push(mut held, (string.from(term), tf))
+    }
+    Analyzed(length: length, terms: take held)
+}
+
+/// bug: a field's boost is missing from its terms' frequencies or from the
+/// passage length, two fields' frequencies of one term are not summed, or a
+/// zero boost, an overflowing sum or a positional analyzer is accepted.
+/// The oracle is BM25 over analyses counted by hand with title boost 3.
+@test
+fn bm25f_field_boosts_rank_as_hand_counted_analyses(
+    clock: Clock,
+    random: Random,
+) -> Result[(), ()] waits {
+    let mut db = result
+        .unwrap(store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 1074790400u64, store.default_settings()),
+    ))
+    let mut d = result.unwrap(store.declare(db, Migrate))
+    let row_codec: std.codec.Codec[Article] = std.codec.of()
+    let mut decl = result
+        .unwrap(store.declare_table(mut d, "articles", std.codec.key_u64(), row_codec))
+    let text = result
+        .unwrap(search.declare(
+        mut d,
+        mut decl,
+        "article",
+        search.tokenizer(list.new()),
+        code.describe(article_terms),
+    ))
+    let articles = result.unwrap(store.finish(mut d, take decl))
+    let _ = result.unwrap(store.seal(mut db, take d))
+    let loaded = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        articles,
+        fn(mut tx, t) -> Result[(), store.Error] {
+            store.put(
+                mut tx,
+                t,
+                0,
+                Article(title: string.from("Red fox"), body: string.from("red red dog")),
+            )?
+            store.put(
+                mut tx,
+                t,
+                1,
+                Article(title: string.from("dog"), body: string.from("red fox fox fox")),
+            )?
+            store.put(mut tx, t, 2, Article(title: string.new(), body: string.from("red cat")))?
+            store.put(mut tx, t, 3, Article(title: string.from("cat cat"), body: string.new()))
+        },
+    ))
+    if let Committed(_) = loaded {} else {
+        fail("bm25f law: fixture write did not commit")
+    }
+    project_idle(mut db)
+    let mut rows: List[Analyzed] = list.new()
+    list.push(mut rows, hand_row(9, [("red", 5u64), ("fox", 3u64), ("dog", 1u64)]))
+    list.push(mut rows, hand_row(7, [("dog", 3u64), ("red", 1u64), ("fox", 3u64)]))
+    list.push(mut rows, hand_row(2, [("red", 1u64), ("cat", 1u64)]))
+    list.push(mut rows, hand_row(6, [("cat", 6u64)]))
+    for q in ["red fox cat", "dog", "cat red"] {
+        let mut words: List[String] = list.new()
+        for take word in search.tokenize(search.tokenizer(list.new()), q) {
+            list.push(mut words, take word)
+        }
+        let read = result.unwrap(store.reader(db))
+        let looked = result
+            .unwrap(store.look(
+            read,
+            store.snapshot(db),
+            None,
+            (store.copy_env(text), store.copy_env(q)),
+            fn(tx, input) -> Found {
+                search.query(
+                    tx,
+                    input.0,
+                    input.1,
+                    10,
+                    search.defaults(),
+                    scoped fn(_id: u64) -> bool {
+                        true
+                    },
+                )
+            },
+        ))
+        let Seen(take found) = take looked else {
+            fail("bm25f law: the look did not run")
+        }
+        assert(exact(result.unwrap(clone(found.value)), analyzed_ranking(rows, words), 10))
+    }
+    let plain = search.tokenizer(list.new())
+    let mut zero = boosted("red", "red")
+    zero[1] = (0u64, string.from("red"), 0u64)
+    assert(option.is_none(search.fields(plain, zero)))
+    let mut wide = boosted("red", "red")
+    wide[0] = (0u64, string.from("red"), 18446744073709551615u64)
+    assert(option.is_none(search.fields(plain, wide)))
+    assert(option
+        .is_none(search.fields(
+        search.positional(search.tokenizer(list.new())),
+        boosted("red", "red"),
+    )))
+    let _ = store.close(take db)
     Ok(())
 }
 

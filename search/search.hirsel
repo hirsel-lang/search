@@ -1244,6 +1244,64 @@ pub fn counted(
     Some(take parts)
 }
 
+/// The BM25F analysis of a row of boosted fields under `analyzer` (README
+/// "Field boosts"). Each `(ordinal, text, boost)` is a field of passage
+/// `ordinal`, joined as `passages` joins texts; a token of a field counts
+/// `boost` times, both in its term's frequency and in its passage's length,
+/// so BM25 over the result is simple BM25F with one `b`. None when a boost
+/// is zero, a sum overflows u64, or `analyzer` is positional, since a
+/// boosted token has no single position.
+pub fn fields(analyzer: Tokenizer, texts: List[(u64, String, u64)]) -> Option[Terms] {
+    if analyzer.positions {
+        return None
+    }
+    let mut spans: List[(u64, u64)] = list.new()
+    let mut order: List[String] = list.new()
+    let mut slots: Map[String, u64] = map.new()
+    let mut occurs: List[List[(u64, u64)]] = list.new()
+    for (ordinal, text, boost) in texts {
+        if boost == 0 {
+            return None
+        }
+        let n = list.len(spans)
+        if n == 0 || ordinal > spans[n - 1].0 {
+            list.push(mut spans, (ordinal, 0u64))
+        }
+        let at = list.len(spans) - 1
+        let passage = spans[at].0
+        for take word in tokenize(analyzer, text) {
+            let Some(length) = int.checked_add(spans[at].1, boost) else {
+                return None
+            }
+            spans[at] = (passage, length)
+            let mut slot = list.len(order)
+            if let Some(found) = map.get(slots, word) {
+                slot = found
+            } else {
+                list.push(mut order, clone(word))
+                map.insert(mut slots, take word, slot)
+                list.push(mut occurs, list.new())
+            }
+            let held = list.len(occurs[slot])
+            if held != 0 && occurs[slot][held - 1].0 == passage {
+                let Some(tf) = int.checked_add(occurs[slot][held - 1].1, boost) else {
+                    return None
+                }
+                occurs[slot][held - 1] = (passage, tf)
+            } else {
+                list.push(mut occurs[slot], (passage, boost))
+            }
+        }
+    }
+    let mut terms: List[(String, List[(u64, u64)])] = list.with_capacity(list.len(order))
+    let mut slot = 0u64
+    for take term in take order {
+        list.push(mut terms, (take term, replace(mut occurs[slot], list.new())))
+        slot += 1
+    }
+    counted(take spans, take terms)
+}
+
 /// The postings a projector writes for a row of analysis `terms`: one per
 /// distinct term per passage that holds it.
 pub fn postings(terms: Terms) -> u64 {
@@ -2617,25 +2675,63 @@ pub fn rank(texts: List[String], text: String, params: Bm25) -> List[Hit[u64]] {
     take hits
 }
 
-/// A plain-text excerpt of `document_text` that shows why it matches
-/// `query_text` (README "Snippets"). It is the run of whole words, at most
-/// `max_chars` scalars long, that starts at the earliest query term of the
-/// window covering the most distinct query terms, or the document's head when
-/// no term matches. `…` marks a side where words were cut.
-pub fn snippet(
-    analyzer: Tokenizer,
+/// A plain-text excerpt of a document and where it lies: `text` is the
+/// document's bytes `start` to `end` with `…` before it when a word
+/// precedes it and after it when a word follows it, and `spans` holds the
+/// half-open document byte range of each counted word inside it, in order.
+pub type Snippet {
+    text: String,
+    start: u64,
+    end: u64,
+    spans: List[(u64, u64)]
+}
+
+/// Each distinct term `query_text` analyzes to under `s`'s analyzer, in
+/// first-appearance order, weighted by its inverse document frequency over
+/// `s`: the weights `snippet` reads, computed once per query. A term no row
+/// holds gets the largest weight; an empty index gives no terms.
+pub fn snippet_terms[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
     query_text: String,
-    document_text: String,
-    max_chars: u64,
-) -> String {
-    let mut slots: Map[String, u64] = map.new()
-    for take term in tokenize(analyzer, query_text) {
-        if !map.contains(slots, term) {
-            let slot = map.len(slots)
-            map.insert(mut slots, take term, slot)
+) -> Result[List[(String, f64)], store.Error] {
+    let mut terms: List[(String, f64)] = list.new()
+    let mut trace = no_trace()
+    let Some((documents, _)) = corpus_of(tx, s.stats, mut trace)? else {
+        return Ok(take terms)
+    }
+    let mut seen: std.set.Set[String] = std.set.new()
+    for take term in tokenize(s.analyzer, query_text) {
+        if std.set.insert(mut seen, clone(term)) {
+            let df = document_frequency(tx, s.stats, clone(term), mut trace)?
+            list.push(mut terms, (take term, inverse_frequency(documents, df)))
         }
     }
-    // Every word's byte span and scalar span; each query term's word and slot.
+    Ok(take terms)
+}
+
+/// The excerpt of `document_text` that best shows why it matched `terms`
+/// (README "Snippets"), each an analyzed term and its positive weight,
+/// normally from `snippet_terms`. A document word counts when `analyzer`
+/// analyzes it to one of `terms`. Among windows that begin and end on
+/// counted words and span at most `max_chars` scalars, it picks the one
+/// whose distinct terms weigh the most, the earliest on a tie. It reads no
+/// store.
+pub fn snippet(
+    analyzer: Tokenizer,
+    terms: List[(String, f64)],
+    document_text: String,
+    max_chars: u64,
+) -> Snippet {
+    let mut slots: Map[String, u64] = map.new()
+    let mut weights: List[f64] = list.new()
+    for (term, weight) in terms {
+        if !map.contains(slots, term) {
+            map.insert(mut slots, clone(term), list.len(weights))
+            list.push(mut weights, weight)
+        }
+    }
+    // Every word's byte span and scalar span; each counted word and its slot.
     let mut spans: List[(u64, u64, u64, u64)] = list.new()
     let mut matched: List[(u64, u64)] = list.new()
     let mut byte_at = 0u64
@@ -2655,52 +2751,59 @@ pub fn snippet(
     )
     let count = list.len(spans)
     if count == 0u64 {
-        return string.new()
+        return Snippet(text: string.new(), start: 0, end: 0, spans: list.new())
     }
     let mut counts: List[u64] = list.new()
-    list.fill(mut counts, map.len(slots), 0u64)
-    let mut covered = 0u64
-    let mut best = 0u64
+    list.fill(mut counts, list.len(weights), 0u64)
+    let mut best: f64 = 0.0
     let mut from = 0u64
     let mut lo = 0u64
     for j in 0u64 .. list.len(matched) {
         let (word, slot) = matched[j]
-        if counts[slot] == 0u64 {
-            covered += 1u64
-        }
         counts[slot] += 1u64
         let (_, _, _, end) = spans[word]
         while lo <= j && end - spans[matched[lo].0].2 > max_chars {
-            let left = matched[lo].1
-            counts[left] -= 1u64
-            if counts[left] == 0u64 {
-                covered -= 1u64
-            }
+            counts[matched[lo].1] -= 1u64
             lo += 1u64
         }
-        if covered > best {
+        // Summed in slot order, so equal term sets weigh exactly the same.
+        let mut covered: f64 = 0.0
+        for i in 0u64 .. list.len(weights) {
+            if counts[i] != 0u64 {
+                covered += weights[i]
+            }
+        }
+        if float.gt(covered, best) {
             best = covered
             from = matched[lo].0
         }
     }
     let (_, _, origin, _) = spans[from]
     let mut to = from
-    let mut at = from
-    while at < count && spans[at].3 - origin <= max_chars {
-        to = at + 1u64
-        at += 1u64
+    while to < count && spans[to].3 - origin <= max_chars {
+        to += 1u64
     }
-    let mut out = string.new()
+    let start = spans[from].0
+    let end = if to > from {
+        spans[to - 1u64].1
+    } else {
+        start
+    }
+    let mut text = string.new()
     if from > 0u64 {
-        string.push(mut out, "…")
+        string.push(mut text, "…")
     }
-    if to > from {
-        string.push(mut out, string.slice(document_text, spans[from].0, spans[to - 1u64].1))
-    }
+    string.push(mut text, string.slice(document_text, start, end))
     if to < count {
-        string.push(mut out, "…")
+        string.push(mut text, "…")
     }
-    take out
+    let mut shown: List[(u64, u64)] = list.new()
+    for (word, _) in matched {
+        if word >= from && word < to {
+            list.push(mut shown, (spans[word].0, spans[word].1))
+        }
+    }
+    Snippet(text: take text, start: start, end: end, spans: take shown)
 }
 
 // Advances `byte_at` to `to`, counting scalars, and returns the count at `to`.
