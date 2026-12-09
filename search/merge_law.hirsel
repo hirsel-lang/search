@@ -74,20 +74,20 @@ pub type QueryReads {
     misses: u64
 }
 
-// `query`, and the index rows it read.
+// `query_boolean` over every row, and the index rows it read.
 pub fn query_reads[K, V](
     tx: store.Tx,
     s: Text[K, V],
-    text: String,
+    clauses: List[Clause],
     k: u64,
     params: Bm25,
     allows: scoped fn(K) -> bool,
 ) -> Result[(List[Hit[K]], QueryReads), store.Error] {
     let mut trace = no_trace()
-    let hits = query_traced_filtered(
+    let hits = query_traced_boolean(
         tx,
         s,
-        text,
+        clauses,
         k,
         params,
         Every,

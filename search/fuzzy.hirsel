@@ -255,6 +255,7 @@ pub fn query_fuzzy[K, V](
                     Weighted(
                         term: clone(expansion.term),
                         weight: inverse_frequency(documents, expansion.df),
+                        required: false,
                     ),
                 )
             }
@@ -262,7 +263,7 @@ pub fn query_fuzzy[K, V](
         if list.len(terms) == 0 {
             continue
         }
-        let scoring = Scoring(terms: take terms, params: params, mean: mean)
+        let scoring = Scoring(terms: take terms, excluded: list.new(), params: params, mean: mean)
         let found = query_ranked(
             tx,
             s,

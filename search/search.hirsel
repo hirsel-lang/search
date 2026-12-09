@@ -2494,18 +2494,65 @@ fn keep_hit[K](mut hits: List[RankedHit[K]], k: u64, take hit: RankedHit[K]) {
 }
 
 // The query's terms with a nonzero document frequency, in first-appearance
-// order, with their weights.
+// order, with their weights, and whether a passage must hold the term.
 type Weighted {
     term: String,
-    weight: f64
+    weight: f64,
+    required: bool
 }
 
-// What scores one passage: the query's terms, the parameters and the
-// corpus's mean passage length, all from the statistics the transaction sees.
+// What scores one passage: the query's terms, the terms no matching passage
+// holds, the parameters and the corpus's mean passage length, all from the
+// statistics the transaction sees.
 type Scoring {
     terms: List[Weighted],
+    excluded: List[String],
     params: Bm25,
     mean: f64
+}
+
+// Whether a query clause constrains a passage beyond holding a term.
+fn constrained(scoring: Scoring) -> bool {
+    if list.len(scoring.excluded) > 0 {
+        return true
+    }
+    for weighted in scoring.terms {
+        if weighted.required {
+            return true
+        }
+    }
+    false
+}
+
+// Whether `analysis` holds `term` in passage `ordinal`.
+fn holds_term(analysis: Analysis, term: String, ordinal: u64) -> bool {
+    for (held, occurs) in analysis.terms {
+        if held == term {
+            for (at, _) in occurs {
+                if at == ordinal {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+    false
+}
+
+// Whether passage `ordinal` of `analysis` holds every required term and no
+// excluded one.
+fn clauses_hold(scoring: Scoring, analysis: Analysis, ordinal: u64) -> bool {
+    for weighted in scoring.terms {
+        if weighted.required && !holds_term(analysis, weighted.term, ordinal) {
+            return false
+        }
+    }
+    for term in scoring.excluded {
+        if holds_term(analysis, term, ordinal) {
+            return false
+        }
+    }
+    true
 }
 
 fn length_norm(scoring: Scoring, length: u64) -> f64 {
@@ -2626,7 +2673,16 @@ fn score_row[K, V](
         return Ok(())
     }
     let analysis = analysis_of((code.callable(s.derived.terms))(key, value))?
-    let scores = passage_scores(scoring, analysis)
+    let mut scores = passage_scores(scoring, analysis)
+    if constrained(scoring) {
+        let mut kept: List[(u64, f64)] = list.with_capacity(list.len(scores))
+        for (ordinal, score) in scores {
+            if clauses_hold(scoring, analysis, ordinal) {
+                list.push(mut kept, (ordinal, score))
+            }
+        }
+        scores = take kept
+    }
     if list.len(scores) == 0 {
         return Ok(())
     }
@@ -2696,28 +2752,9 @@ fn query_traced_filtered[K, V](
     allows: scoped fn(K) -> bool,
     mut trace: Trace,
 ) -> Result[List[Hit[K]], store.Error] {
-    if k == 0 {
-        return Ok(list.new())
-    }
-    let Some(take scoring) = scoring_of(tx, s, text, params, mut trace)? else {
-        return Ok(list.new())
-    }
-    query_ranked(
-        tx,
-        s,
-        k,
-        scoring,
-        filter,
-        ordinal,
-        scoped fn(key: K, _passage: u64) -> Result[Membership, store.Error] {
-            if allows(key) {
-                Ok(Individual)
-            } else {
-                Ok(Excluded)
-            }
-        },
-        mut trace,
-    )
+    let mut clauses: List[Clause] = list.new()
+    list.push(mut clauses, Should(string.from(text)))
+    query_traced_boolean(tx, s, clauses, k, params, filter, ordinal, allows, mut trace)
 }
 
 /// Rank the best eligible representative of each group. `qualify` is asked
@@ -2838,6 +2875,86 @@ fn document_frequency(
     Ok(store.totals(tx, stats, Posting(term, list.new()))?.sum)
 }
 
+/// One clause of a Boolean query over the terms its text analyzes to: a
+/// matching passage holds every `Must` term, no `MustNot` term and, when no
+/// clause is `Must`, some `Should` term. It scores as BM25 over its `Must`
+/// and `Should` terms in first-appearance order; `MustNot` terms are not
+/// scored.
+pub type Clause = Must(String) | Should(String) | MustNot(String)
+
+// The query's terms with a nonzero document frequency, their weights and
+// whether a passage must hold them, and the terms it must not hold; None
+// when the corpus has no token, no clause names a scored term, a `Must`
+// term no passage holds, or a term both `Must` and `MustNot`.
+fn clauses_scoring[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
+    clauses: List[Clause],
+    params: Bm25,
+    mut trace: Trace,
+) -> Result[Option[Scoring], store.Error] {
+    let Some((documents, mean)) = corpus_of(tx, s.stats, mut trace)? else {
+        return Ok(None)
+    }
+    // Each scored-clause term asked about: its slot in `terms`, None for a
+    // term no passage holds.
+    let mut asked: Map[String, Option[u64]] = map.new()
+    let mut terms: List[Weighted] = list.new()
+    let mut excluded: List[String] = list.new()
+    let mut barred: std.set.Set[String] = std.set.new()
+    for clause in clauses {
+        let (text, required) = match view clause {
+            Must(text) => (text, Some(true)),
+            Should(text) => (text, Some(false)),
+            MustNot(text) => (text, None),
+        }
+        for take term in tokenize(s.analyzer, text) {
+            let Some(must) = required else {
+                if std.set.insert(mut barred, clone(term)) {
+                    list.push(mut excluded, take term)
+                }
+                continue
+            }
+            let slot = match map.get(asked, term) {
+                Some(found) => clone(found),
+                None => {
+                    let df = document_frequency(tx, s.stats, clone(term), mut trace)?
+                    let found = if df == 0 {
+                        None
+                    } else {
+                        list.push(
+                            mut terms,
+                            Weighted(
+                                term: clone(term),
+                                weight: inverse_frequency(documents, df),
+                                required: false,
+                            ),
+                        )
+                        Some(list.len(terms) - 1)
+                    }
+                    map.insert(mut asked, clone(term), found)
+                    found
+                },
+            }
+            if must {
+                let Some(at) = slot else {
+                    return Ok(None)
+                }
+                terms[at].required = true
+            }
+        }
+    }
+    for weighted in terms {
+        if weighted.required && std.set.contains(barred, weighted.term) {
+            return Ok(None)
+        }
+    }
+    if list.len(terms) == 0 {
+        return Ok(None)
+    }
+    Ok(Some(Scoring(terms: take terms, excluded: take excluded, params: params, mean: mean)))
+}
+
 // The query's terms with a nonzero document frequency and their weights,
 // None when the corpus or the query has no term.
 fn scoring_of[K, V](
@@ -2847,27 +2964,63 @@ fn scoring_of[K, V](
     params: Bm25,
     mut trace: Trace,
 ) -> Result[Option[Scoring], store.Error] {
-    let Some((documents, mean)) = corpus_of(tx, s.stats, mut trace)? else {
-        return Ok(None)
+    let mut clauses: List[Clause] = list.new()
+    list.push(mut clauses, Should(string.from(text)))
+    clauses_scoring(tx, s, clauses, params, mut trace)
+}
+
+/// The `k` best passages among the rows `tx` sees, best first, that the
+/// clauses match, as `query_filtered` ranks them: BM25 over the clauses'
+/// scored terms, the rows `filter` holds, the rows `allows` admits.
+/// `query_filtered` is this query with one `Should` clause.
+pub fn query_boolean[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
+    clauses: List[Clause],
+    k: u64,
+    params: Bm25,
+    filter: Filter,
+    ordinal: scoped fn(K) -> u64,
+    allows: scoped fn(K) -> bool,
+) -> Result[List[Hit[K]], store.Error] {
+    let mut trace = no_trace()
+    query_traced_boolean(tx, s, clauses, k, params, filter, ordinal, allows, mut trace)
+}
+
+// `query_boolean`, counting the index rows it reads in `trace`.
+fn query_traced_boolean[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
+    clauses: List[Clause],
+    k: u64,
+    params: Bm25,
+    filter: Filter,
+    ordinal: scoped fn(K) -> u64,
+    allows: scoped fn(K) -> bool,
+    mut trace: Trace,
+) -> Result[List[Hit[K]], store.Error] {
+    if k == 0 {
+        return Ok(list.new())
     }
-    let mut seen: std.set.Set[String] = std.set.new()
-    let mut terms: List[Weighted] = list.new()
-    for take term in tokenize(s.analyzer, text) {
-        if !std.set.insert(mut seen, clone(term)) {
-            continue
-        }
-        let df = document_frequency(tx, s.stats, clone(term), mut trace)?
-        if df != 0 {
-            list.push(
-                mut terms,
-                Weighted(term: take term, weight: inverse_frequency(documents, df)),
-            )
-        }
+    let Some(take scoring) = clauses_scoring(tx, s, clauses, params, mut trace)? else {
+        return Ok(list.new())
     }
-    if list.len(terms) == 0 {
-        return Ok(None)
-    }
-    Ok(Some(Scoring(terms: take terms, params: params, mean: mean)))
+    query_ranked(
+        tx,
+        s,
+        k,
+        scoring,
+        filter,
+        ordinal,
+        scoped fn(key: K, _passage: u64) -> Result[Membership, store.Error] {
+            if allows(key) {
+                Ok(Individual)
+            } else {
+                Ok(Excluded)
+            }
+        },
+        mut trace,
+    )
 }
 
 /// Rank candidate passages by the least frequent term in `text`, for a
@@ -2906,8 +3059,11 @@ pub fn query_rarest[K, V](
         return Ok(list.new())
     }
     let mut terms: List[Weighted] = list.new()
-    list.push(mut terms, Weighted(term: take term, weight: inverse_frequency(documents, df)))
-    let scoring = Scoring(terms: take terms, params: params, mean: mean)
+    list.push(
+        mut terms,
+        Weighted(term: take term, weight: inverse_frequency(documents, df), required: false),
+    )
+    let scoring = Scoring(terms: take terms, excluded: list.new(), params: params, mean: mean)
     query_ranked(
         tx,
         s,
@@ -2930,8 +3086,33 @@ pub fn query_rarest[K, V](
 // 2^-48 before the terms are summed in query order as a passage's score is.
 const CEILING_SLACK: f64 = 1.0000000000000036
 
+// `term`'s TermMeta in generation `g` and the fences of its closed blocks.
+fn term_held[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
+    g: u32,
+    term: String,
+    mut trace: Trace,
+) -> Result[Option[Held], store.Error] {
+    trace.metas += 1
+    let Some(take meta) = store.fetch(tx, s.derived.meta, (g, string.from(term)))? else {
+        return Ok(None)
+    }
+    let fences: List[Fence] = if meta.closed {
+        trace.fences += 1
+        let Some(take found) = store.fetch(tx, s.derived.fences, (g, string.from(term)))? else {
+            return Error(MigrationFault)
+        }
+        take found
+    } else {
+        list.new()
+    }
+    Ok(Some(Held(meta: take meta, fences: take fences)))
+}
+
 // Each query term's TermMeta in generation `g`, in query order, and the
-// generation's ceiling under `scoring`, None when it holds no query term.
+// generation's ceiling under `scoring`, None when it holds no query term or
+// lacks a required one.
 fn generation_terms[K, V](
     tx: store.Tx,
     s: Text[K, V],
@@ -2942,25 +3123,15 @@ fn generation_terms[K, V](
     let mut metas: List[Option[Held]] = list.with_capacity(list.len(scoring.terms))
     let mut sum: f64 = 0.0
     let mut held = false
+    let mut lacks = false
     for weighted in scoring.terms {
-        trace.metas += 1
-        let Some(take meta) = store.fetch(tx, s.derived.meta, (g, clone(weighted.term)))? else {
+        let Some(take found) = term_held(tx, s, g, weighted.term, mut trace)? else {
+            lacks = lacks || weighted.required
             list.push(mut metas, None)
             continue
         }
-        let fences: List[Fence] = if meta.closed {
-            trace.fences += 1
-            let Some(
-                take found,
-            ) = store.fetch(tx, s.derived.fences, (g, clone(weighted.term)))? else {
-                return Error(MigrationFault)
-            }
-            take found
-        } else {
-            list.new()
-        }
-        let mut most = pair_bound(scoring, weighted.weight, meta.frontier)
-        for fence in fences {
+        let mut most = pair_bound(scoring, weighted.weight, found.meta.frontier)
+        for fence in found.fences {
             let value = pair_bound(scoring, weighted.weight, fence.frontier)
             if float.gt(value, most) {
                 most = value
@@ -2968,9 +3139,9 @@ fn generation_terms[K, V](
         }
         sum += most * CEILING_SLACK
         held = true
-        list.push(mut metas, Some(Held(meta: take meta, fences: take fences)))
+        list.push(mut metas, Some(take found))
     }
-    let ceiling = if held {
+    let ceiling = if held && !lacks {
         Some(sum)
     } else {
         None
@@ -3048,7 +3219,10 @@ fn query_ranked[K, V](
         if list.len(best) == k && float.lt(ceiling, best[0].hit.score) {
             break
         }
-        let found = replace(mut metas[at], list.new())
+        let mut found = replace(mut metas[at], list.new())
+        for term in scoring.excluded {
+            list.push(mut found, term_held(tx, s, generations[at].id, term, mut trace)?)
+        }
         block_max_generation(
             mut best,
             k,

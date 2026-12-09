@@ -451,7 +451,11 @@ fn at_or_past[K](best: List[RankedHit[K]], raw: Bytes, passage: u64) -> bool {
 // taken by increasing bound, cannot place a passage alone are read only at
 // passages the others hold, and only when the passage's bound with them can
 // still enter; each passage read is scored exactly as form A scores it. A
-// fence's blocks are read only when a window needs them.
+// fence's blocks are read only when a window needs them. A window lacking a
+// required term holds no match and is passed; with required terms, the
+// rarest leads and a passage enters only when every required term holds it.
+// `metas` follows the scoring terms with the excluded terms, whose cursors
+// bound the windows alike and are read only at a passage that can enter.
 fn block_max_generation[K, V](
     mut best: List[RankedHit[K]],
     k: u64,
@@ -470,35 +474,51 @@ fn block_max_generation[K, V](
 ) -> Result[(), store.Error] {
     let g = generations[at].id
     let terms = list.len(scoring.terms)
-    let mut cursors: List[Cursor] = list.with_capacity(terms)
+    let all = terms + list.len(scoring.excluded)
+    let mut cursors: List[Cursor] = list.with_capacity(all)
     for take meta in take metas {
         list.push(mut cursors, term_cursor(take meta)?)
     }
-    if list.len(cursors) != terms {
+    if list.len(cursors) != all {
         return Error(MigrationFault)
     }
+    // The required term every match holds that the fewest passages do.
+    let mut rarest = terms
+    for i in 0u64 .. terms {
+        if scoring.terms[i].required
+            && (
+                rarest == terms || float.gt(scoring.terms[i].weight, scoring.terms[rarest].weight)
+            ) {
+            rarest = i
+        }
+    }
     let mut inside: List[bool] = list.new()
-    list.fill(mut inside, terms, false)
+    list.fill(mut inside, all, false)
     let mut held: List[bool] = list.new()
     list.fill(mut held, terms, false)
     let mut lead: List[bool] = list.new()
     list.fill(mut lead, terms, false)
     let mut ready: List[bool] = list.new()
-    list.fill(mut ready, terms, false)
+    list.fill(mut ready, all, false)
     // The last key asked about masking, and its answer.
     let mut mask_key: Bytes = list.new()
     let mut mask_answer: Option[bool] = None
     // Every posting at or before `low` is read.
     let mut low: Option[(Bytes, u64)] = None
     loop {
-        let mut w = terms
-        for i in 0u64 .. terms {
+        let mut w = all
+        for i in 0u64 .. all {
+            if i < terms
+                && scoring.terms[i].required
+                && cursors[i].at == list.len(cursors[i].fences) {
+                return Ok(())
+            }
             if cursors[i].at < list.len(cursors[i].fences)
-                && (w == terms || earlier_fence(cursors[i], cursors[w])) {
+                && (w == all || earlier_fence(cursors[i], cursors[w])) {
                 w = i
             }
         }
-        if w == terms {
+        if w == all {
             return Ok(())
         }
         let end: Bytes = clone(cursors[w].fences[cursors[w].at].last)
@@ -507,7 +527,8 @@ fn block_max_generation[K, V](
         // The fences that can hold a posting in (low, end], and their bound.
         let full = list.len(best) == k
         let mut limit: f64 = 0.0
-        for i in 0u64 .. terms {
+        let mut lacks = false
+        for i in 0u64 .. all {
             let current = cursors[i].at
             inside[
                 i
@@ -521,9 +542,14 @@ fn block_max_generation[K, V](
                             end_passage,
                         )
                 )
-            if full && inside[i] {
-                ensure_bound(scoring, scoring.terms[i].weight, mut cursors[i])
-                limit += cursors[i].maximum
+            if i < terms {
+                lacks = lacks || (scoring.terms[i].required && !inside[i])
+                // A passage's bound counts the fence bound of each term not
+                // leading, and a required term leads before the heap fills.
+                if (full || rarest != terms) && inside[i] {
+                    ensure_bound(scoring, scoring.terms[i].weight, mut cursors[i])
+                    limit += cursors[i].maximum
+                }
             }
         }
         let mut ties_lose = false
@@ -532,8 +558,8 @@ fn block_max_generation[K, V](
                 ties_lose = at_or_past(best, after, passage)
             }
         }
-        if full && cannot_enter(limit, best[0].hit.score, ties_lose) {
-            for i in 0u64 .. terms {
+        if lacks || (full && cannot_enter(limit, best[0].hit.score, ties_lose)) {
+            for i in 0u64 .. all {
                 if inside[i] {
                     if ends_at(cursors[i], end_head, end, end_passage) {
                         next_fence(mut cursors[i])
@@ -552,11 +578,17 @@ fn block_max_generation[K, V](
             low = Some((take end, end_passage))
             continue
         }
-        for i in 0u64 .. terms {
-            lead[i] = inside[i]
+        for i in 0u64 .. all {
+            if i < terms {
+                lead[i] = if rarest == terms {
+                    inside[i]
+                } else {
+                    i == rarest
+                }
+            }
             ready[i] = false
         }
-        if full {
+        if full && rarest == terms {
             loop {
                 let mut pick = terms
                 for i in 0u64 .. terms {
@@ -662,12 +694,40 @@ fn block_max_generation[K, V](
                     }
                 }
                 let mut score: f64 = 0.0
+                let mut matches = true
                 for i in 0u64 .. terms {
                     if held[i] {
                         score += posting_contribution(scoring, scoring.terms[i].weight, cursors[i])
+                    } else if scoring.terms[i].required {
+                        matches = false
                     }
                 }
-                if enters(best, k, key, passage, score) {
+                if matches && enters(best, k, key, passage, score) {
+                    for j in terms .. all {
+                        if matches && inside[j] {
+                            if !ready[j] {
+                                ready_cursor(
+                                    tx,
+                                    s,
+                                    g,
+                                    scoring.excluded[j - terms],
+                                    mut cursors[j],
+                                    low,
+                                    end_head,
+                                    end,
+                                    end_passage,
+                                    filter,
+                                    ordinal,
+                                    mut trace,
+                                )?
+                                ready[j] = true
+                            }
+                            catch_up(mut cursors[j], head, key, passage)
+                            matches = !stands_at(cursors[j], head, key, passage)
+                        }
+                    }
+                }
+                if matches && enters(best, k, key, passage, score) {
                     let mut hidden = false
                     if mask_answer != None && mask_key == key {
                         hidden = option.unwrap(mask_answer)
@@ -712,7 +772,7 @@ fn block_max_generation[K, V](
                 }
             }
         }
-        for i in 0u64 .. terms {
+        for i in 0u64 .. all {
             if inside[i] {
                 if ends_at(cursors[i], end_head, end, end_passage) {
                     next_fence(mut cursors[i])
