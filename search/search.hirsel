@@ -774,6 +774,48 @@ fn column_values(b: Bytes, p: Packed, n: u64) -> Result[List[u64], store.Error] 
 // Appends `block`'s postings to `r`, refusing a block that does not decode
 // exactly.
 fn decode_block(block: PostingBlock, mut r: Run) -> Result[(), store.Error] {
+    let _ = decode_kept(
+        block,
+        mut r,
+        scoped fn(_unit: Bytes) -> Result[bool, store.Error] {
+            Ok(true)
+        },
+    )?
+    Ok(())
+}
+
+// A block's first and last postings, whichever of them a decode keeps.
+type Edges {
+    first: Bytes,
+    first_passage: u64,
+    last: Bytes,
+    last_passage: u64
+}
+
+// Value `i` of column `p`, with `next` the first of its exceptions not
+// before an index already read; indices are read in increasing order.
+fn column_at(b: Bytes, p: Packed, i: u64, mut next: u64) -> Result[u64, store.Error] {
+    let mut offset = get_bits(b, p.bits, i * p.width, p.width)
+    while next < list.len(p.exceptions) && p.exceptions[next].0 < i {
+        next += 1
+    }
+    if next < list.len(p.exceptions) && p.exceptions[next].0 == i {
+        offset = offset | (p.exceptions[next].1 << p.width)
+    }
+    let Some(value) = int.checked_add(p.least, offset) else {
+        return Error(MigrationFault)
+    }
+    Ok(value)
+}
+
+// Decodes onto `r` the postings of `block` whose units `admit` keeps,
+// refusing a block `encode_block` cannot have written. Keys and passages
+// are read whole; the tf and length columns only at kept postings.
+fn decode_kept(
+    block: PostingBlock,
+    mut r: Run,
+    admit: scoped fn(Bytes) -> Result[bool, store.Error],
+) -> Result[Edges, store.Error] {
     let b = view block.pfor
     let mut at = 0u64
     let units = take_varint(b, mut at)?
@@ -781,7 +823,8 @@ fn decode_block(block: PostingBlock, mut r: Run) -> Result[(), store.Error] {
     if units == 0 || units > n || n > BLOCK_POSTINGS || units > BLOCK_UNITS {
         return Error(MigrationFault)
     }
-    let first = run_len(r)
+    let mut keys: List[Bytes] = list.with_capacity(units)
+    let mut counts: List[u64] = list.with_capacity(units)
     let mut previous: Bytes = list.new()
     let mut total = 0u64
     for u in 0u64 .. units {
@@ -801,44 +844,61 @@ fn decode_block(block: PostingBlock, mut r: Run) -> Result[(), store.Error] {
             return Error(MigrationFault)
         }
         total += count
-        list.push(mut r.units, clone(key))
-        let unit = list.len(r.units) - 1
-        for _ in 0u64 .. count {
-            list.push(mut r.unit_of, unit)
-        }
+        list.push(mut keys, clone(key))
+        list.push(mut counts, count)
         previous = take key
     }
     if total != n {
         return Error(MigrationFault)
     }
-    for column in 0u64 .. 3 {
-        let p = take_column(b, n, mut at)?
-        let values = column_values(b, p, n)?
-        if column == 0 {
-            list.append(mut r.passages, values)
-        } else if column == 1 {
-            for value in values {
-                list.push(mut r.tfs, int.wrapping_add(value, 1u64))
-            }
-        } else {
-            list.append(mut r.lengths, values)
-        }
-    }
+    let passage_column = take_column(b, n, mut at)?
+    let tf_column = take_column(b, n, mut at)?
+    let length_column = take_column(b, n, mut at)?
     if at != list.len(b) {
         return Error(MigrationFault)
     }
-    for i in first .. first + n {
-        if !opens(r, first, i) {
-            let Some(after) = int.checked_add(r.passages[i - 1], 1u64) else {
-                return Error(MigrationFault)
+    let mut passages = column_values(b, passage_column, n)?
+    let mut i = 0u64
+    for u in 0u64 .. units {
+        for j in 0u64 .. counts[u] {
+            if j > 0 {
+                let Some(after) = int.checked_add(passages[i - 1], 1u64) else {
+                    return Error(MigrationFault)
+                }
+                let Some(passage) = int.checked_add(after, passages[i]) else {
+                    return Error(MigrationFault)
+                }
+                passages[i] = passage
             }
-            let Some(passage) = int.checked_add(after, r.passages[i]) else {
-                return Error(MigrationFault)
-            }
-            r.passages[i] = passage
+            i += 1
         }
     }
-    Ok(())
+    let mut tf_next = 0u64
+    let mut length_next = 0u64
+    i = 0
+    for u in 0u64 .. units {
+        let kept = admit(keys[u])?
+        let unit = list.len(r.units)
+        if kept {
+            list.push(mut r.units, clone(keys[u]))
+        }
+        for _ in 0u64 .. counts[u] {
+            if kept {
+                list.push(mut r.unit_of, unit)
+                list.push(mut r.passages, passages[i])
+                let tf = column_at(b, tf_column, i, mut tf_next)?
+                list.push(mut r.tfs, int.wrapping_add(tf, 1u64))
+                list.push(mut r.lengths, column_at(b, length_column, i, mut length_next)?)
+            }
+            i += 1
+        }
+    }
+    Ok(Edges(
+        first: clone(keys[0]),
+        first_passage: passages[0],
+        last: clone(keys[units - 1]),
+        last_passage: passages[n - 1],
+    ))
 }
 
 // Ascending tf, then descending length.
@@ -1255,8 +1315,9 @@ fn sub_table[J, W](
 /// Declares search on `t`: an aggregate `name.stats` of its corpus, passage
 /// and term statistics, a projector `name` that folds the table into
 /// generations of packed postings, and the projector's tables `name.terms`,
-/// `name.fences`, `name.blocks` and `name.mentions`. `terms` gives a row's analysis,
-/// normally `Ok(search.analyze(analyzer, text))` or
+/// `name.fences`, `name.blocks`, `name.mentions`, `name.filters` and
+/// `name.positions`, which only a `positional` analyzer fills. `terms` gives
+/// a row's analysis, normally `Ok(search.analyze(analyzer, text))` or
 /// `Ok(search.passages(analyzer, texts))`. `query` tokenizes query text with
 /// `analyzer`, so `terms` must analyze rows with the same one.
 pub fn declare[K, V](
@@ -1336,8 +1397,8 @@ pub fn statistics[K, V](s: Text[K, V]) -> store.Aggregate[Term] {
 
 /// Sets the residency of every table `declare` derived for `s`: the
 /// statistics aggregate `name.stats` and the projector's `name.terms`,
-/// `name.fences`, `name.blocks` and `name.mentions`, each through
-/// `store.set_residency`.
+/// `name.fences`, `name.blocks`, `name.mentions`, `name.filters` and
+/// `name.positions`, each through `store.set_residency`.
 /// The source table and any other index on it keep their own residency.
 /// Each change is its own schema commit, so a failure leaves the earlier
 /// ones applied; calling again finishes the rest, since a table already at

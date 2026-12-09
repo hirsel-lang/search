@@ -212,51 +212,31 @@ fn ready_cursor[K, V](
     Ok(())
 }
 
-// Decodes `block`, the row keyed (`last`, `passage`), onto `run`, refusing
-// one whose postings do not follow the run's or do not end at its key.
+// Decodes onto `run` the postings of `block` that `admit` keeps, refusing a
+// block whose first posting does not follow `prior`, the last posting of
+// the block before it, which becomes this block's last.
+// Whether the last posting read, `prior`, is (`last`, `passage`).
+fn ends_at_key(prior: Option[(Bytes, u64)], last: Bytes, passage: u64) -> bool {
+    match view prior {
+        Some((key, at)) => key == last && at == passage,
+        None => false,
+    }
+}
+
 fn take_block(
     mut run: Run,
     block: PostingBlock,
-    last: Bytes,
-    passage: u64,
-) -> Result[(), store.Error] {
-    let before = run_len(run)
-    decode_block(block, mut run)?
-    if before > 0
-        && !precedes(
-            run.units[run.unit_of[before - 1]],
-            run.passages[before - 1],
-            run.units[run.unit_of[before]],
-            run.passages[before],
-        ) {
-        return Error(MigrationFault)
-    }
-    if !ends_with(run, last, passage) {
-        return Error(MigrationFault)
-    }
-    Ok(())
-}
-
-// The postings of `r` whose units the filter holds.
-fn admitted[K](
-    r: Run,
-    primary: std.codec.Key[K],
-    filter: Filter,
-    ordinal: scoped fn(K) -> u64,
-) -> Result[Run, store.Error] {
-    let mut keep: List[bool] = list.with_capacity(list.len(r.units))
-    for unit in r.units {
-        let decoded = std.codec.decode_key(primary, unit) ?=> Decode
-        list.push(mut keep, admits(filter, ordinal, decoded))
-    }
-    let mut out = empty_run()
-    for i in 0u64 .. run_len(r) {
-        let unit = r.unit_of[i]
-        if keep[unit] {
-            run_push(mut out, r.units[unit], r.passages[i], r.tfs[i], r.lengths[i])
+    mut prior: Option[(Bytes, u64)],
+    admit: scoped fn(Bytes) -> Result[bool, store.Error],
+) -> Result[Edges, store.Error] {
+    let edges = decode_kept(block, mut run, admit)?
+    if let Some((last, passage)) = view prior {
+        if !precedes(last, passage, edges.first, edges.first_passage) {
+            return Error(MigrationFault)
         }
     }
-    Ok(take out)
+    prior = Some((clone(edges.last), edges.last_passage))
+    Ok(take edges)
 }
 
 // Reads fence `at`'s blocks and stands on its first posting past `low`: the
@@ -290,8 +270,23 @@ fn load[K, V](
             && !precedes(after, after_passage, c.fences[c.at - 1].last, c.fences[c.at - 1].passage),
         None => false,
     }
+    // A filter's units are decided once each; their tf and length columns
+    // are read only at the postings it keeps.
+    let admit = scoped fn(unit: Bytes) -> Result[bool, store.Error] {
+        match filter {
+            Every => Ok(true),
+            Only(_) => {
+                let decoded = std.codec.decode_key(s.derived.primary, unit) ?=> Decode
+                Ok(admits(filter, ordinal, decoded))
+            },
+        }
+    }
+    let mut prior: Option[(Bytes, u64)] = None
+    let mut first: Option[(Bytes, u64)] = None
     if c.at + 1 == list.len(c.fences) {
-        decode_block(PostingBlock(pfor: replace(mut c.open, list.new())), mut run)?
+        let open = PostingBlock(pfor: replace(mut c.open, list.new()))
+        let edges = take_block(mut run, open, mut prior, admit)?
+        first = Some((clone(edges.first), edges.first_passage))
     } else if blocks == 1 {
         trace.blocks += 1
         let Some(
@@ -299,7 +294,11 @@ fn load[K, V](
         ) = store.fetch(tx, s.derived.blocks, (g, string.from(term), clone(last), passage))? else {
             return Error(MigrationFault)
         }
-        take_block(mut run, block, last, passage)?
+        let edges = take_block(mut run, block, mut prior, admit)?
+        first = Some((clone(edges.first), edges.first_passage))
+        if !ends_at_key(prior, last, passage) {
+            return Error(MigrationFault)
+        }
     } else {
         let start: store.Bound[(u32, String, Bytes, u64)] = if past {
             let Some((after, after_passage)) = view low else {
@@ -325,22 +324,27 @@ fn load[K, V](
         )?
         let mut read = 0u64
         while let Some((take key, take block)) = store.next_in(tx, mut rows)? {
-            take_block(mut run, block, key.2, key.3)?
+            let edges = take_block(mut run, block, mut prior, admit)?
+            if !ends_at_key(prior, key.2, key.3) {
+                return Error(MigrationFault)
+            }
+            if read == 0 {
+                first = Some((clone(edges.first), edges.first_passage))
+            }
             read += 1
         }
         trace.blocks += read
-        if read == 0 || read > blocks || !ends_with(run, last, passage) {
+        if read == 0 || read > blocks || !ends_at_key(prior, last, passage) {
             return Error(MigrationFault)
         }
     }
-    if c.at > 0 && run_len(run) > 0 {
+    if c.at > 0 {
         let previous = view c.fences[c.at - 1]
-        if !precedes(previous.last, previous.passage, run.units[run.unit_of[0]], run.passages[0]) {
-            return Error(MigrationFault)
+        if let Some((key, at)) = view first {
+            if !precedes(previous.last, previous.passage, key, at) {
+                return Error(MigrationFault)
+            }
         }
-    }
-    if let Only(_) = filter {
-        run = admitted(run, s.derived.primary, filter, ordinal)?
     }
     let mut unit_heads: List[u64] = list.with_capacity(list.len(run.units))
     for unit in run.units {

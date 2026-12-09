@@ -1,7 +1,7 @@
 # Lexical search
 
 Install this package with `hirsel add github:hirsel-lang/search/search`.
-Hirsel 0.4.4 or later supplies `std@1` and `store@1`.
+Hirsel 0.5.0 or later supplies `std@1` and `store@1`.
 
 `hirsel.ai/search@1/search` ranks the rows of a `store` table by BM25. This is form B
 of a search index (STORE-SPEC §1.2 "Search form B"): a store aggregate of
@@ -47,7 +47,10 @@ the only ways to make `Terms`. `search.postings(terms)` counts the postings
 a row's analysis writes, one per distinct term per passage that holds it.
 
 `terms` must analyze rows with the analyzer that `declare` receives, because
-`query` tokenizes query text with it.
+`query` tokenizes query text with it. An index declared with a
+`search.positional` analyzer keeps positions for `Phrase` clauses, and its
+`terms` must use that analyzer with `analyze` or `passages`, because a row
+without positions fails its fold.
 
 `declare` puts these records on the table:
 
@@ -57,12 +60,14 @@ a row's analysis writes, one per distinct term per passage that holds it.
   passages that hold it, its document frequency. It changes in the same
   transaction as the row. The store records the revision of `terms`, so a
   changed analyzer, row codec or default rebuilds it at the next `Migrate`.
-- `name`, a projector over the table, with four plain Store tables:
+- `name`, a projector over the table, with six plain Store tables:
   `name.terms`, one TermMeta row per generation and term, holding its open
   block; `name.fences`, the fences of the terms with closed blocks;
   `name.blocks`, the closed posting blocks, keyed by generation, term, and
-  the block's last key and passage; and `name.mentions`, each generation's
-  packed row analyses and delete masks.
+  the block's last key and passage; `name.mentions`, each generation's
+  packed row analyses and delete masks; `name.filters`, each generation's
+  key filters over its mentions; and `name.positions`, which only a
+  positional index fills, each generation's packed row positions.
 
 An index written by an earlier version of this package is not read: its
 tables are undeclared, so declare the projector under a new name (or drop
@@ -75,10 +80,18 @@ blocks of at most 128 keys and 1,024 postings whose encoded value fits a
 4,096-byte leaf page (a block of one posting may exceed it). A block holds:
 LEB128 counts of its keys and postings; each key as the bytes it shares
 with the previous key, its remaining bytes and its posting count; then
-three bitpacked columns, each a width byte, a LEB128 base and the values
-less the base at that width. The columns are the passage (the ordinal where
+three patched frame-of-reference (PFOR) columns, each a width byte, a
+LEB128 base, a LEB128 exception count, the low `width` bits of every value
+less the base, then each exception as a 2-byte little-endian index and the
+LEB128 bits above `width`. The width is the one that makes the column
+smallest, counting the exceptions it leaves, the wider on a tie, so one
+outlier costs its own exception rather than widening all 1,024 postings:
+a column of 9-bit values with one 30-bit value packs in about 1,160 bytes,
+not 3,843. The columns are the passage (the ordinal where
 a posting opens its key, else its gap past the previous passage less one),
-the term frequency less one, and the passage's token count.
+the term frequency less one, and the passage's token count. A reader under
+a `Filter` decodes keys and passages whole and the other two columns only
+at the postings the filter keeps.
 
 A term's TermMeta row holds its last block, the open one, with its
 frontier: the few (tf, least token count) pairs, at most eight, such that
@@ -101,6 +114,26 @@ LEB128 passage count; each passage's ordinal (the first absolute, then the
 gap past the previous one less one) and token count; LEB128 term count; each
 term's UTF-8 length and bytes, its passage count, and per passage the
 ordinal, coded as the passages', and tf less one.
+
+### Key filters
+
+Each fold or merge page writes a Bloom filter over every key it mentions,
+keyed by the generation and the page's least key, holding its greatest key
+and 10 bits per key probed 7 times (a false positive rate near 0.8%). Two
+FNV-1a 64 hashes finished by SplitMix64 pick the probes. A page written again
+from the same least key rebuilds the filter over every mention from it
+through the greater of the two last keys.
+
+### Positions
+
+A positional index's generation holds one positions row per row it mentions
+with a term, keyed like the mention: LEB128 term count, then per term, in the
+mention's order, its UTF-8 length and bytes, its passage count, and per
+passage the ordinal (coded as a mention's), the position count less one,
+and the positions (the first absolute, then each gap less one). A position
+counts the kept tokens before it in its passage, across every text joined
+into the passage, so a dropped word separates no phrase. A merge copies a
+row's positions from the newest input that mentions it.
 
 ### Generations
 
@@ -136,8 +169,8 @@ the store's aggregate handle.
 
 `search.set_residency(mut db, s, r)` sets every table `declare` derived for
 `s` to `store.Residency` `r` (`Memory` or `Tiered`): `name.stats`,
-`name.terms`, `name.fences`, `name.blocks` and `name.mentions`, each
-through `store.set_residency`. The source table and any other index on it keep
+`name.terms`, `name.fences`, `name.blocks`, `name.mentions`,
+`name.filters` and `name.positions`, each through `store.set_residency`. The source table and any other index on it keep
 their own residency, so a table that a query scans in full, such as a
 symbol table under a gram band, stays Memory while its postings go Tiered.
 Each change is its own schema commit; if one fails, calling again finishes
@@ -164,7 +197,8 @@ folding using mappings C and F in Unicode `CaseFolding.txt`. For example,
 canonical normalization, accent stripping, or stemming. Each stop-list
 entry is segmented and folded the same way, and each resulting word is removed
 from both document and query tokens. Pass an empty list to keep every token.
-Postings store term frequency. They omit positions.
+Postings store term frequency. `search.positional(analyzer)` also records each
+token's position, which only `Phrase` clauses read, in a table of its own.
 
 The analyzer also drops every folded term longer than
 `search.MAX_TERM_BYTES` (255) UTF-8 bytes; `search.max_term_bytes(analyzer,
@@ -193,7 +227,18 @@ only the rows a `search.Filter` holds: `Every` row, or `Only(bits)`, the rows
 whose `ordinal(key)` is a set bit, as `hirsel.ai/vector@1`'s prefilter. An ordinal at or
 past the bitset's length is not in the filter. Statistics stay those of the
 whole corpus. A row outside the filter is never scored or passed to `allows`,
-though a posting block is read whole, keys and scores together.
+though a posting block's keys and passages are read whole.
+
+`search.query_boolean(tx, s, clauses, k, params, filter, ordinal, allows)`
+ranks the passages that match a list of `search.Clause`s, each over the
+terms its text analyzes to. A matching passage holds every `Must` term, no
+`MustNot` term and every `Phrase`'s terms at consecutive positions, and,
+when no clause is `Must` or `Phrase`, some `Should` term. It scores as BM25
+over its `Must`, `Phrase` and `Should` terms in first-appearance order, each
+once; `MustNot` terms are not scored. A `Must` term no passage holds, or a
+term both required and excluded, gives an empty result. `query_filtered` is
+`query_boolean` with one `Should` clause. A `Phrase` on an index without
+positions answers `Missing("name.positions")`.
 
 Each term contributes
 
@@ -306,7 +351,18 @@ frontier of term frequencies and least token counts, and a bound equal to
 the `k`-th score prunes only passages that rank after its key and passage, so pruning
 never drops a row that form A would rank. A row that would enter the top
 `k` is checked against the tail's keys and every newer generation's
-mentions before `allows`.
+mentions before `allows`: the key filters of each newer generation are read
+once per query, and the mentions they may hold are fetched in one
+`store.fetch_many`, so a candidate no newer generation mentions costs no
+fetch past its filters' false positives.
+
+A Boolean query skips a generation without a required term and stops in
+one once a required term's postings end. Its rarest required term leads,
+and the others are read only at the passages that term holds. `MustNot` terms
+bound the windows, and their blocks are read only at a passage that would
+enter. A phrase reads a candidate's positions row only when the candidate
+would enter, after its terms and exclusions hold; a query without a phrase
+reads no positions.
 
 Each query scores every row in the unprojected tail. Projector steps move those rows into generations that the query can prune.
 
@@ -332,19 +388,23 @@ Each query scores every row in the unprojected tail. Projector steps move those 
   distinct terms beats an earlier match, scalars rather than bytes bound the
   window across Greek and emoji, an unmatched document gives its head with
   `…`, and stop words never count toward the window.
-- `block_max_differential` runs seeded histories over 2,400 multi-line rows
+- `block_max_differential` runs seeded Boolean queries (`+` Must, `-` MustNot,
+  phrases and plain Should words) on a positional index, over 2,400 multi-line rows
   with a skewed vocabulary, so a term spans several blocks, with projector
   pages of 1 to 300 rows and a `Limits.postings` drawn from 1 to 4,096,
   so fold and merge pages stop mid-pass and mid-merge on either, replayed pages
   (an open merge's output again from its start, and every mentioned row
   folded again), rebuilds, filters and `k` from 0 to 129. Each query, inside
   the writing transaction or through a look, must equal the same
-  brute-force ranking exactly. At each idle,
+  brute-force ranking exactly, the model applying the clauses to its own
+  token lists. At each idle,
   `check_integrity` recomputes the index (O2): every generation's TermMeta
   and fences rows and blocks decode, within the page caps, fence counts and
   frontiers,
   to exactly its mentions' postings; each key's newest mention is its row's
-  fresh analysis; the live postings are a fresh fold's, as many as
+  fresh analysis; each generation's key filters hold every key it mentions;
+  its positions rows are exactly its mentions with terms, with their terms,
+  passages and term frequencies; the live postings are a fresh fold's, as many as
   `search.postings` counts for the rows; and the statistics'
   sums are the live passages, tokens and each term's postings. The live
   generations must also meet the cadence's bound. Each history also drives
@@ -357,7 +417,7 @@ Each query scores every row in the unprojected tail. Projector steps move those 
   its transaction loaded from packs (`store.tiered_faults`) are at most two
   per index row the query's own trace says it read (statistics totals,
   TermMeta and fences fetches, the closed blocks of each fence it scored,
-  mention fetches)
+  key filter rows, mention fetches, positions rows)
   plus one root per derived table it touched, since the fixture's trees are
   at most three pages tall. The first history ends by giving every row 20
   passages of `red` and querying it Cold for its top 1, which scores one
@@ -365,7 +425,10 @@ Each query scores every row in the unprojected tail. Projector steps move those 
   published, merged, rebuilt, tied two passages of a row, reached idle,
   replayed a merge and a generation, stopped a fold page on its postings
   limit, reopened its Tiered twin or loaded a
-  Cold frame in a look.
+  Cold frame in a look. It also fails if a query without a phrase read a
+  positions row, if no phrase query verified a generation's candidate, or if
+  under 1,000 (candidate, newer generation) pairs were masked or over 2% of
+  them fetched a mention the generation lacks.
 - `inline_split_crossings` folds 300 rows under 404-byte keys a page at a
   time, so `red` and `shrink` grow one open block, close blocks, and
   coarsen past the fences a fences page holds, and each `soloI`, a term of
@@ -375,7 +438,8 @@ Each query scores every row in the unprojected tail. Projector steps move those 
 - `packed_scores_rank_parity` projects 150 rows that carry their own
   analyses, with term frequencies 1 to 10^6, token counts 1 to 10^9, ties
   and a partial last block for every term, and checks each query against a
-  brute-force BM25 over those analyses, scores and key order exactly.
+  brute-force BM25 over those analyses, scores and key order exactly. The
+  outliers must pack as exceptions in at least one block.
 - `term_bound_drops_long_terms` checks hand-derived tokens at the 4-byte
   and default 255-byte bounds, including a term that folding pushes over,
   and an unsorted, repeated stop list. Over an index with an 8-byte bound,
@@ -387,7 +451,9 @@ Each query scores every row in the unprojected tail. Projector steps move those 
   low-scoring generations.
 - `sparse_filter_ranks_filtered_rows` filters 2,048 projected rows and four
   tail rows to 0.5% of their keys, requires the hits to equal brute-force
-  BM25 over the filter's rows, and reads each block at most once.
+  BM25 over the filter's rows, and reads each block at most once. A `Phrase`
+  on this index, which keeps no positions, must be refused even at `k = 0`.
 - `posting_block_varint_refuses_tenth_octet_overflow` corrupts a block's
   unit count, posting count and key length with a varint past 64 bits, and
-  requires the query to refuse it.
+  a column's exceptions with an index past the block, a zero high part and a
+  high part past 64 bits, and requires the query to refuse each.
