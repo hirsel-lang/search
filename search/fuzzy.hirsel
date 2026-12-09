@@ -145,7 +145,7 @@ fn expand_token(
     }
     let prefix = string.slice(token, 0, start)
     let upper: store.Bound[Term] = match after_prefix(token, start) {
-        Some(take end) => Excluded(Posting(take end, list.new())),
+        Some(take end) => Excluded(Posting(take end, list.new(), list.new())),
         None => Unbounded,
     }
     let mut lower = string.from(prefix)
@@ -153,7 +153,7 @@ fn expand_token(
         let mut terms = store.group_range(
             tx,
             stats,
-            Included(Posting(take lower, list.new())),
+            Included(Posting(take lower, list.new(), list.new())),
             clone(upper),
         )
             ?=> |e| Store(e)
@@ -161,7 +161,7 @@ fn expand_token(
             let Some((take group, totals)) = store.next_group(mut terms) ?=> |e| Store(e) else {
                 return Ok(())
             }
-            let Posting(take term, _) = take group else {
+            let Posting(take term, _, _) = take group else {
                 fail("search: a posting range returned a corpus or passage group")
             }
             match fuzzy_match(needle, term, start, edits) {
@@ -263,7 +263,13 @@ pub fn query_fuzzy[K, V](
         if list.len(terms) == 0 {
             continue
         }
-        let scoring = Scoring(terms: take terms, excluded: list.new(), params: params, mean: mean)
+        let scoring = Scoring(
+            terms: take terms,
+            excluded: list.new(),
+            phrases: list.new(),
+            params: params,
+            mean: mean,
+        )
         let found = query_ranked(
             tx,
             s,

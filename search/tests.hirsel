@@ -49,7 +49,7 @@ fn body_lines(body: String) -> List[(u64, String)] {
 }
 
 fn doc_terms(_id: u64, row: Doc) -> Result[search.Terms, Capacity] {
-    Ok(search.passages(search.tokenizer(stop_the()), body_lines(row.body)))
+    Ok(search.passages(search.positional(search.tokenizer(stop_the())), body_lines(row.body)))
 }
 
 fn open_docs(
@@ -71,7 +71,7 @@ fn open_docs(
         mut d,
         mut decl,
         "body",
-        search.tokenizer(take stop_words),
+        search.positional(search.tokenizer(take stop_words)),
         code.describe(doc_terms),
     ))
     let docs = result.unwrap(store.finish(mut d, take decl))
@@ -183,7 +183,7 @@ fn disk_search_schema(
         mut d,
         mut decl,
         "body",
-        search.tokenizer(stop_the()),
+        search.positional(search.tokenizer(stop_the())),
         code.describe(doc_terms),
     )?
     let docs = store.finish(mut d, take decl)?
@@ -640,7 +640,7 @@ fn run_query(
 }
 
 // The query's space-separated words as clauses: `+word` must hold, `-word`
-// must not, any other word should.
+// must not, `"one,two` is a phrase, any other word should.
 fn query_clauses(q: String) -> List[search.Clause] {
     let size = list.len(string.as_bytes(q))
     let mut clauses: List[search.Clause] = list.new()
@@ -656,6 +656,8 @@ fn query_clauses(q: String) -> List[search.Clause] {
                 list.push(mut clauses, search.Must(string.from(string.slice(q, start + 1, end))))
             } else if marker == 45u8 {
                 list.push(mut clauses, search.MustNot(string.from(string.slice(q, start + 1, end))))
+            } else if marker == 34u8 {
+                list.push(mut clauses, search.Phrase(string.from(string.slice(q, start + 1, end))))
             } else {
                 list.push(mut clauses, search.Should(string.from(string.slice(q, start, end))))
             }
@@ -663,6 +665,26 @@ fn query_clauses(q: String) -> List[search.Clause] {
         start = end + 1
     }
     take clauses
+}
+
+// Whether `phrase` is a run of `tokens`; an empty phrase is.
+fn holds_phrase(tokens: List[String], phrase: List[String]) -> bool {
+    let n = list.len(phrase)
+    if n == 0 {
+        return true
+    }
+    for start in 0u64 .. list.len(tokens) {
+        if start + n <= list.len(tokens) {
+            let mut run = true
+            for i in 0u64 .. n {
+                run = run && tokens[start + i] == phrase[i]
+            }
+            if run {
+                return true
+            }
+        }
+    }
+    false
 }
 
 fn holds_token(tokens: List[String], term: String) -> bool {
@@ -678,26 +700,33 @@ fn holds_token(tokens: List[String], term: String) -> bool {
 // lines, line i being passage i * i, tokenize each, count N (the passages),
 // the token sum and each scored query term's document frequency (the
 // passages that hold it), score each passage that holds a scored term,
-// every `+` term and no `-` term (scored terms are the unmarked and `+`
-// words' in first-appearance order, k1 = 1.2, b = 0.75), and sort by score
+// every `+` and phrase term, no `-` term and each phrase's tokens one after
+// another (scored terms are the unmarked, `+` and phrase words' in
+// first-appearance order, k1 = 1.2, b = 0.75), and sort by score
 // descending, then key, then passage.
 fn model_ranking(model: List[Option[String]], q: String) -> List[(u64, u64, f64)] {
     let analyzer = search.tokenizer(stop_the())
     let mut terms: List[String] = list.new()
     let mut required: List[String] = list.new()
     let mut barred: List[String] = list.new()
+    let mut phrases: List[List[String]] = list.new()
     for clause in query_clauses(q) {
         let (word, mark) = match view clause {
             search.Must(word) => (word, 1u64),
             search.Should(word) => (word, 0u64),
             search.MustNot(word) => (word, 2u64),
+            search.Phrase(word) => (word, 3u64),
         }
-        for take term in search.tokenize(analyzer, word) {
+        let words = search.tokenize(analyzer, word)
+        if mark == 3 {
+            list.push(mut phrases, clone(words))
+        }
+        for take term in take words {
             if mark == 2 {
                 list.push(mut barred, take term)
                 continue
             }
-            if mark == 1 {
+            if mark == 1 || mark == 3 {
                 list.push(mut required, clone(term))
             }
             if !holds_token(terms, term) {
@@ -764,6 +793,9 @@ fn model_ranking(model: List[Option[String]], q: String) -> List[(u64, u64, f64)
         }
         for term in barred {
             matched = matched && !holds_token(tokens, term)
+        }
+        for phrase in phrases {
+            matched = matched && holds_phrase(tokens, phrase)
         }
         if matched {
             list.push(mut ranking, (key, ordinal, score))
@@ -990,7 +1022,8 @@ type Diff {
     cold_looks: u64,
     probes: u64,
     mentions: u64,
-    misses: u64
+    misses: u64,
+    positions: u64
 }
 
 // A quantum's `Limits.postings`: from 1 posting, so most pages stop on the
@@ -1105,6 +1138,11 @@ fn draw_query(mut state: u64) -> String {
         match draw(mut state) % 6 {
             0 => string.push(mut q, "+"),
             1 => string.push(mut q, "-"),
+            2 => {
+                string.push(mut q, "\"")
+                string.push(mut q, words[draw(mut state) % 5])
+                string.push(mut q, ",")
+            },
             _ => {},
         }
         string.push(mut q, words[draw(mut state) % 5])
@@ -1261,6 +1299,7 @@ fn tiered_look(
         reads.blocks,
         reads.filters,
         reads.mentions,
+        reads.positions,
     ] {
         if rows != 0 {
             tables += 1
@@ -1272,15 +1311,26 @@ fn tiered_look(
         + reads.blocks
         + reads.filters
         + reads.mentions
+        + reads.positions
     if faults > 2 * rows + tables {
         fail("search O3: a Tiered look loaded more frames than its own reads reach")
     }
     if faults != 0 {
         tally.cold_looks += 1
     }
+    let mut phrased = false
+    for clause in query_clauses(q) {
+        if let search.Phrase(_) = view clause {
+            phrased = true
+        }
+    }
+    if !phrased && reads.positions != 0 {
+        fail("search differential: a query without a phrase read positions")
+    }
     tally.probes += reads.probes
     tally.mentions += reads.mentions
     tally.misses += reads.misses
+    tally.positions += reads.positions
     Ok(take hits)
 }
 
@@ -1380,6 +1430,7 @@ fn new_diff() -> Diff {
         probes: 0,
         mentions: 0,
         misses: 0,
+        positions: 0,
     )
 }
 
@@ -1720,6 +1771,9 @@ fn block_max_differential(
     // Key filters of 10 bits a key probed 7 times answer about 0.82% of
     // absent keys falsely (Bloom's (1 - e^(-7/10))^7), so a mention a
     // generation lacks is fetched for at most 2% of the pairs masked.
+    if tally.positions == 0 {
+        fail("search differential: no phrase query verified a generation's candidate")
+    }
     if tally.probes < 1000 || tally.misses * 50 > tally.probes {
         fail("search differential: key filters fetched absent mentions for over 2% of masked pairs")
     }
@@ -2446,6 +2500,25 @@ fn sparse_filter_ranks_filtered_rows(clock: Clock, random: Random) -> Result[(),
                     true
                 },
             )?
+            let mut phrase: List[search.Clause] = list.new()
+            list.push(mut phrase, search.Phrase(string.from("zeta zeta")))
+            let refused = search.query_boolean(
+                tx,
+                input.0,
+                phrase,
+                0,
+                search.defaults(),
+                search.Every,
+                scoped fn(key: u64) -> u64 {
+                    key
+                },
+                scoped fn(_id: u64) -> bool {
+                    true
+                },
+            )
+            if let Error(Missing(_)) = refused {} else {
+                fail("search filter: a phrase on an index without positions was not refused")
+            }
             Ok((take hits, search.generation_ids(tx, input.0)?))
         },
     ))

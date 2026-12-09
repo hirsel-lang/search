@@ -455,7 +455,8 @@ fn at_or_past[K](best: List[RankedHit[K]], raw: Bytes, passage: u64) -> bool {
 // required term holds no match and is passed; with required terms, the
 // rarest leads and a passage enters only when every required term holds it.
 // `metas` follows the scoring terms with the excluded terms, whose cursors
-// bound the windows alike and are read only at a passage that can enter.
+// bound the windows alike and are read only at a passage that can enter, as
+// is a row's positions row, once, when a phrase must hold.
 fn block_max_generation[K, V](
     mut best: List[RankedHit[K]],
     k: u64,
@@ -503,11 +504,19 @@ fn block_max_generation[K, V](
     // The last key asked about masking, and its answer.
     let mut mask_key: Bytes = list.new()
     let mut mask_answer: Option[bool] = None
+    // The last key whose positions were read, and them.
+    let mut place_key: Bytes = list.new()
+    let mut placed = false
+    let mut places = Analysis(passages: list.new(), terms: list.new(), positions: list.new())
     // Every posting at or before `low` is read.
     let mut low: Option[(Bytes, u64)] = None
     loop {
         let mut w = all
+        let mut live = false
         for i in 0u64 .. all {
+            if i < terms && cursors[i].at < list.len(cursors[i].fences) {
+                live = true
+            }
             if i < terms
                 && scoring.terms[i].required
                 && cursors[i].at == list.len(cursors[i].fences) {
@@ -518,7 +527,7 @@ fn block_max_generation[K, V](
                 w = i
             }
         }
-        if w == all {
+        if w == all || !live {
             return Ok(())
         }
         let end: Bytes = clone(cursors[w].fences[cursors[w].at].last)
@@ -724,6 +733,24 @@ fn block_max_generation[K, V](
                             }
                             catch_up(mut cursors[j], head, key, passage)
                             matches = !stands_at(cursors[j], head, key, passage)
+                        }
+                    }
+                    if matches && list.len(scoring.phrases) > 0 {
+                        if !placed || place_key != key {
+                            trace.positions += 1
+                            let Some(
+                                Positions(packed: take packed),
+                            ) = store.fetch(tx, s.derived.positions, (g, clone(key)))? else {
+                                return Error(MigrationFault)
+                            }
+                            places = unpack_positions(packed)?
+                            place_key = clone(key)
+                            placed = true
+                        }
+                        for phrase in scoring.phrases {
+                            if matches && !phrase_holds(places, phrase, passage)? {
+                                matches = false
+                            }
                         }
                     }
                 }

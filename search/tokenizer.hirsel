@@ -5,7 +5,9 @@
 pub opaque type Tokenizer: shareable + send {
     // Folded stop words, ascending, without repeats.
     stop: List[String],
-    max_term_bytes: u64
+    max_term_bytes: u64,
+    // Whether `passages` records each token's position in its passage.
+    positions: bool
 }
 
 /// The longest folded term, in UTF-8 bytes, that `tokenizer` keeps.
@@ -22,14 +24,25 @@ pub fn tokenizer(stop_words: List[String]) -> Tokenizer {
     }
     std.list.sort_ordered(mut stop)
     std.list.dedup(mut stop)
-    Tokenizer(stop: take stop, max_term_bytes: MAX_TERM_BYTES)
+    Tokenizer(stop: take stop, max_term_bytes: MAX_TERM_BYTES, positions: false)
 }
 
 /// `t` keeping only terms of at most `limit` folded UTF-8 bytes. A longer
 /// term is dropped whole, never split.
 pub fn max_term_bytes(take t: Tokenizer, limit: u64) -> Tokenizer {
-    let Tokenizer(stop: take stop, max_term_bytes: _) = take t
-    Tokenizer(stop: take stop, max_term_bytes: limit)
+    let Tokenizer(stop: take stop, max_term_bytes: _, positions: positions) = take t
+    Tokenizer(stop: take stop, max_term_bytes: limit, positions: positions)
+}
+
+/// `t` also recording each kept token's position in its passage, which a
+/// `Phrase` clause reads: an index `declare`d with a positional analyzer
+/// keeps the positions in `name.positions`, and only phrase queries read
+/// them. A position counts the kept tokens before it in its passage,
+/// across every text joined into the passage, so a dropped word separates
+/// no phrase.
+pub fn positional(take t: Tokenizer) -> Tokenizer {
+    let Tokenizer(stop: take stop, max_term_bytes: limit, positions: _) = take t
+    Tokenizer(stop: take stop, max_term_bytes: limit, positions: true)
 }
 
 pub fn tokenize(t: Tokenizer, text: String) -> List[String] {

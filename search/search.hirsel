@@ -12,11 +12,12 @@
 /// One part of a row's analysis, built only by `analyze` and `passages`.
 /// `Corpus` stands for the row's tokens, `Passages` for its passages, each an
 /// ordinal and a token count, and `Posting` for one distinct term with the
-/// ordinal and term frequency of each passage that holds it.
+/// ordinal and term frequency of each passage that holds it and, under a
+/// positional analyzer, the term's positions in each such passage.
 pub opaque type Term: shareable + send =
     Corpus
     | Passages(List[(u64, u64)])
-    | Posting(String, List[(u64, u64)])
+    | Posting(String, List[(u64, u64)], List[List[u64]])
 
 /// A row's analysis: `(Corpus, tokens)`, `(Passages(..), passages)`, then
 /// `(Posting(term, ..), passages holding term)` for each distinct term. The
@@ -25,10 +26,20 @@ pub type Terms = List[(Term, u64)]
 
 // A row as a generation holds it: its passages, each (ordinal, tokens) in
 // increasing ordinal, and per distinct term the (ordinal, tf) of each passage
-// that holds it, in increasing ordinal.
+// that holds it, in increasing ordinal, with, when the analyzer is
+// positional, each such passage's increasing positions of the term (one
+// list per term and passage), else no list at all.
 type Analysis {
     passages: List[(u64, u64)],
-    terms: List[(String, List[(u64, u64)])]
+    terms: List[(String, List[(u64, u64)])],
+    positions: List[List[List[u64]]]
+}
+
+// A row's positions as a generation of a positional index holds them
+// (README "Positions"): per term in the mention's order, each passage's
+// ordinal and positions.
+type Positions: codec + send {
+    packed: Bytes
 }
 
 // A row's analysis packed as README "Mentions" lays out, or a mask over
@@ -965,6 +976,8 @@ type Derived[K, V]: shareable + send {
     blocks: store.Table[(u32, String, Bytes, u64), PostingBlock],
     mentions: store.Table[(u32, Bytes), Mention],
     filters: store.Table[(u32, Bytes), KeyFilter],
+    positions: store.Table[(u32, Bytes), Positions],
+    positional: bool,
     primary: std.codec.Key[K],
     terms: StaticFn[fn(K, V) -> Result[Terms, Capacity]]
 }
@@ -1032,17 +1045,21 @@ pub fn passages(analyzer: Tokenizer, texts: List[(u64, String)]) -> Terms {
     let mut tally: List[u64] = list.new()
     let mut seen: List[u64] = list.new()
     let mut spans: List[(u64, u64)] = list.new()
+    // Per term, its positions in the open passage and in each closed one.
+    let mut open: List[List[u64]] = list.new()
+    let mut places: List[List[List[u64]]] = list.new()
     let mut tokens = 0u64
     for (ordinal, text) in texts {
         let n = list.len(spans)
         if n == 0 || ordinal > spans[n - 1].0 {
             if n > 0 {
-                close_passage(mut occurs, mut tally, mut seen, spans[n - 1].0)
+                close_passage(mut occurs, mut tally, mut seen, mut open, mut places, spans[n - 1].0)
             }
             list.push(mut spans, (ordinal, 0u64))
         }
         let said = tokenize(analyzer, text)
         let at = list.len(spans) - 1
+        let mut position = spans[at].1
         spans[at] = (spans[at].0, spans[at].1 + list.len(said))
         tokens += list.len(said)
         for take word in take said {
@@ -1057,16 +1074,22 @@ pub fn passages(analyzer: Tokenizer, texts: List[(u64, String)]) -> Terms {
                 map.insert(mut slots, take word, slot)
                 list.push(mut occurs, list.new())
                 list.push(mut tally, 0u64)
+                list.push(mut open, list.new())
+                list.push(mut places, list.new())
             }
             if tally[slot] == 0 {
                 list.push(mut seen, slot)
             }
             tally[slot] += 1
+            if analyzer.positions {
+                list.push(mut open[slot], position)
+            }
+            position += 1
         }
     }
     let n = list.len(spans)
     if n > 0 {
-        close_passage(mut occurs, mut tally, mut seen, spans[n - 1].0)
+        close_passage(mut occurs, mut tally, mut seen, mut open, mut places, spans[n - 1].0)
     }
     let mut parts: Terms = list.with_capacity(list.len(order) + 2)
     list.push(mut parts, (Corpus, tokens))
@@ -1074,24 +1097,43 @@ pub fn passages(analyzer: Tokenizer, texts: List[(u64, String)]) -> Terms {
     let mut slot = 0u64
     for take term in take order {
         let found = replace(mut occurs[slot], list.new())
+        let at = replace(mut places[slot], list.new())
         let count = list.len(found)
-        list.push(mut parts, (Posting(take term, take found), count))
+        list.push(
+            mut parts,
+            (
+                Posting(
+                    take term,
+                    take found,
+                    if analyzer.positions {
+                        take at
+                    } else {
+                        list.new()
+                    },
+                ),
+                count,
+            ),
+        )
         slot += 1
     }
     take parts
 }
 
-// Records the passage `ordinal` for each term `seen` in it, with its tally,
-// and clears both for the next passage.
+// Records the passage `ordinal` for each term `seen` in it, with its tally
+// and positions, and clears them for the next passage.
 fn close_passage(
     mut occurs: List[List[(u64, u64)]],
     mut tally: List[u64],
     mut seen: List[u64],
+    mut open: List[List[u64]],
+    mut places: List[List[List[u64]]],
     ordinal: u64,
 ) {
     for slot in seen {
         list.push(mut occurs[slot], (ordinal, tally[slot]))
         tally[slot] = 0
+        let at = replace(mut open[slot], list.new())
+        list.push(mut places[slot], take at)
     }
     list.clear(mut seen)
 }
@@ -1101,7 +1143,7 @@ fn close_passage(
 /// ordinal and term frequency of each passage that holds it, in increasing
 /// ordinal. None when the passages are out of order, a term repeats or holds
 /// no passage, a term frequency is zero, or a term names a passage the row
-/// lacks.
+/// lacks. The analysis holds no positions, so a positional index refuses it.
 pub fn counted(
     take spans: List[(u64, u64)],
     take terms: List[(String, List[(u64, u64)])],
@@ -1137,7 +1179,7 @@ pub fn counted(
     list.push(mut parts, (Passages(take spans), held))
     for take (take term, take occurs) in take terms {
         let count = list.len(occurs)
-        list.push(mut parts, (Posting(take term, take occurs), count))
+        list.push(mut parts, (Posting(take term, take occurs, list.new()), count))
     }
     Some(take parts)
 }
@@ -1147,7 +1189,7 @@ pub fn counted(
 pub fn postings(terms: Terms) -> u64 {
     let mut count = 0u64
     for (part, _) in terms {
-        if let Posting(_, occurs) = view part {
+        if let Posting(_, occurs, _) = view part {
             count += list.len(occurs)
         }
     }
@@ -1161,7 +1203,7 @@ fn encode_group(t: Term, out: std.codec.KeySink) {
     match t {
         Corpus => std.key_sink.write_u8(CORPUS_TAG, out),
         Passages(_) => std.key_sink.write_u8(PASSAGES_TAG, out),
-        Posting(term, _) => {
+        Posting(term, _, _) => {
             std.key_sink.write_u8(POSTING_TAG, out)
             std.key_sink.write_string(term, out)
         },
@@ -1173,7 +1215,7 @@ fn decode_group(raw: Bytes, mut at: u64) -> Result[Term, std.codec.DecodeError] 
     match std.codec.take_key_u8(raw, mut at)? {
         0u8 => Ok(Corpus),
         1u8 => Ok(Passages(list.new())),
-        2u8 => Ok(Posting(std.codec.take_key_string(raw, mut at)?, list.new())),
+        2u8 => Ok(Posting(std.codec.take_key_string(raw, mut at)?, list.new(), list.new())),
         _ => Error(Invalid(start)),
     }
 }
@@ -1242,12 +1284,17 @@ pub fn declare[K, V](
     let filter_key: std.codec.Key[(u32, Bytes)] = std.codec.key_of()
     let filter_value: std.codec.Codec[KeyFilter] = std.codec.of()
     let filters = sub_table(mut d, name, ".filters", take filter_key, take filter_value)?
+    let positions_key: std.codec.Key[(u32, Bytes)] = std.codec.key_of()
+    let positions_value: std.codec.Codec[Positions] = std.codec.of()
+    let positions = sub_table(mut d, name, ".positions", take positions_key, take positions_value)?
     let derived = Derived(
         meta: take meta,
         fences: take fences,
         blocks: take blocks,
         mentions: take mentions,
         filters: take filters,
+        positions: take positions,
+        positional: analyzer.positions,
         primary: store.key_codec(docs),
         terms: terms,
     )
@@ -1306,7 +1353,8 @@ pub fn set_residency[K, V](
     let (_, blocks) = store.table_identity(s.derived.blocks)
     let (_, mentions) = store.table_identity(s.derived.mentions)
     let (_, filters) = store.table_identity(s.derived.filters)
-    for id in [stats, meta, fences, blocks, mentions, filters] {
+    let (_, positions) = store.table_identity(s.derived.positions)
+    for id in [stats, meta, fences, blocks, mentions, filters, positions] {
         store.set_residency(mut db, id, r)?
     }
     Ok(())
@@ -1434,7 +1482,138 @@ fn unpack_analysis(b: Bytes) -> Result[Analysis, store.Error] {
     if at != list.len(b) {
         return Error(MigrationFault)
     }
-    Ok(Analysis(passages: take spans, terms: take held))
+    Ok(Analysis(passages: take spans, terms: take held, positions: list.new()))
+}
+
+// A row's positions as `Positions` packs them (README "Positions"), from
+// `a`, which holds them.
+fn pack_positions(a: Analysis) -> Bytes {
+    let mut out: Bytes = list.new()
+    put_varint(mut out, list.len(a.terms))
+    for t in 0u64 .. list.len(a.terms) {
+        let text = string.as_bytes(a.terms[t].0)
+        put_varint(mut out, list.len(text))
+        list.append(mut out, text)
+        let occurs = view a.terms[t].1
+        put_varint(mut out, list.len(occurs))
+        for o in 0u64 .. list.len(occurs) {
+            let before = if o == 0 {
+                0u64
+            } else {
+                occurs[o - 1].0
+            }
+            put_ordinal(mut out, o == 0, before, occurs[o].0)
+            let places = view a.positions[t][o]
+            put_varint(mut out, list.len(places) - 1)
+            for p in 0u64 .. list.len(places) {
+                put_ordinal(
+                    mut out,
+                    p == 0,
+                    if p == 0 {
+                        0u64
+                    } else {
+                        places[p - 1]
+                    },
+                    places[p],
+                )
+            }
+        }
+    }
+    take out
+}
+
+// The positions `pack_positions` packed as an analysis without passages,
+// each term's passages paired with their position counts, refusing bytes it
+// cannot have written.
+fn unpack_positions(b: Bytes) -> Result[Analysis, store.Error] {
+    let mut at = 0u64
+    let terms = take_varint(b, mut at)?
+    if terms > list.len(b) {
+        return Error(MigrationFault)
+    }
+    let mut held: List[(String, List[(u64, u64)])] = list.with_capacity(terms)
+    let mut positions: List[List[List[u64]]] = list.with_capacity(terms)
+    for _ in 0u64 .. terms {
+        let size = take_varint(b, mut at)?
+        if size > list.len(b) - at {
+            return Error(MigrationFault)
+        }
+        let Ok(term) = string.from_utf8(clone(list.slice(b, at, at + size))) else {
+            return Error(MigrationFault)
+        }
+        at += size
+        let n = take_varint(b, mut at)?
+        if n == 0 || n > list.len(b) {
+            return Error(MigrationFault)
+        }
+        let mut occurs: List[(u64, u64)] = list.with_capacity(n)
+        let mut lists: List[List[u64]] = list.with_capacity(n)
+        let mut previous = 0u64
+        for i in 0u64 .. n {
+            let ordinal = take_ordinal(b, mut at, i == 0, previous)?
+            let Some(count) = int.checked_add(take_varint(b, mut at)?, 1u64) else {
+                return Error(MigrationFault)
+            }
+            if count > list.len(b) {
+                return Error(MigrationFault)
+            }
+            let mut places: List[u64] = list.with_capacity(count)
+            let mut last = 0u64
+            for p in 0u64 .. count {
+                last = take_ordinal(b, mut at, p == 0, last)?
+                list.push(mut places, last)
+            }
+            list.push(mut occurs, (ordinal, count))
+            list.push(mut lists, take places)
+            previous = ordinal
+        }
+        list.push(mut held, (take term, take occurs))
+        list.push(mut positions, take lists)
+    }
+    if at != list.len(b) {
+        return Error(MigrationFault)
+    }
+    Ok(Analysis(passages: list.new(), terms: take held, positions: take positions))
+}
+
+// Whether `places` holds `p`; `places` increases.
+fn holds_place(places: List[u64], p: u64) -> bool {
+    result.is_ok(std.list.binary_search(places, p))
+}
+
+// Whether passage `ordinal` of `a` holds `phrase`'s terms at consecutive
+// positions, refusing an analysis without positions.
+fn phrase_holds(a: Analysis, phrase: List[String], ordinal: u64) -> Result[bool, store.Error] {
+    if list.len(a.positions) != list.len(a.terms) {
+        return Error(MigrationFault)
+    }
+    let mut lists: List[List[u64]] = list.with_capacity(list.len(phrase))
+    for word in phrase {
+        let mut found = false
+        for t in 0u64 .. list.len(a.terms) {
+            if !found && a.terms[t].0 == word {
+                for o in 0u64 .. list.len(a.terms[t].1) {
+                    if a.terms[t].1[o].0 == ordinal {
+                        list.push(mut lists, clone(a.positions[t][o]))
+                        found = true
+                    }
+                }
+            }
+        }
+        if !found {
+            return Ok(false)
+        }
+    }
+    for start in lists[0] {
+        let mut all = true
+        for i in 1u64 .. list.len(lists) {
+            all = all && holds_place(lists[i], start + i)
+        }
+        if all {
+            return Ok(true)
+        }
+    }
+    Ok(false)
 }
 
 // A row's analysis from `terms`' result. Its passages and each term's
@@ -1446,6 +1625,8 @@ fn analysis_of(take parts: Result[Terms, Capacity]) -> Result[Analysis, store.Er
     }
     let mut given: Option[List[(u64, u64)]] = None
     let mut held: List[(String, List[(u64, u64)])] = list.new()
+    let mut positions: List[List[List[u64]]] = list.new()
+    let mut placed = 0u64
     for take (take part, _) in take terms {
         match take part {
             Corpus => {},
@@ -1455,7 +1636,13 @@ fn analysis_of(take parts: Result[Terms, Capacity]) -> Result[Analysis, store.Er
                 }
                 given = Some(take found)
             },
-            Posting(take term, take occurs) => list.push(mut held, (take term, take occurs)),
+            Posting(take term, take occurs, take places) => {
+                if list.len(places) > 0 {
+                    placed += 1
+                }
+                list.push(mut held, (take term, take occurs))
+                list.push(mut positions, take places)
+            },
         }
     }
     let Some(take spans) = take given else {
@@ -1480,7 +1667,33 @@ fn analysis_of(take parts: Result[Terms, Capacity]) -> Result[Analysis, store.Er
             }
         }
     }
-    Ok(Analysis(passages: take spans, terms: take held))
+    if placed == 0 {
+        return Ok(Analysis(passages: take spans, terms: take held, positions: list.new()))
+    }
+    if placed != list.len(held) {
+        return Error(MigrationFault)
+    }
+    for t in 0u64 .. list.len(held) {
+        let occurs = view held[t].1
+        if list.len(positions[t]) != list.len(occurs) {
+            return Error(MigrationFault)
+        }
+        for o in 0u64 .. list.len(occurs) {
+            let places = view positions[t][o]
+            let Some(index) = passage_index(spans, occurs[o].0) else {
+                return Error(MigrationFault)
+            }
+            if list.len(places) != occurs[o].1 || places[list.len(places) - 1] >= spans[index].1 {
+                return Error(MigrationFault)
+            }
+            for p in 1u64 .. list.len(places) {
+                if places[p] <= places[p - 1] {
+                    return Error(MigrationFault)
+                }
+            }
+        }
+    }
+    Ok(Analysis(passages: take spans, terms: take held, positions: take positions))
 }
 
 fn key_bytes[K](primary: std.codec.Key[K], key: K) -> Bytes {
@@ -2020,6 +2233,17 @@ fn fold_change[K, V](
         Some(value) => {
             let analysis = analysis_of((code.callable(env.terms))(delta.key, value))?
             store.put(mut tx, env.mentions, (g, clone(raw)), Present(pack_analysis(analysis)))?
+            if env.positional && list.len(analysis.terms) > 0 {
+                if list.len(analysis.positions) == 0 {
+                    return Error(MigrationFault)
+                }
+                store.put(
+                    mut tx,
+                    env.positions,
+                    (g, clone(raw)),
+                    Positions(packed: pack_positions(analysis)),
+                )?
+            }
             Ok(Some(folded(take raw, analysis)?))
         },
     }
@@ -2142,6 +2366,11 @@ fn fold_merge[K, V](
                 Present(packed) => Some(folded(clone(key), unpack_analysis(packed)?)?),
             }
             store.put(mut out, env.mentions, (merge.into, clone(key)), take mention)?
+            if let Some(kept) = view row {
+                if env.positional && list.len(kept.terms) > 0 {
+                    copy_positions(mut out, env, merge, key)?
+                }
+            }
             match take row {
                 None => Ok(0),
                 Some(take kept) => {
@@ -2155,6 +2384,28 @@ fn fold_merge[K, V](
     write_filter(mut tx, env, merge.into, log.finish(take written))?
     write_rows(mut tx, env, merge.into, log.finish(take present))?
     Ok(resume)
+}
+
+// Copies `key`'s positions into `merge.into` from the newest input holding
+// them, the input whose mention the merge keeps: a positional generation
+// holds a row's positions exactly when it mentions the row with a term.
+fn copy_positions[K, V](
+    mut out: store.Tx,
+    env: Derived[K, V],
+    merge: store.Merge,
+    key: Bytes,
+) -> Result[(), store.Error] {
+    let n = list.len(merge.inputs)
+    let mut keys: List[(u32, Bytes)] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut keys, (merge.inputs[n - 1 - i], clone(key)))
+    }
+    for take found in store.fetch_many(out, env.positions, take keys)? {
+        if let Some(take held) = take found {
+            return store.put(mut out, env.positions, (merge.into, clone(key)), take held)
+        }
+    }
+    Error(MigrationFault)
 }
 
 // Deletes at most `rows` rows of `t` in [low, high); true while rows remain.
@@ -2209,6 +2460,9 @@ fn fold_drop[K, V](
         return Ok(true)
     }
     if drop_rows(mut tx, env.filters, (g, list.new()), (next, list.new()), limits.rows)? {
+        return Ok(true)
+    }
+    if drop_rows(mut tx, env.positions, (g, list.new()), (next, list.new()), limits.rows)? {
         return Ok(true)
     }
     drop_rows(mut tx, env.mentions, (g, list.new()), (next, list.new()), limits.rows)
@@ -2502,18 +2756,20 @@ type Weighted {
 }
 
 // What scores one passage: the query's terms, the terms no matching passage
-// holds, the parameters and the corpus's mean passage length, all from the
+// holds, the phrases each matching passage holds at consecutive positions,
+// the parameters and the corpus's mean passage length, all from the
 // statistics the transaction sees.
 type Scoring {
     terms: List[Weighted],
     excluded: List[String],
+    phrases: List[List[String]],
     params: Bm25,
     mean: f64
 }
 
 // Whether a query clause constrains a passage beyond holding a term.
 fn constrained(scoring: Scoring) -> bool {
-    if list.len(scoring.excluded) > 0 {
+    if list.len(scoring.excluded) > 0 || list.len(scoring.phrases) > 0 {
         return true
     }
     for weighted in scoring.terms {
@@ -2539,20 +2795,25 @@ fn holds_term(analysis: Analysis, term: String, ordinal: u64) -> bool {
     false
 }
 
-// Whether passage `ordinal` of `analysis` holds every required term and no
-// excluded one.
-fn clauses_hold(scoring: Scoring, analysis: Analysis, ordinal: u64) -> bool {
+// Whether passage `ordinal` of `analysis` holds every required term, no
+// excluded one and every phrase.
+fn clauses_hold(scoring: Scoring, analysis: Analysis, ordinal: u64) -> Result[bool, store.Error] {
     for weighted in scoring.terms {
         if weighted.required && !holds_term(analysis, weighted.term, ordinal) {
-            return false
+            return Ok(false)
         }
     }
     for term in scoring.excluded {
         if holds_term(analysis, term, ordinal) {
-            return false
+            return Ok(false)
         }
     }
-    true
+    for phrase in scoring.phrases {
+        if !phrase_holds(analysis, phrase, ordinal)? {
+            return Ok(false)
+        }
+    }
+    Ok(true)
 }
 
 fn length_norm(scoring: Scoring, length: u64) -> f64 {
@@ -2677,7 +2938,7 @@ fn score_row[K, V](
     if constrained(scoring) {
         let mut kept: List[(u64, f64)] = list.with_capacity(list.len(scores))
         for (ordinal, score) in scores {
-            if clauses_hold(scoring, analysis, ordinal) {
+            if clauses_hold(scoring, analysis, ordinal)? {
                 list.push(mut kept, (ordinal, score))
             }
         }
@@ -2806,11 +3067,22 @@ type Trace {
     filters: u64,
     mentions: u64,
     probes: u64,
-    misses: u64
+    misses: u64,
+    positions: u64
 }
 
 fn no_trace() -> Trace {
-    Trace(stats: 0, metas: 0, fences: 0, blocks: 0, filters: 0, mentions: 0, probes: 0, misses: 0)
+    Trace(
+        stats: 0,
+        metas: 0,
+        fences: 0,
+        blocks: 0,
+        filters: 0,
+        mentions: 0,
+        probes: 0,
+        misses: 0,
+        positions: 0,
+    )
 }
 
 // Generation `g`'s key filters, read in one range.
@@ -2872,15 +3144,17 @@ fn document_frequency(
     mut trace: Trace,
 ) -> Result[u64, store.Error] {
     trace.stats += 1
-    Ok(store.totals(tx, stats, Posting(term, list.new()))?.sum)
+    Ok(store.totals(tx, stats, Posting(term, list.new(), list.new()))?.sum)
 }
 
 /// One clause of a Boolean query over the terms its text analyzes to: a
-/// matching passage holds every `Must` term, no `MustNot` term and, when no
-/// clause is `Must`, some `Should` term. It scores as BM25 over its `Must`
-/// and `Should` terms in first-appearance order; `MustNot` terms are not
-/// scored.
-pub type Clause = Must(String) | Should(String) | MustNot(String)
+/// matching passage holds every `Must` term, no `MustNot` term, every
+/// `Phrase`'s terms at consecutive positions and, when no clause is `Must`
+/// or `Phrase`, some `Should` term. It scores as BM25 over its `Must`,
+/// `Phrase` and `Should` terms in first-appearance order, each once, a
+/// phrase's terms as `Must` terms; `MustNot` terms are not scored. A
+/// `Phrase` needs an index `declare`d with a `positional` analyzer.
+pub type Clause = Must(String) | Should(String) | MustNot(String) | Phrase(String)
 
 // The query's terms with a nonzero document frequency, their weights and
 // whether a passage must hold them, and the terms it must not hold; None
@@ -2901,14 +3175,20 @@ fn clauses_scoring[K, V](
     let mut asked: Map[String, Option[u64]] = map.new()
     let mut terms: List[Weighted] = list.new()
     let mut excluded: List[String] = list.new()
+    let mut phrases: List[List[String]] = list.new()
     let mut barred: std.set.Set[String] = std.set.new()
     for clause in clauses {
-        let (text, required) = match view clause {
-            Must(text) => (text, Some(true)),
-            Should(text) => (text, Some(false)),
-            MustNot(text) => (text, None),
+        let (text, required, phrase) = match view clause {
+            Must(text) => (text, Some(true), false),
+            Should(text) => (text, Some(false), false),
+            MustNot(text) => (text, None, false),
+            Phrase(text) => (text, Some(true), true),
         }
-        for take term in tokenize(s.analyzer, text) {
+        let words = tokenize(s.analyzer, text)
+        if phrase && list.len(words) > 1 {
+            list.push(mut phrases, clone(words))
+        }
+        for take term in take words {
             let Some(must) = required else {
                 if std.set.insert(mut barred, clone(term)) {
                     list.push(mut excluded, take term)
@@ -2952,7 +3232,13 @@ fn clauses_scoring[K, V](
     if list.len(terms) == 0 {
         return Ok(None)
     }
-    Ok(Some(Scoring(terms: take terms, excluded: take excluded, params: params, mean: mean)))
+    Ok(Some(Scoring(
+        terms: take terms,
+        excluded: take excluded,
+        phrases: take phrases,
+        params: params,
+        mean: mean,
+    )))
 }
 
 // The query's terms with a nonzero document frequency and their weights,
@@ -2999,6 +3285,13 @@ fn query_traced_boolean[K, V](
     allows: scoped fn(K) -> bool,
     mut trace: Trace,
 ) -> Result[List[Hit[K]], store.Error] {
+    if !s.derived.positional {
+        for clause in clauses {
+            if let Phrase(_) = view clause {
+                return Error(Missing(suffixed(s.name, ".positions")))
+            }
+        }
+    }
     if k == 0 {
         return Ok(list.new())
     }
@@ -3063,7 +3356,13 @@ pub fn query_rarest[K, V](
         mut terms,
         Weighted(term: take term, weight: inverse_frequency(documents, df), required: false),
     )
-    let scoring = Scoring(terms: take terms, excluded: list.new(), params: params, mean: mean)
+    let scoring = Scoring(
+        terms: take terms,
+        excluded: list.new(),
+        phrases: list.new(),
+        params: params,
+        mean: mean,
+    )
     query_ranked(
         tx,
         s,

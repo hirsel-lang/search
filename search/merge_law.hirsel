@@ -11,7 +11,11 @@ pub fn check_merge_page[K, V](mut db: store.Db, s: Text[K, V]) -> Result[(), sto
             let mentions = view env.derived.mentions
             let mut spans: List[(u64, u64)] = list.new()
             list.push(mut spans, (0u64, 1u64))
-            let present = pack_analysis(Analysis(passages: take spans, terms: list.new()))
+            let present = pack_analysis(Analysis(
+                passages: take spans,
+                terms: list.new(),
+                positions: list.new(),
+            ))
             store.put(mut tx, mentions, (1u32, b"a"), Masked)?
             store.put(mut tx, mentions, (1u32, b"a\x00"), Present(take present))?
             store.put(mut tx, mentions, (2u32, b"a\x00"), Masked)
@@ -61,8 +65,8 @@ pub fn check_merge_page[K, V](mut db: store.Db, s: Text[K, V]) -> Result[(), sto
 /// totals, TermMeta fetches, fences fetches, the closed posting blocks of the
 /// fences it scored, the key filters it probed and mention fetches, with the
 /// (candidate, newer generation) pairs it masked and the fetched mentions
-/// a generation lacked, each counted where the query asks
-/// for the row.
+/// a generation lacked, and the rows' positions it read to verify phrases,
+/// each counted where the query asks for the row.
 pub type QueryReads {
     stats: u64,
     metas: u64,
@@ -71,7 +75,8 @@ pub type QueryReads {
     filters: u64,
     mentions: u64,
     probes: u64,
-    misses: u64
+    misses: u64,
+    positions: u64
 }
 
 // `query_boolean` over every row, and the index rows it read.
@@ -108,6 +113,7 @@ pub fn query_reads[K, V](
             mentions: trace.mentions,
             probes: trace.probes,
             misses: trace.misses,
+            positions: trace.positions,
         ),
     ))
 }
@@ -558,6 +564,7 @@ pub fn check_integrity[K, V](tx: store.Tx, s: Text[K, V]) -> Result[(), store.Er
         let mut expected: List[Bytes] = list.new()
         let mut probe = no_trace()
         let filters = generation_filters(tx, s, g, mut probe)?
+        let mut placed = 0u64
         {
             let low: store.Bound[(u32, Bytes)] = Included((g, list.new()))
             let high: store.Bound[(u32, Bytes)] = Excluded((g + 1, list.new()))
@@ -569,6 +576,21 @@ pub fn check_integrity[K, V](tx: store.Tx, s: Text[K, V]) -> Result[(), store.Er
                 let newest = std.set.insert(mut seen, clone(key.1))
                 if let Present(packed) = view mention {
                     let analysis = unpack_analysis(packed)?
+                    if s.derived.positional && list.len(analysis.terms) > 0 {
+                        placed += 1
+                        let Some(
+                            Positions(packed: take held),
+                        ) = store.fetch(tx, s.derived.positions, clone(key))? else {
+                            fail(
+                                "search integrity: a positional generation lacks a row's positions",
+                            )
+                        }
+                        if unpack_positions(held)?.terms != analysis.terms {
+                            fail(
+                                "search integrity: a row's positions differ from its mention's terms",
+                            )
+                        }
+                    }
                     analysis_lines(mut expected, key.1, analysis)
                     if newest {
                         let _ = std.set.insert(mut owned, clone(key.1))
@@ -579,6 +601,23 @@ pub fn check_integrity[K, V](tx: store.Tx, s: Text[K, V]) -> Result[(), store.Er
                         }
                     }
                 }
+            }
+        }
+        {
+            let mut rows = store.range(
+                tx,
+                s.derived.positions,
+                Included((g, list.new())),
+                Excluded((g + 1, list.new())),
+            )?
+            let mut held = 0u64
+            while let Some(_) = store.next_in(tx, mut rows)? {
+                held += 1
+            }
+            if held != placed {
+                fail(
+                    "search integrity: a generation holds positions rows for rows it does not position",
+                )
             }
         }
         let mut decoded: List[Bytes] = list.new()
@@ -656,7 +695,7 @@ pub fn check_integrity[K, V](tx: store.Tx, s: Text[K, V]) -> Result[(), store.Er
         fail("search integrity: the corpus sums differ from the live passages")
     }
     for (term, count) in frequency {
-        if store.totals(tx, s.stats, Posting(clone(term), list.new()))?.sum != count {
+        if store.totals(tx, s.stats, Posting(clone(term), list.new(), list.new()))?.sum != count {
             fail("search integrity: a term's statistics differ from its live postings")
         }
     }
