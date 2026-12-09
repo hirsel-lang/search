@@ -184,3 +184,362 @@ fn hand_fusions() -> Result[(), ()] {
     repeats()
     Ok(())
 }
+
+type Doc: codec + send {
+    tf: u64,
+    code: i8
+}
+
+// One passage of 1,000 tokens holding `red` tf times, so every row has the
+// same length and BM25 ranks rows by tf alone.
+fn doc_terms(_id: u64, row: Doc) -> Result[search.Terms, Capacity] {
+    let mut spans: List[(u64, u64)] = list.new()
+    list.push(mut spans, (0u64, 1000u64))
+    let mut terms: List[(String, List[(u64, u64)])] = list.new()
+    if row.tf != 0 {
+        let mut occurs: List[(u64, u64)] = list.new()
+        list.push(mut occurs, (0u64, row.tf))
+        list.push(mut terms, (string.from("red"), take occurs))
+    }
+    Ok(option.unwrap(search.counted(take spans, take terms)))
+}
+
+fn doc_code(_id: u64, row: Doc) -> Result[List[i8], Capacity] {
+    let mut out: List[i8] = list.new()
+    list.push(mut out, row.code)
+    Ok(take out)
+}
+
+fn doc_ordinal(id: u64) -> u64 {
+    id
+}
+
+// Rows 0..150 rank i + 1 lexically (tf 200 - i) and (7i + 3) mod 150 + 6
+// by vector; rows 150..155 hold no `red` and rank 1..5 by vector.
+fn fixture_rows() -> List[Doc] {
+    let mut rows: List[Doc] = list.new()
+    for i in 0u64 .. 150 {
+        let place: i64 = int.truncate((7 * i + 3) % 150)
+        list.push(mut rows, Doc(tf: 200 - i, code: int.narrow(120 - place)))
+    }
+    for i in 0u64 .. 5 {
+        let top: i64 = int.truncate(i)
+        list.push(mut rows, Doc(tf: 0, code: int.narrow(125 - top)))
+    }
+    take rows
+}
+
+// The keys of `rows` that `admits` keeps, best first by `better`, cut at
+// `depth`: the leg as the README specifies it, sorted by hand.
+fn leg(rows: List[Doc], depth: u64, lexical: bool, admits: scoped fn(u64) -> bool) -> List[u64] {
+    let mut keys: List[u64] = list.new()
+    for key in 0u64 .. list.len(rows) {
+        if admits(key) && (!lexical || rows[key].tf != 0) {
+            list.push(mut keys, key)
+        }
+    }
+    // Insertion sort: larger tf (or code) first, then smaller key.
+    for i in 1u64 .. list.len(keys) {
+        let mut j = i
+        while j > 0 {
+            let a = keys[j - 1]
+            let b = keys[j]
+            let worse = if lexical {
+                rows[a].tf < rows[b].tf
+            } else {
+                rows[a].code < rows[b].code
+            }
+            if !worse {
+                break
+            }
+            let _ = list.set(mut keys, j - 1, b)
+            let _ = list.set(mut keys, j, a)
+            j -= 1
+        }
+    }
+    list.truncate(mut keys, depth)
+    take keys
+}
+
+fn rank_in(keys: List[u64], key: u64) -> u64 {
+    for i in 0u64 .. list.len(keys) {
+        if keys[i] == key {
+            return i + 1
+        }
+    }
+    0
+}
+
+// BM25's tf factor at equal lengths, the part min-max calibration keeps.
+fn saturation(tf: u64) -> f64 {
+    let x: f64 = float.from_int(tf)
+    x / (x + 1.2)
+}
+
+type Expected = (u64, u64, u64, f64)
+
+// The fused top k by hand: RRF as cross-multiplied u64 fractions, or the
+// calibrated legs, each a key, its two ranks and its score.
+fn expected(
+    rows: List[Doc],
+    k: u64,
+    fusion: hybrid.Fusion,
+    admits: scoped fn(u64) -> bool,
+) -> List[Expected] {
+    let depth = if 4 * k > 100 {
+        4 * k
+    } else {
+        100u64
+    }
+    let words = leg(rows, depth, true, admits)
+    let near = leg(rows, depth, false, admits)
+    let mut all: List[Expected] = list.new()
+    for key in 0u64 .. list.len(rows) {
+        let l = rank_in(words, key)
+        let v = rank_in(near, key)
+        if l == 0 && v == 0 {
+            continue
+        }
+        let score = match fusion {
+            Rrf(c, wl, wv) => {
+                let mut s: f64 = 0.0
+                if l != 0 {
+                    s += float.from_int(wl) / float.from_int(c + l)
+                }
+                if v != 0 {
+                    s += float.from_int(wv) / float.from_int(c + v)
+                }
+                s
+            },
+            Calibrated(wl, wv) => {
+                let top = saturation(rows[words[0]].tf)
+                let bottom = saturation(rows[words[list.len(words) - 1]].tf)
+                let high: f64 = float.from_int(rows[near[0]].code)
+                let low: f64 = float.from_int(rows[near[list.len(near) - 1]].code)
+                let mut s: f64 = 0.0
+                if l != 0 {
+                    s += wl * ((saturation(rows[key].tf) - bottom) / (top - bottom))
+                }
+                if v != 0 {
+                    let x: f64 = float.from_int(rows[key].code)
+                    s += wv * ((x - low) / (high - low))
+                }
+                s
+            },
+        }
+        list.push(mut all, (key, l, v, score))
+    }
+    // Insertion sort by the exact order: RRF compares fractions, so
+    // cross-multiply; calibrated scores compare as floats. Ties by key.
+    for i in 1u64 .. list.len(all) {
+        let mut j = i
+        while j > 0 {
+            let a = all[j - 1]
+            let b = all[j]
+            let behind = match fusion {
+                Rrf(c, wl, wv) => {
+                    let (an, ad) = rrf_fraction(c, wl, wv, a.1, a.2)
+                    let (bn, bd) = rrf_fraction(c, wl, wv, b.1, b.2)
+                    an * bd < bn * ad || (an * bd == bn * ad && b.0 < a.0)
+                },
+                Calibrated(_, _) => float.lt(a.3, b.3) || (float.eq(a.3, b.3) && b.0 < a.0),
+            }
+            if !behind {
+                break
+            }
+            let _ = list.set(mut all, j - 1, b)
+            let _ = list.set(mut all, j, a)
+            j -= 1
+        }
+    }
+    list.truncate(mut all, k)
+    take all
+}
+
+// wl / (c + l) + wv / (c + v) as numerator and denominator, a zero rank
+// adding nothing.
+fn rrf_fraction(c: u64, wl: u64, wv: u64, l: u64, v: u64) -> (u64, u64) {
+    let dl = if l == 0 {
+        1u64
+    } else {
+        c + l
+    }
+    let dv = if v == 0 {
+        1u64
+    } else {
+        c + v
+    }
+    let nl = if l == 0 {
+        0u64
+    } else {
+        wl
+    }
+    let nv = if v == 0 {
+        0u64
+    } else {
+        wv
+    }
+    (nl * dv + nv * dl, dl * dv)
+}
+
+/// bug: a leg is cut at k (or any depth but max(4k, 100)) before fusion, a
+/// row both legs return is fused as two rows or loses a rank, a vector-only
+/// row is dropped, a weight is ignored, calibration normalizes over the
+/// wrong rows, or the prefilter reaches only one leg. Every expected hit is
+/// sorted and fused by hand from the fixture's ranks. At k = 1 row 0 wins
+/// with ranks 1 and 9, so a vector leg cut at k loses its rank 9; cutting
+/// at k, at 4k without the floor of 100, or at 100 without 4k each changes
+/// at least one checked case (one of them calibrated at k = 26, where the
+/// 101st to 104th rows move the leg's lowest score).
+@test
+fn dual_leg_query_fuses_oversampled_legs(clock: Clock, random: Random) -> Result[(), ()] waits {
+    let mut db = result
+        .unwrap(store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 1074790400u64, store.default_settings()),
+    ))
+    let mut d = result.unwrap(store.declare(db, Migrate))
+    let docs: std.codec.Codec[Doc] = std.codec.of()
+    let mut decl = result.unwrap(store.declare_table(mut d, "docs", std.codec.key_u64(), docs))
+    let text = result
+        .unwrap(search.declare(
+        mut d,
+        mut decl,
+        "words",
+        search.tokenizer(list.new()),
+        code.describe(doc_terms),
+    ))
+    let near = result
+        .unwrap(vector.declare(
+        mut d,
+        mut decl,
+        "near",
+        Dot,
+        code.describe(doc_code),
+        code.describe(doc_ordinal),
+    ))
+    let table = result.unwrap(store.finish(mut d, take decl))
+    let _ = result.unwrap(store.seal(mut db, take d))
+    let rows = fixture_rows()
+    let held: List[Doc] = clone(rows)
+    let loaded = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        (table, take held),
+        fn(mut tx, input) -> Result[(), store.Error] {
+            for key in 0u64 .. list.len(input.1) {
+                store.put(mut tx, input.0, key, input.1[key])?
+            }
+            Ok(())
+        },
+    ))
+    if let Committed(_) = loaded {} else {
+        fail("hybrid law: fixture write did not commit")
+    }
+    loop {
+        match store.tend(mut db, store.Limits(rows: 256, byte_limit: 1048576, postings: 4096)) {
+            Ok(debt) if store.idle(debt) => break,
+            Ok(_) => {},
+            Error(_) => fail("hybrid law: a tend quantum failed"),
+        }
+    }
+    let mut evens = std.bitset.new(256)
+    for key in 0u64 .. 155 {
+        if key % 2 == 0 {
+            std.bitset.set(mut evens, key)
+        }
+    }
+    let mut checked = 0u64
+    let fusions: List[hybrid.Fusion] = [Rrf(60, 1, 1), Rrf(0, 3, 1), Calibrated(0.7, 0.3)]
+    for fusion in fusions {
+        for k in [1u64, 25u64, 26u64, 200u64] {
+            for only in [false, true] {
+                let filter: vector.Filter = if only {
+                    Only(clone(evens))
+                } else {
+                    Every
+                }
+                let want = expected(
+                    rows,
+                    k,
+                    fusion,
+                    scoped fn(key: u64) -> bool {
+                        !only || key % 2 == 0
+                    },
+                )
+                let read = result.unwrap(store.reader(db))
+                let looked = result
+                    .unwrap(store.look(
+                    read,
+                    store.snapshot(db),
+                    None,
+                    (store.copy_env(text), store.copy_env(near), k, fusion, clone(filter)),
+                    fn(
+                        tx: store.Tx,
+                        input: (
+                            search.Text[u64, Doc],
+                            vector.Vectors[u64, Doc],
+                            u64,
+                            hybrid.Fusion,
+                            vector.Filter,
+                        ),
+                    ) -> Result[List[hybrid.Fused[u64]], hybrid.QueryError] {
+                        hybrid.query(
+                            tx,
+                            std.codec.key_u64(),
+                            input.0,
+                            Flat(clone(input.1)),
+                            "red",
+                            [1i8],
+                            input.2,
+                            search.defaults(),
+                            input.3,
+                            input.4,
+                            scoped fn(key: u64) -> u64 {
+                                key
+                            },
+                        )
+                    },
+                ))
+                let Seen(take found) = take looked else {
+                    fail("hybrid law: the look did not run")
+                }
+                let got = result.unwrap(clone(found.value))
+                assert(list.len(got) == list.len(want))
+                for i in 0u64 .. list.len(want) {
+                    let (key, l, v, score) = want[i]
+                    assert(got[i].key == key && got[i].lexical == l && got[i].vector == v)
+                    assert(float.le(float.abs(got[i].score - score), 0.000000001f64))
+                }
+                checked += 1
+            }
+        }
+    }
+    assert(checked == 24)
+    // The sentinels the comment names, so a fixture edit cannot drop them.
+    let one = expected(
+        rows,
+        1,
+        Rrf(60, 1, 1),
+        scoped fn(_key: u64) -> bool {
+            true
+        },
+    )
+    assert(one[0].0 == 0 && one[0].1 == 1 && one[0].2 == 9)
+    let wide = expected(
+        rows,
+        200,
+        Rrf(60, 1, 1),
+        scoped fn(_key: u64) -> bool {
+            true
+        },
+    )
+    let mut vector_only = false
+    for (key, l, v, _) in wide {
+        vector_only = vector_only || (l == 0 && v != 0 && key >= 150)
+    }
+    assert(vector_only)
+    Ok(())
+}

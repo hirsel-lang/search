@@ -306,7 +306,7 @@ order. The caller's predicate still verifies each candidate that can rank.
 `search.rank(texts, text, params)` ranks a list of strings without a store. A hit's
 key is the string's position.
 
-## Fuzzy and hybrid queries
+## Fuzzy and prefix queries
 
 `search.query_fuzzy(tx, s, text, k, max_edits, prefix_len, max_expansions, params, allows)`
 uses Optimal String Alignment distance on the analyzed query and corpus
@@ -330,15 +330,9 @@ document frequency, like `query` over the completions spelled out. More than
 never a truncated list. Over a `Porter2` index, a prefix matches the stored
 stems: `connecti` finds no row whose only term is `connect`.
 
-`search.rrf(primary, lists, rank_constant)` combines ranked hit lists with
-nonnegative finite weights. A key contributes `weight / (rank_constant +
-rank)` at its first one-based rank in each list. Equal fused scores rank
-by the supplied key codec. Input list order does not affect the result.
-
-`search.hybrid_rrf` takes an existing BM25 ranking and adds a vector ranking
-of its first `window` candidates. It fetches the source rows in one
-batch and uses the supplied `hirsel.ai/vector@1` extractor and metric for exact
-scores. Pass the lexical weight first and the vector weight second.
+To fuse BM25 with nearest-neighbor search, use `hybrid.query` in
+[`hirsel.ai/hybrid`](../hybrid/), which runs both legs over one table in one
+transaction.
 
 ## Snippets
 

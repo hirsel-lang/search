@@ -23,10 +23,10 @@ pkg_v1.Lock(
         )),
         ("hirsel.ai/hybrid@1", LockRow(
             kind: Member(
-                version: "1.0.1",
+                version: "1.1.0",
                 dir: "hybrid",
             ),
-            edges: ["std@1"],
+            edges: ["hirsel.ai/search@1", "hirsel.ai/vector@1", "std@1", "store@1"],
         )),
         ("hirsel.ai/s3@1", LockRow(
             kind: Published(
@@ -41,7 +41,7 @@ pkg_v1.Lock(
                 version: "1.1.0",
                 dir: "search",
             ),
-            edges: ["hirsel.ai/bitpack@1", "hirsel.ai/vector@1", "std@1", "store@1"],
+            edges: ["hirsel.ai/bitpack@1", "std@1", "store@1"],
         )),
         ("hirsel.ai/vector@1", LockRow(
             kind: Published(

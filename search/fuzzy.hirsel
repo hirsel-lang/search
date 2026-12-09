@@ -114,6 +114,16 @@ fn after_prefix(term: String, end: u64) -> Option[String] {
     None
 }
 
+// A hit's identity in a fuzzy query: its key bytes, then its passage as eight
+// big-endian bytes.
+fn identity(raw: Bytes, passage: u64) -> Bytes {
+    let mut out: Bytes = clone(raw)
+    for i in 0u64 .. 8 {
+        list.push(mut out, int.truncate(passage >> (56 - 8 * i)))
+    }
+    take out
+}
+
 type Expansion {
     term: String,
     distance: u64,

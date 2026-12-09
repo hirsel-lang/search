@@ -1,15 +1,34 @@
 pkg_v1.Package(
     name: "hirsel.ai/hybrid",
-    version: "1.0.1",
+    version: "1.1.0",
     min_hirsel: "0.5.0",
-    description: Some("Exact reciprocal rank fusion of ranked result lists."),
+    description: Some("Dual-leg BM25 and vector retrieval with exact weighted RRF or calibrated fusion."),
     charge: ChargeV1,
     sources: [("hybrid.hirsel", "hybrid")],
-    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+    dependencies: [
+        ("search", Path(package: "hirsel.ai/search", major: 1, path: "../search", authority: [Dir, Clock, Random, Tasks])),
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("store", Toolchain(package: "store", major: 1, authority: [])),
+        (
+            "vector",
+            Published(
+                package: "hirsel.ai/vector",
+                major: 1,
+                root: "sha256:ffb700278a505db8453ae83ed3c8fea8aaefc62c0e872bd4e1d50c8c545000f3",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/vector",
+                    rev: "44c53b907b8e7ddac37ca26f6b1586c9d836e4f9",
+                    reference: None,
+                    dir: None,
+                ),
+                authority: [Dir, Clock, Random],
+            ),
+        ),
+    ],
     tests: Some(Tests(
         sources: [("tests.hirsel", "tests")],
         root_limit: Some(67108864),
-        grants: [],
+        grants: [Clock, Random],
         runs: [],
     )),
 )

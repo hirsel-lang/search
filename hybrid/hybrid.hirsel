@@ -1,7 +1,9 @@
 // Hybrid retrieval (OPTIMAL-STORE-ENDSTATE §III.3, Store 3.4): reciprocal
-// rank fusion of ranked result lists, such as a hirsel.ai/search@1 and a hirsel.ai/vector@1
-// query over the same table. Scores are sums of 1 / (c + rank) compared as
-// exact fractions, so the fused order never depends on rounding.
+// rank fusion of ranked result lists, and `query`, which runs an oversampled
+// hirsel.ai/search@1 BM25 leg and hirsel.ai/vector@1 nearest-neighbor leg
+// over one table in one store.Tx and fuses them by weighted RRF or by
+// calibrated scores. RRF scores are sums of w / (c + rank) compared as exact
+// fractions, so the fused order never depends on rounding.
 /// One fused row: its key and its rank in each input list, 1 for the
 /// first, in the order the lists were given. A rank of 0 means the row is
 /// not in that list.
@@ -140,15 +142,22 @@ fn denominator(c: u64, rank: u64) -> Nat {
 // numerator and denominator: the denominator is the product of the row's
 // c + rank terms and the numerator the sum of each product leaving one out.
 fn fraction(c: u64, ranks: List[u64]) -> (Nat, Nat) {
+    let mut weights: List[u64] = list.new()
+    list.fill(mut weights, list.len(ranks), 1u64)
+    weighted(c, ranks, weights)
+}
+
+// Σ w / (c + rank) over the ranked lists, as `fraction` lays it out.
+fn weighted(c: u64, ranks: List[u64], weights: List[u64]) -> (Nat, Nat) {
     let mut numerator = nat(0, 0)
     let mut whole = nat(1, 0)
-    for rank in ranks {
-        if rank == 0 {
+    for i in 0u64 .. list.len(ranks) {
+        if ranks[i] == 0 {
             continue
         }
-        let term = denominator(c, rank)
-        // n / d + 1 / t = (n · t + d) / (d · t)
-        numerator = add(mul(numerator, term), whole)
+        let term = denominator(c, ranks[i])
+        // n / d + w / t = (n · t + w · d) / (d · t)
+        numerator = add(mul(numerator, term), mul(nat(weights[i], 0), whole))
         whole = mul(whole, term)
     }
     (take numerator, take whole)
@@ -231,4 +240,298 @@ pub fn fuse[K](key: std.codec.Key[K], c: u64, take lists: List[List[K]], k: u64)
         list.push(mut hits, take hit)
     }
     take hits
+}
+
+/// The vector leg's index: an exact form A scan, or a form B IVF index
+/// read with `probes` probes.
+pub type Ann[K, V] = Flat(vector.Vectors[K, V]) | Ivf(vector.Ivf[K, V], u32)
+
+/// How `query` fuses its legs. `Rrf(c, lexical, vector)` scores a row
+/// `lexical / (c + lexical rank) + vector / (c + vector rank)`, a leg
+/// without the row adding nothing, compared as exact fractions.
+/// `Calibrated(lexical, vector)` min-max normalizes each leg's scores over
+/// the rows it returned to [0, 1] and scores `lexical · l + vector · v`, a
+/// leg without the row giving 0 and a leg whose scores are all equal giving
+/// each of its rows 1. Its weights must be finite and nonnegative.
+pub type Fusion = Rrf(u64, u64, u64) | Calibrated(f64, f64)
+
+/// One fused row: its key, its best BM25 passage (0 when only the vector
+/// leg returned it), its one-based rank in each leg or 0 where the leg did
+/// not return it, and its fused score. An RRF score is the exact fraction
+/// rounded to f64; the order compares the fractions.
+pub type Fused[K] {
+    key: K,
+    passage: u64,
+    lexical: u64,
+    vector: u64,
+    score: f64
+}
+
+pub type QueryError = Store(store.Error) | Vector(vector.Error) | Weights
+
+/// How many rows each leg of `query` reads for `k` hits: max(4k, 100).
+pub fn depth(k: u64) -> u64 {
+    let wide = if k > 4611686018427387903u64 {
+        18446744073709551615u64
+    } else {
+        4 * k
+    }
+    if wide < 100 {
+        100
+    } else {
+        wide
+    }
+}
+
+type Row[K] {
+    key: K,
+    raw: Bytes,
+    passage: u64,
+    lexical: u64,
+    lexical_score: f64,
+    vector: u64,
+    vector_score: i64
+}
+
+fn admitted[K](filter: vector.Filter, ordinal: scoped fn(K) -> u64, key: K) -> bool {
+    match filter {
+        Every => true,
+        Only(bits) => {
+            let at = ordinal(key)
+            at < std.bitset.len(bits) && std.bitset.get(bits, at)
+        },
+    }
+}
+
+fn hex(raw: Bytes) -> String {
+    let digits = "0123456789abcdef"
+    let mut out = string.new()
+    for b in raw {
+        let at: u64 = int.widen(b >> 4)
+        string.push(mut out, string.slice(digits, at, at + 1))
+        let low: u64 = int.widen(b & 15u8)
+        string.push(mut out, string.slice(digits, low, low + 1))
+    }
+    take out
+}
+
+// A leg's score on [0, 1]: 0 for a row it did not return, 1 when all its
+// scores are equal.
+fn calibrated(present: bool, x: f64, low: f64, high: f64) -> f64 {
+    if !present {
+        0.0
+    } else if float.eq(high, low) {
+        1.0
+    } else {
+        (x - low) / (high - low)
+    }
+}
+
+fn by_score[K](left: (f64, Row[K]), right: (f64, Row[K])) -> Order {
+    if float.gt(left.0, right.0) {
+        Less
+    } else if float.lt(left.0, right.0) {
+        Greater
+    } else {
+        list.compare_bytes(left.1.raw, right.1.raw)
+    }
+}
+
+type Exact[K] = (Nat, Nat, Row[K])
+
+fn by_fraction[K](left: Exact[K], right: Exact[K]) -> Order {
+    match compare(mul(left.0, right.1), mul(right.0, left.1)) {
+        Greater => Less,
+        Less => Greater,
+        Equal => list.compare_bytes(left.2.raw, right.2.raw),
+    }
+}
+
+/// The `k` best rows of `s`'s table for `text` and query vector `q`, best
+/// first (README "Dual-leg queries"). In `tx`, it runs BM25 over `text` for
+/// the best passage of each of `depth(k)` rows and `ann` for the `depth(k)`
+/// nearest rows, both restricted to the rows `filter` admits under
+/// `ordinal`, then fuses the two lists by `fusion` and cuts the result at
+/// `k`. Equal fused scores rank in increasing order of the key's bytes
+/// under `key`. `ordinal` must be the vector index's ordinal function.
+pub fn query[K, V](
+    tx: store.Tx,
+    key: std.codec.Key[K],
+    s: search.Text[K, V],
+    ann: Ann[K, V],
+    text: String,
+    q: List[i8],
+    k: u64,
+    params: search.Bm25,
+    fusion: Fusion,
+    filter: vector.Filter,
+    ordinal: scoped fn(K) -> u64,
+) -> Result[List[Fused[K]], QueryError] {
+    if let Calibrated(lexical, nearest) = fusion {
+        if !std.float.is_finite(lexical)
+            || !std.float.is_finite(nearest)
+            || float.lt(lexical, 0.0)
+            || float.lt(nearest, 0.0) {
+            return Error(Weights)
+        }
+    }
+    let mut hits: List[Fused[K]] = list.new()
+    if k == 0 {
+        return Ok(take hits)
+    }
+    let wide = depth(k)
+    let lexical_hits = search.query_groups(
+        tx,
+        s,
+        text,
+        wide,
+        params,
+        scoped fn(row: K, _passage: u64) -> Result[search.Membership, store.Error] {
+            if admitted(filter, ordinal, row) {
+                let mut raw: Bytes = list.new()
+                std.codec.encode_key(key, mut raw, row)
+                Ok(Group(hex(raw)))
+            } else {
+                Ok(Excluded)
+            }
+        },
+    )
+        ?=> |e| Store(e)
+    let nearest = match ann {
+        Flat(v) => vector.query(tx, v, q, wide, clone(filter)),
+        Ivf(v, probes) => vector.query_ivf(tx, v, q, wide, probes, clone(filter)),
+    }
+        ?=> |e| Vector(e)
+    let mut slots: Map[Bytes, u64] = map.new()
+    let mut rows: List[Row[K]] = list.new()
+    let mut rank = 0u64
+    for take search.Hit(key: take row, passage: passage, score: score) in take lexical_hits {
+        rank += 1
+        let mut raw: Bytes = list.new()
+        std.codec.encode_key(key, mut raw, row)
+        map.insert(mut slots, clone(raw), list.len(rows))
+        list.push(
+            mut rows,
+            Row(
+                key: take row,
+                raw: take raw,
+                passage: passage,
+                lexical: rank,
+                lexical_score: score,
+                vector: 0,
+                vector_score: 0,
+            ),
+        )
+    }
+    rank = 0
+    for take vector.Hit(key: take row, score: score) in take nearest {
+        rank += 1
+        let mut raw: Bytes = list.new()
+        std.codec.encode_key(key, mut raw, row)
+        let known: Option[u64] = option.copied(map.get(slots, raw))
+        match known {
+            Some(slot) => {
+                rows[slot].vector = rank
+                rows[slot].vector_score = score
+            },
+            None => {
+                list.push(
+                    mut rows,
+                    Row(
+                        key: take row,
+                        raw: take raw,
+                        passage: 0,
+                        lexical: 0,
+                        lexical_score: 0.0,
+                        vector: rank,
+                        vector_score: score,
+                    ),
+                )
+            },
+        }
+    }
+    match fusion {
+        Rrf(c, lexical, nearer) => {
+            let mut weights: List[u64] = list.new()
+            list.push(mut weights, lexical)
+            list.push(mut weights, nearer)
+            let mut exact: List[Exact[K]] = list.with_capacity(list.len(rows))
+            for take row in take rows {
+                let mut ranks: List[u64] = list.new()
+                list.push(mut ranks, row.lexical)
+                list.push(mut ranks, row.vector)
+                let (take numerator, take whole) = weighted(c, ranks, weights)
+                list.push(mut exact, (take numerator, take whole, take row))
+            }
+            std.list.sort(mut exact, by_fraction)
+            for take (_, _, take row) in take exact {
+                if list.len(hits) == k {
+                    break
+                }
+                let mut score: f64 = 0.0
+                if row.lexical != 0 {
+                    score += float.from_int(lexical)
+                        / (float.from_int(c) + float.from_int(row.lexical))
+                }
+                if row.vector != 0 {
+                    score += float.from_int(nearer)
+                        / (float.from_int(c) + float.from_int(row.vector))
+                }
+                list.push(mut hits, fused(take row, score))
+            }
+        },
+        Calibrated(lexical, nearer) => {
+            let mut low: f64 = 0.0
+            let mut high: f64 = 0.0
+            let mut near_low: f64 = 0.0
+            let mut near_high: f64 = 0.0
+            let mut first = true
+            let mut near_first = true
+            for row in rows {
+                if row.lexical != 0 {
+                    if first || float.lt(row.lexical_score, low) {
+                        low = row.lexical_score
+                    }
+                    if first || float.gt(row.lexical_score, high) {
+                        high = row.lexical_score
+                    }
+                    first = false
+                }
+                if row.vector != 0 {
+                    let x: f64 = float.from_int(row.vector_score)
+                    if near_first || float.lt(x, near_low) {
+                        near_low = x
+                    }
+                    if near_first || float.gt(x, near_high) {
+                        near_high = x
+                    }
+                    near_first = false
+                }
+            }
+            let mut scored: List[(f64, Row[K])] = list.with_capacity(list.len(rows))
+            for take row in take rows {
+                let l = calibrated(row.lexical != 0, row.lexical_score, low, high)
+                let v = calibrated(
+                    row.vector != 0,
+                    float.from_int(row.vector_score),
+                    near_low,
+                    near_high,
+                )
+                list.push(mut scored, (lexical * l + nearer * v, take row))
+            }
+            std.list.sort(mut scored, by_score)
+            for take (score, take row) in take scored {
+                if list.len(hits) == k {
+                    break
+                }
+                list.push(mut hits, fused(take row, score))
+            }
+        },
+    }
+    Ok(take hits)
+}
+
+fn fused[K](take row: Row[K], score: f64) -> Fused[K] {
+    let Row(key: take key, passage: passage, lexical: lexical, vector: nearer, ..) = take row
+    Fused(key: take key, passage: passage, lexical: lexical, vector: nearer, score: score)
 }

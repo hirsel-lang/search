@@ -1,9 +1,51 @@
 # Hybrid retrieval, exact
 
-The `hybrid` module in `hirsel.ai/hybrid` fuses ranked result lists by
-reciprocal rank fusion. A typical use fuses a `search` query and a `vector` query over
-the same `store` table. It is a pure library: it reads no store and depends
-only on `std`.
+The `hybrid` module in `hirsel.ai/hybrid` retrieves the rows of a `store`
+table by BM25 (`hirsel.ai/search@1`) and by nearest neighbor
+(`hirsel.ai/vector@1`) together. `hybrid.query` runs both legs in one
+transaction and fuses them; `hybrid.fuse` fuses ranked key lists by exact
+reciprocal rank fusion and reads no store.
+
+## Dual-leg queries
+
+Call `hybrid.query(tx, key, s, ann, text, q, k, params, fusion, filter,
+ordinal)` with a `store.Tx` from `store.run` or `store.look`, a search
+index `s` and a vector index `ann` on the same table: `Flat(v)` for an exact
+form A index, `Ivf(v, probes)` for a form B index read with `probes` probes.
+`key` is the table's key codec, `filter` a `vector.Filter`, and `ordinal`
+the vector index's ordinal function. It returns at most `k` rows, best
+first, each a `hybrid.Fused` with the row's key, its best BM25 passage (0
+when only the vector leg found it), its one-based rank in each leg or 0, and
+its fused score.
+
+Both legs read in `tx`, so they see the same state, the transaction's own
+writes included. Each leg reads `hybrid.depth(k)` = max(4k, 100) rows
+before fusion, never just `k`: a row ranked below `k` in both legs can
+still fuse to the top, and a leg cut at `k` would lose it. The BM25 leg
+ranks each row by its best passage (`search.query_groups`) and the vector
+leg is `vector.query` or `vector.query_ivf`; both keep only the rows
+`filter` admits under `ordinal`. A row either leg returns is a candidate,
+including one only the vector leg found.
+
+`fusion` is one of:
+
+- `Rrf(c, lexical, vector)`: a row scores `lexical / (c + lexical rank) +
+  vector / (c + vector rank)`, a leg that did not return it adding nothing.
+  Weights and `c` are `u64`, and scores compare as exact fractions, as
+  `fuse` compares them.
+- `Calibrated(lexical, vector)`: each leg's scores are min-max normalized
+  over the rows it returned, its best to 1 and its worst to 0 (all 1 when
+  its scores are equal), and a row scores `lexical · l + vector · v`, a leg
+  that did not return it giving 0. The weights must be finite and
+  nonnegative, or the query returns `Weights`.
+
+Equal fused scores rank in increasing order of the key's encoded bytes.
+The query fails with `Store` for a search error and `Vector` for a vector
+error, such as a code of the wrong length.
+
+The legs cost what `search.query_groups` and the vector query cost at
+`depth(k)` rows; fusion encodes each candidate's key once and sorts at most
+`2 · depth(k)` candidates.
 
 ## Fusing
 
@@ -39,6 +81,14 @@ once, computes each row's fraction once, and sorts the `n` rows. Each
 comparison multiplies two fractions of at most `2m` limbs each.
 
 ## Laws
+
+- `dual_leg_query_fuses_oversampled_legs` indexes 155 rows whose BM25 and
+  exact vector ranks are fixed by construction, five of them holding no
+  query term, and checks every hit's key, ranks and score for weighted RRF
+  at `c = 60` and `c = 0`, calibrated fusion, `k` of 1, 25, 26 and 200, and
+  with and without a prefilter, against legs sorted and fused by hand. A
+  leg cut at `k`, at 4k without the floor of 100 or at 100 without 4k fails
+  it.
 
 - `hand_fusions` checks fused orders and ranks worked out by hand: a
   three-way tie at `c = 1`, one of them a sum over two lists; ranks
