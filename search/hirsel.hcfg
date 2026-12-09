@@ -1,7 +1,7 @@
 pkg_v1.Package(
     name: "hirsel.ai/search",
-    version: "1.0.0",
-    min_hirsel: "0.4.5",
+    version: "1.0.1",
+    min_hirsel: "0.5.0",
     description: Some("BM25, fuzzy matching, and hybrid reranking over Store tables."),
     charge: ChargeV1,
     sources: [
@@ -18,10 +18,10 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/bitpack",
                 major: 1,
-                root: "sha256:fd8965f3285d418d92a77a72f13fec1166fd287a48ddbdaaf9a6a02c5b851416",
+                root: "sha256:7769b6fbfc53a268f4d10aae89e7ba9e9e9b755396f04efecba3a11bf44be662",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/bitpack",
-                    rev: "0d14540a5197a5ca7c7786be5d10043b02a8585d",
+                    rev: "82bd41f6ba36ab00f6061e5ea61afc8c9b6e8b13",
                     reference: None,
                     dir: None,
                 ),
@@ -35,10 +35,10 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/vector",
                 major: 1,
-                root: "sha256:4e78c12eab5393d0e0502ce96f1cbc185fe77d3c8a31db5a3dae2265e03c0cd7",
+                root: "sha256:ffb700278a505db8453ae83ed3c8fea8aaefc62c0e872bd4e1d50c8c545000f3",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/vector",
-                    rev: "42d38b95f9c9a3cb557c87a7acf2b87e82e08127",
+                    rev: "44c53b907b8e7ddac37ca26f6b1586c9d836e4f9",
                     reference: None,
                     dir: None,
                 ),
