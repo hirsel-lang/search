@@ -1790,6 +1790,22 @@ fn search_merge_page(clock: Clock, random: Random) -> Result[(), store.Error] wa
 
 // Expected snippets below are counted by hand in scalars from the first
 // word of the window to the end of its last word.
+/// bug: a Porter2 step, condition or exception disagrees with Snowball's
+/// English stemmer on its own vocabulary.
+@test
+fn porter2_matches_snowball_vocabulary() -> Result[(), ()] {
+    search.check_porter2_vectors()
+    Ok(())
+}
+
+/// bug: an ASCII folding is missing, wrong or not lowercased, against
+/// Lucene's own table of every folding.
+@test
+fn ascii_fold_matches_lucene_foldings() -> Result[(), ()] {
+    search.check_fold_vectors()
+    Ok(())
+}
+
 fn expect_snippet(
     stop_words: List[String],
     q: String,
@@ -2839,6 +2855,157 @@ fn fuzzy_exact_beats_higher_bm25_one_edit(clock: Clock, random: Random) -> Resul
     assert(float.gt(hits[1].score, hits[2].score))
     let top = result.unwrap(fuzzy_look(db, text, "red", 1, 1, 0, 2))
     assert(top[0].key == 2)
+    Ok(())
+}
+
+fn prefix_look(
+    db: store.Db,
+    text: search.Text[u64, Doc],
+    query: String,
+    expansions: u64,
+) -> Result[List[search.Hit[u64]], search.FuzzyError] waits {
+    let read = result.unwrap(store.reader(db))
+    let looked = result
+        .unwrap(store.look(
+        read,
+        store.snapshot(db),
+        None,
+        (store.copy_env(text), store.copy_env(query), expansions),
+        fn(tx, input) -> Result[List[search.Hit[u64]], search.FuzzyError] {
+            search.query_prefix(
+                tx,
+                input.0,
+                input.1,
+                100,
+                input.2,
+                search.defaults(),
+                scoped fn(_id: u64) -> bool {
+                    true
+                },
+            )
+        },
+    ))
+    let Seen(take found) = take looked else {
+        fail("prefix law: the look did not run")
+    }
+    clone(found.value)
+}
+
+fn plain_look(
+    db: store.Db,
+    text: search.Text[u64, Doc],
+    query: String,
+) -> List[search.Hit[u64]] waits {
+    let read = result.unwrap(store.reader(db))
+    let looked = result
+        .unwrap(store.look(
+        read,
+        store.snapshot(db),
+        None,
+        (store.copy_env(text), store.copy_env(query)),
+        fn(tx, input) -> Found {
+            search.query(
+                tx,
+                input.0,
+                input.1,
+                100,
+                search.defaults(),
+                scoped fn(_id: u64) -> bool {
+                    true
+                },
+            )
+        },
+    ))
+    let Seen(take found) = take looked else {
+        fail("prefix law: the look did not run")
+    }
+    result.unwrap(clone(found.value))
+}
+
+fn same_ranking(actual: List[search.Hit[u64]], expected: List[search.Hit[u64]]) -> bool {
+    if list.len(actual) != list.len(expected) {
+        return false
+    }
+    for i in 0u64 .. list.len(actual) {
+        if actual[i].key != expected[i].key
+            || actual[i].passage != expected[i].passage
+            || !float.le(float.abs(actual[i].score - expected[i].score), 0.000000001) {
+            return false
+        }
+    }
+    true
+}
+
+/// bug: the prefix range misses its own term, a multibyte or case-folded
+/// completion, or runs past the prefix; a deleted term or a stop-word last
+/// word expands; or the cap is off by one or truncates instead of refusing.
+/// The oracle is plain BM25 over the completions the fixture spells out.
+@test
+fn query_prefix_matches_spelled_out_completions(
+    clock: Clock,
+    random: Random,
+) -> Result[(), ()] waits {
+    let (take opened, docs, text) = open_docs(clock, random, stop_the())
+    let mut db = take opened
+    let loaded = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        docs,
+        fn(mut tx, t) -> Result[(), store.Error] {
+            store.put(mut tx, t, 1, doc("red blue", true))?
+            store.put(mut tx, t, 2, doc("black bloom", true))?
+            store.put(mut tx, t, 3, doc("blue blue green", true))?
+            store.put(mut tx, t, 4, doc("bl", true))?
+            store.put(mut tx, t, 5, doc("bm bk", true))?
+            store.put(mut tx, t, 6, doc("blé", true))?
+            store.put(mut tx, t, 7, doc("blot", true))?
+            store.put(mut tx, t, 8, doc("Café CAFÉ", true))
+        },
+    ))
+    if let Committed(_) = loaded {} else {
+        fail("prefix law: fixture write did not commit")
+    }
+    let deleted = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        docs,
+        fn(mut tx, t) -> Result[(), store.Error] {
+            let _ = store.delete(mut tx, t, 7)?
+            Ok(())
+        },
+    ))
+    if let Committed(_) = deleted {} else {
+        fail("prefix law: delete did not commit")
+    }
+    project_idle(mut db)
+    for (
+        query,
+        spelled,
+    ) in [
+        ("red BL", "red bl black blé bloom blue"),
+        ("red the", "red"),
+        ("CAF", "café"),
+        ("blu", "blue"),
+        ("zz", "zz"),
+    ] {
+        let actual = result.unwrap(prefix_look(db, text, query, 5))
+        assert(same_ranking(actual, plain_look(db, text, spelled)))
+    }
+    assert(result.is_ok(prefix_look(db, text, "bl", 5)))
+    assert(
+        match prefix_look(db, text, "bl", 4) {
+            Error(TooManyExpansions(4)) => true,
+            _ => false,
+        },
+    )
+    assert(
+        match prefix_look(db, text, "bl", 1025) {
+            Error(ExpansionLimit(1025)) => true,
+            _ => false,
+        },
+    )
     Ok(())
 }
 

@@ -194,9 +194,9 @@ run produces no token. The analyzer does not use dictionary segmentation.
 After segmenting, the analyzer applies full default, locale-independent case
 folding using mappings C and F in Unicode `CaseFolding.txt`. For example,
 `Straße` becomes `strasse` and final sigma becomes sigma. It applies no
-canonical normalization, accent stripping, or stemming. Each stop-list
+canonical normalization. Each stop-list
 entry is segmented and folded the same way, and each resulting word is removed
-from both document and query tokens. Pass an empty list to keep every token.
+from both document and query tokens, before any token filter runs. Pass an empty list to keep every token.
 Postings store term frequency. `search.positional(analyzer)` also records each
 token's position, which only `Phrase` clauses read, in a table of its own.
 
@@ -208,6 +208,29 @@ Lucene's `LengthFilter`, not split into prefixes: a byte split could end
 mid-scalar, and its fragments would be terms no word holds that collide with
 real ones and inflate their document frequencies. Like a stop word, a dropped
 term counts in no passage's length and matches no query.
+
+### Token filters
+
+`search.filtered(analyzer, filter)` passes each kept word through `filter`
+after the analyzer's earlier filters; `search.tokenizer` starts with none.
+Filters are deterministic functions of one word, so documents and queries
+analyzed by the same analyzer agree. The length bound applies to the
+filtered term, and a word a filter empties is dropped.
+
+- `AsciiFold` folds each scalar that Apache Lucene 10.3.2's
+  `ASCIIFoldingFilter` folds (1,242 of them, `search/folding.hirsel`) to its
+  ASCII letters, lowercased, and drops combining diacritical marks (U+0300
+  to U+036F). `café`, `cafe` plus a combining acute, and fullwidth `ｃａｆｅ`
+  all become `cafe`. Other scalars stay.
+- `Porter2` stems each word with the Snowball English (Porter2) stemmer
+  from Snowball 3.2.1, exceptions included: `connections` becomes
+  `connect`, `generously` becomes `generous`. Like Snowball, it reads a
+  scalar other than an ASCII letter as a consonant, so put `AsciiFold`
+  first to stem accented words as their plain spellings. `AsciiFold` then `Porter2` makes `cafés` the term
+  `cafe`, while `Porter2` alone makes it `café`.
+
+Changing an index's analyzer changes its terms: declare the new analyzer
+and rebuild.
 
 ## Querying
 
@@ -278,6 +301,19 @@ must match exactly, up to the length of the token. The query accepts up to
 two edits and a budget of up to 1,024 distinct expanded terms. Exceeding
 the expansion budget returns `TooManyExpansions`. Rows rank first by
 their closest matching term, then by BM25 within that distance tier.
+
+`search.query_prefix(tx, s, text, k, max_expansions, params, allows)` reads
+the last word of `text` as a prefix, as a search box does while its user
+types. Every other word analyzes as in `query`. The last word is case folded
+and passes the analyzer's filters except `Porter2`, since a stem of a
+partial word need not prefix the stem of the whole one; a stop word there
+adds nothing. Every live term starting with that prefix, the prefix itself
+included, joins the query, read from the statistics in one range scan. Rows
+rank by BM25 over all the terms, each counted once with its own inverse
+document frequency, like `query` over the completions spelled out. More than
+`max_expansions` (at most 1,024) completions return `TooManyExpansions`,
+never a truncated list. Over a `Porter2` index, a prefix matches the stored
+stems: `connecti` finds no row whose only term is `connect`.
 
 `search.rrf(primary, lists, rank_constant)` combines ranked hit lists with
 nonnegative finite weights. A key contributes `weight / (rank_constant +
@@ -383,6 +419,18 @@ Each query scores every row in the unprojected tail. Projector steps move those 
   passage, and cut at `k`, with the same keys, passages and score bits. The
   law fails if no query had a tie across the `k` boundary, none met a build,
   or no row had zero terms.
+- `porter2_matches_snowball_vocabulary` stems 5,376 words of snowball-data's
+  English vocabulary, every eighth word and each word an exception or
+  special prefix names, and requires Snowball's own output for each, plus
+  eight accented words against the Snowball-generated Python stemmer. The
+  stemmer matched all 42,649 words when it was written.
+- `ascii_fold_matches_lucene_foldings` folds every scalar in Lucene's
+  `TestASCIIFoldingFilter.testAllFoldings` and requires its ASCII, lowercased.
+- `query_prefix_matches_spelled_out_completions` requires each prefix query
+  to rank as `query` does over the completions the fixture spells out: the
+  prefix's own term, multibyte and case-folded completions, a term just past
+  the range, a deleted term and a stop word as the last word. The expansion
+  budget must refuse at one fewer than the completions and at 1,025.
 - `snippet_best_window`, `snippet_multibyte`, `snippet_no_match` and
   `snippet_stop_words` check hand-counted snippets: a later window with more
   distinct terms beats an earlier match, scalars rather than bytes bound the

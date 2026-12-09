@@ -2645,8 +2645,8 @@ pub fn snippet(
         scoped fn(take word: String, start: u64, end: u64) {
             let first = scalars_to(document_text, mut byte_at, mut scalar_at, start)
             let last = scalars_to(document_text, mut byte_at, mut scalar_at, end)
-            if !dropped(analyzer, word) {
-                if let Some(slot) = map.get(slots, word) {
+            if let Some(take term) = term_of(analyzer, take word) {
+                if let Some(slot) = map.get(slots, term) {
                     list.push(mut matched, (list.len(spans), slot))
                 }
             }

@@ -1,0 +1,378 @@
+// The Snowball English (Porter2) stemmer, as english.sbl in Snowball 3.2.1
+// (github.com/snowballstem/snowball dfa0d18) defines it, over a word's
+// Unicode scalars. Only ASCII letters take part in its rules; any other
+// scalar is a consonant. 'Y' marks a y that acts as a consonant.
+
+fn vowel(c: char) -> bool noalloc {
+    c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || c == 'y'
+}
+
+fn vowel_wxy(c: char) -> bool noalloc {
+    vowel(c) || c == 'w' || c == 'x' || c == 'Y'
+}
+
+fn valid_li(c: char) -> bool noalloc {
+    c == 'c'
+        || c == 'd'
+        || c == 'e'
+        || c == 'g'
+        || c == 'h'
+        || c == 'k'
+        || c == 'm'
+        || c == 'n'
+        || c == 'r'
+        || c == 't'
+}
+
+// Whether `w[..end]` ends with the ASCII text `s`.
+fn ends(w: List[char], end: u64, s: String) -> bool {
+    let b = string.as_bytes(s)
+    let n = list.len(b)
+    if n > end {
+        return false
+    }
+    for i in 0u64 .. n {
+        let want: u32 = int.widen(b[i])
+        if char.to_u32(w[end - n + i]) != want {
+            return false
+        }
+    }
+    true
+}
+
+// Whether `w` is exactly the ASCII text `s`.
+fn is(w: List[char], s: String) -> bool {
+    list.len(w) == string.byte_len(s) && ends(w, list.len(w), s)
+}
+
+// `w` cut to `from` scalars, then `with` appended.
+fn replace_tail(mut w: List[char], from: u64, with: String) {
+    list.truncate(mut w, from)
+    let mut at = 0u64
+    while let Some((c, next)) = string.next_scalar(with, at) {
+        list.push(mut w, c)
+        at = next
+    }
+}
+
+// The longest of `options` that `w[..end]` ends with, as its index.
+fn among(w: List[char], end: u64, options: List[String]) -> Option[u64] {
+    let mut best: Option[u64] = None
+    let mut length = 0u64
+    for i in 0u64 .. list.len(options) {
+        let n = string.byte_len(options[i])
+        if n > length && ends(w, end, options[i]) {
+            best = Some(i)
+            length = n
+        }
+    }
+    best
+}
+
+fn texts(joined: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(joined, at, " ") {
+        list.push(mut out, string.from(part))
+        at = next
+    }
+    take out
+}
+
+// exception1: whole words Porter2 maps by a table or leaves alone.
+fn exception(w: List[char]) -> Option[String] {
+    let mapped = texts("skis skies idly gently ugly early only singly")
+    let to = texts("ski sky idl gentl ugli earli onli singl")
+    for i in 0u64 .. list.len(mapped) {
+        if is(w, mapped[i]) {
+            return Some(string.from(to[i]))
+        }
+    }
+    for kept in texts("sky news howe atlas cosmos bias andes") {
+        if is(w, kept) {
+            return Some(string.from(kept))
+        }
+    }
+    None
+}
+
+// The position just past the first non-vowel that follows a vowel at or
+// after `from`, or the word's length.
+fn region_from(w: List[char], from: u64) -> u64 {
+    let n = list.len(w)
+    let mut at = from
+    while at < n && !vowel(w[at]) {
+        at += 1
+    }
+    while at < n && vowel(w[at]) {
+        at += 1
+    }
+    if at < n {
+        at + 1
+    } else {
+        n
+    }
+}
+
+// shortv at `end`: the word before `end` ends in a short syllable.
+fn short_syllable(w: List[char], end: u64) -> bool {
+    if end >= 3 && !vowel_wxy(w[end - 1]) && vowel(w[end - 2]) && !vowel(w[end - 3]) {
+        return true
+    }
+    if end == 2 && !vowel(w[1]) && vowel(w[0]) {
+        return true
+    }
+    ends(w, end, "past")
+}
+
+fn has_vowel(w: List[char], end: u64) -> bool {
+    for i in 0u64 .. end {
+        if vowel(w[i]) {
+            return true
+        }
+    }
+    false
+}
+
+fn step_1a(mut w: List[char]) {
+    let n = list.len(w)
+    if let Some(_) = among(w, n, texts("' 's 's'")) {
+        let cut = if ends(w, n, "'s'") {
+            3u64
+        } else if ends(w, n, "'s") {
+            2u64
+        } else {
+            1u64
+        }
+        list.truncate(mut w, n - cut)
+    }
+    let m = list.len(w)
+    let Some(found) = among(w, m, texts("sses ied ies s us ss")) else {
+        return
+    }
+    if found == 0 {
+        replace_tail(mut w, m - 4, "ss")
+    } else if found == 1 || found == 2 {
+        if m - 3 >= 2 {
+            replace_tail(mut w, m - 3, "i")
+        } else {
+            replace_tail(mut w, m - 3, "ie")
+        }
+    } else if found == 3 {
+        // The part before the s holds a vowel that is not just before it.
+        if m >= 2 && has_vowel(w, m - 2) {
+            list.truncate(mut w, m - 1)
+        }
+    }
+}
+
+fn step_1b(mut w: List[char], p1: u64) {
+    let n = list.len(w)
+    let options = texts("eed eedly ed edly ingly ing")
+    let Some(found) = among(w, n, options) else {
+        return
+    }
+    let start = n - string.byte_len(options[found])
+    if found <= 1 {
+        if start >= p1 {
+            let whole = start == 4 && (ends(w, start, "proc") || ends(w, start, "succ"))
+            let exc = start == 3 && ends(w, start, "exc")
+            if !whole && !exc {
+                replace_tail(mut w, start, "ee")
+            }
+        }
+        return
+    }
+    if found == 5 {
+        // dying, lying, tying, vying; inning, outing and the like stay.
+        if start == 2 && w[1] == 'y' && !vowel(w[0]) {
+            replace_tail(mut w, 1, "ie")
+            return
+        }
+        for kept in texts("inn out cann herr earr even") {
+            if start == string.byte_len(kept) && ends(w, start, kept) {
+                return
+            }
+        }
+    }
+    if !has_vowel(w, start) {
+        return
+    }
+    list.truncate(mut w, start)
+    let m = list.len(w)
+    if ends(w, m, "at") || ends(w, m, "bl") || ends(w, m, "iz") {
+        list.push(mut w, 'e')
+        return
+    }
+    for double in texts("bb dd ff gg mm nn pp rr tt") {
+        if ends(w, m, double) {
+            if m == 3 && (w[0] == 'a' || w[0] == 'e' || w[0] == 'o') {
+                return
+            }
+            list.truncate(mut w, m - 1)
+            return
+        }
+    }
+    if m == p1 && short_syllable(w, m) {
+        list.push(mut w, 'e')
+    }
+}
+
+fn step_1c(mut w: List[char]) {
+    let n = list.len(w)
+    if n >= 3 && (w[n - 1] == 'y' || w[n - 1] == 'Y') && !vowel(w[n - 2]) {
+        let _ = list.set(mut w, n - 1, 'i')
+    }
+}
+
+fn step_2(mut w: List[char], p1: u64) {
+    let n = list.len(w)
+    let options = texts(
+        "tional enci anci abli entli izer ization ational ation ator alism aliti alli fulness ousli ousness iveness iviti biliti bli ogist ogi fulli lessli li",
+    )
+    let to = texts(
+        "tion ence ance able ent ize ize ate ate ate al al al ful ous ous ive ive ble ble og og ful less -",
+    )
+    let Some(found) = among(w, n, options) else {
+        return
+    }
+    let start = n - string.byte_len(options[found])
+    if start < p1 {
+        return
+    }
+    if options[found] == "ogi" {
+        if start >= 1 && w[start - 1] == 'l' {
+            replace_tail(mut w, start, "og")
+        }
+    } else if options[found] == "li" {
+        if start >= 1 && valid_li(w[start - 1]) {
+            list.truncate(mut w, start)
+        }
+    } else {
+        replace_tail(mut w, start, to[found])
+    }
+}
+
+fn step_3(mut w: List[char], p1: u64, p2: u64) {
+    let n = list.len(w)
+    let options = texts("tional ational alize icate iciti ical ful ness ative")
+    let to = texts("tion ate al ic ic ic - - -")
+    let Some(found) = among(w, n, options) else {
+        return
+    }
+    let start = n - string.byte_len(options[found])
+    if start < p1 {
+        return
+    }
+    if found >= 6 {
+        if found < 8 || start >= p2 {
+            list.truncate(mut w, start)
+        }
+    } else {
+        replace_tail(mut w, start, to[found])
+    }
+}
+
+fn step_4(mut w: List[char], p2: u64) {
+    let n = list.len(w)
+    let options = texts(
+        "al ance ence er ic able ible ant ement ment ent ism ate iti ous ive ize ion",
+    )
+    let Some(found) = among(w, n, options) else {
+        return
+    }
+    let start = n - string.byte_len(options[found])
+    if start < p2 {
+        return
+    }
+    if options[found] == "ion" {
+        if start >= 1 && (w[start - 1] == 's' || w[start - 1] == 't') {
+            list.truncate(mut w, start)
+        }
+    } else {
+        list.truncate(mut w, start)
+    }
+}
+
+fn step_5(mut w: List[char], p1: u64, p2: u64) {
+    let n = list.len(w)
+    if n == 0 {
+        return
+    }
+    if w[n - 1] == 'e' {
+        let start = n - 1
+        if start >= p2 || (start >= p1 && !short_syllable(w, start)) {
+            list.truncate(mut w, start)
+        }
+    } else if w[n - 1] == 'l' {
+        let start = n - 1
+        if start >= p2 && start >= 1 && w[start - 1] == 'l' {
+            list.truncate(mut w, start)
+        }
+    }
+}
+
+/// The Porter2 stem of `word`.
+fn porter2(take word: String) -> String {
+    let mut w: List[char] = list.new()
+    let mut at = 0u64
+    while let Some((c, next)) = string.next_scalar(word, at) {
+        list.push(mut w, c)
+        at = next
+    }
+    if let Some(take special) = exception(w) {
+        return take special
+    }
+    if list.len(w) < 3 {
+        return take word
+    }
+    // Prelude: drop one leading apostrophe and mark consonant y's.
+    if w[0] == '\u{27}' {
+        let _ = std.list.remove(mut w, 0)
+    }
+    let mut marked = false
+    if list.len(w) > 0 && w[0] == 'y' {
+        let _ = list.set(mut w, 0, 'Y')
+        marked = true
+    }
+    for i in 1u64 .. list.len(w) {
+        if w[i] == 'y' && vowel(w[i - 1]) {
+            let _ = list.set(mut w, i, 'Y')
+            marked = true
+        }
+    }
+    // Regions R1 and R2.
+    let mut p1 = list.len(w)
+    let mut special = false
+    for prefix in texts("gener commun arsen past univers later emerg organ inter") {
+        let n = string.byte_len(prefix)
+        if !special && list.len(w) >= n && ends(w, n, prefix) {
+            p1 = n
+            special = true
+        }
+    }
+    if !special {
+        p1 = region_from(w, 0)
+    }
+    let p2 = if p1 < list.len(w) {
+        region_from(w, p1)
+    } else {
+        list.len(w)
+    }
+    step_1a(mut w)
+    step_1b(mut w, p1)
+    step_1c(mut w)
+    step_2(mut w, p1)
+    step_3(mut w, p1, p2)
+    step_4(mut w, p2)
+    step_5(mut w, p1, p2)
+    let mut out = string.new()
+    for c in w {
+        if marked && c == 'Y' {
+            string.push_char(mut out, 'y')
+        } else {
+            string.push_char(mut out, c)
+        }
+    }
+    take out
+}

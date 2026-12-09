@@ -303,3 +303,116 @@ pub fn query_fuzzy[K, V](
     }
     Ok(take hits)
 }
+
+/// Rank rows by BM25 over the analyzed terms of `text` and every live term
+/// that starts with its last word, as a search-as-you-type box reads a
+/// partial last word. The last word is case folded and passes every filter
+/// but `Porter2` (README "Prefix queries"); a stop word there adds no prefix.
+/// Each term counts once, weighted by its own inverse document frequency,
+/// with ties in primary key order. More than `max_expansions` distinct live
+/// terms under the prefix return an error, never a truncated expansion.
+pub fn query_prefix[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
+    text: String,
+    k: u64,
+    max_expansions: u64,
+    params: Bm25,
+    allows: scoped fn(K) -> bool,
+) -> Result[List[Hit[K]], FuzzyError] {
+    if max_expansions > MAX_FUZZY_EXPANSIONS {
+        return Error(ExpansionLimit(max_expansions))
+    }
+    if k == 0 {
+        return Ok(list.new())
+    }
+    let mut trace = no_trace()
+    let Some((documents, mean)) = corpus_of(tx, s.stats, mut trace) ?=> |e| Store(e) else {
+        return Ok(list.new())
+    }
+    let (take whole, take prefix) = prefix_terms(s.analyzer, text)
+    let mut seen: std.set.Set[String] = std.set.new()
+    let mut terms: List[Weighted] = list.new()
+    for take term in take whole {
+        if !std.set.insert(mut seen, clone(term)) {
+            continue
+        }
+        let df = document_frequency(tx, s.stats, clone(term), mut trace) ?=> |e| Store(e)
+        if df != 0 {
+            list.push(
+                mut terms,
+                Weighted(
+                    term: take term,
+                    weight: inverse_frequency(documents, df),
+                    required: false,
+                ),
+            )
+        }
+    }
+    if let Some(take start) = take prefix {
+        let upper: store.Bound[Term] = match after_prefix(start, string.byte_len(start)) {
+            Some(take end) => Excluded(Posting(take end, list.new(), list.new())),
+            None => Unbounded,
+        }
+        let mut range = store.group_range(
+            tx,
+            s.stats,
+            Included(Posting(take start, list.new(), list.new())),
+            upper,
+        )
+            ?=> |e| Store(e)
+        let mut expanded = 0u64
+        loop {
+            let Some((take group, totals)) = store.next_group(mut range) ?=> |e| Store(e) else {
+                break
+            }
+            let Posting(take term, _, _) = take group else {
+                fail("search: a posting range returned a corpus or passage group")
+            }
+            if expanded == max_expansions {
+                return Error(TooManyExpansions(max_expansions))
+            }
+            expanded += 1
+            if std.set.insert(mut seen, clone(term)) {
+                list.push(
+                    mut terms,
+                    Weighted(
+                        term: take term,
+                        weight: inverse_frequency(documents, totals.sum),
+                        required: false,
+                    ),
+                )
+            }
+        }
+    }
+    if list.len(terms) == 0 {
+        return Ok(list.new())
+    }
+    let scoring = Scoring(
+        terms: take terms,
+        excluded: list.new(),
+        phrases: list.new(),
+        params: params,
+        mean: mean,
+    )
+    let hits = query_ranked(
+        tx,
+        s,
+        k,
+        scoring,
+        Every,
+        scoped fn(_key: K) -> u64 {
+            0
+        },
+        scoped fn(key: K, _passage: u64) -> Result[Membership, store.Error] {
+            if allows(key) {
+                Ok(Individual)
+            } else {
+                Ok(Excluded)
+            }
+        },
+        mut trace,
+    )
+        ?=> |e| Store(e)
+    Ok(take hits)
+}

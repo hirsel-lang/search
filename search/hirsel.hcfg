@@ -10,6 +10,8 @@ pkg_v1.Package(
         ("rrf.hirsel", "search"),
         ("blockmax.hirsel", "search"),
         ("tokenizer.hirsel", "search"),
+        ("stem.hirsel", "search"),
+        ("folding.hirsel", "search"),
         ("unicode.hirsel", "search"),
     ],
     dependencies: [
@@ -49,6 +51,7 @@ pkg_v1.Package(
     tests: Some(Tests(
         sources: [
             ("merge_law.hirsel", "search"),
+            ("filter_law.hirsel", "search"),
             ("tests.hirsel", "tests"),
             ("example.hirsel", "example"),
         ],

@@ -1,20 +1,31 @@
-/// An analyzer: Unicode word segmentation with case folding, then two
-/// filters. A folded word in `stop` is dropped, and so is one longer than
-/// `max_term_bytes` UTF-8 bytes. A dropped word is not a token: it counts in
-/// no passage's length and matches no query.
+/// An analyzer: Unicode word segmentation with case folding, a stop list,
+/// then its token filters in order, then a length bound. A folded word in
+/// `stop` is dropped, and so is one whose filtered form is empty or longer
+/// than `max_term_bytes` UTF-8 bytes. A dropped word is not a token: it
+/// counts in no passage's length and matches no query.
 pub opaque type Tokenizer: shareable + send {
     // Folded stop words, ascending, without repeats.
     stop: List[String],
     max_term_bytes: u64,
     // Whether `passages` records each token's position in its passage.
-    positions: bool
+    positions: bool,
+    // The filters each kept word passes through, in order.
+    filters: List[TokenFilter]
 }
+
+/// A deterministic token filter (README "Token filters"). `AsciiFold` folds
+/// each scalar Lucene's ASCIIFoldingFilter folds to its ASCII letters,
+/// lowercased, and drops combining diacritical marks (U+0300 to U+036F), so
+/// `café`, `cafe\u{301}` and `ｃａｆｅ` all become `cafe`. `Porter2` stems each
+/// word with the Snowball English (Porter2) stemmer, which reads a scalar
+/// other than an ASCII letter as a consonant.
+pub type TokenFilter: shareable + send = AsciiFold | Porter2
 
 /// The longest folded term, in UTF-8 bytes, that `tokenizer` keeps.
 pub const MAX_TERM_BYTES: u64 = 255
 
 /// The analyzer that drops `stop_words` (each folded and segmented as text
-/// is) and every term longer than `MAX_TERM_BYTES` bytes.
+/// is) and every term longer than `MAX_TERM_BYTES` bytes, with no filters.
 pub fn tokenizer(stop_words: List[String]) -> Tokenizer {
     let mut stop: List[String] = list.new()
     for entry in stop_words {
@@ -24,14 +35,20 @@ pub fn tokenizer(stop_words: List[String]) -> Tokenizer {
     }
     std.list.sort_ordered(mut stop)
     std.list.dedup(mut stop)
-    Tokenizer(stop: take stop, max_term_bytes: MAX_TERM_BYTES, positions: false)
+    Tokenizer(
+        stop: take stop,
+        max_term_bytes: MAX_TERM_BYTES,
+        positions: false,
+        filters: list.new(),
+    )
 }
 
-/// `t` keeping only terms of at most `limit` folded UTF-8 bytes. A longer
-/// term is dropped whole, never split.
+/// `t` keeping only terms of at most `limit` UTF-8 bytes after its filters.
+/// A longer term is dropped whole, never split.
 pub fn max_term_bytes(take t: Tokenizer, limit: u64) -> Tokenizer {
-    let Tokenizer(stop: take stop, max_term_bytes: _, positions: positions) = take t
-    Tokenizer(stop: take stop, max_term_bytes: limit, positions: positions)
+    let mut out = take t
+    out.max_term_bytes = limit
+    take out
 }
 
 /// `t` also recording each kept token's position in its passage, which a
@@ -41,22 +58,130 @@ pub fn max_term_bytes(take t: Tokenizer, limit: u64) -> Tokenizer {
 /// across every text joined into the passage, so a dropped word separates
 /// no phrase.
 pub fn positional(take t: Tokenizer) -> Tokenizer {
-    let Tokenizer(stop: take stop, max_term_bytes: limit, positions: _) = take t
-    Tokenizer(stop: take stop, max_term_bytes: limit, positions: true)
+    let mut out = take t
+    out.positions = true
+    take out
+}
+
+/// `t` passing each kept word through `filter` after its earlier filters.
+/// Filters compose in the order they are added: `AsciiFold` then `Porter2`
+/// makes `cafés` the term `cafe`, while `Porter2` alone makes it `café`.
+pub fn filtered(take t: Tokenizer, filter: TokenFilter) -> Tokenizer {
+    let mut out = take t
+    list.push(mut out.filters, filter)
+    take out
 }
 
 pub fn tokenize(t: Tokenizer, text: String) -> List[String] {
     let mut kept: List[String] = list.new()
-    for take token in words(text) {
-        if !dropped(t, token) {
-            list.push(mut kept, take token)
+    for take word in words(text) {
+        if let Some(take term) = term_of(t, take word) {
+            list.push(mut kept, take term)
         }
     }
     take kept
 }
 
-fn dropped(t: Tokenizer, word: String) -> bool {
-    string.byte_len(word) > t.max_term_bytes || result.is_ok(std.list.binary_search(t.stop, word))
+// The terms of every word of `text` but the last, then the last word as a
+// prefix: case folded and passed through every filter but `Porter2`, which
+// would cut a partial word to a stem no completion of it shares. A last word
+// `t` drops as a stop word, or whose prefix form is empty or over the length
+// bound, gives no prefix.
+fn prefix_terms(t: Tokenizer, text: String) -> (List[String], Option[String]) {
+    let mut all = words(text)
+    let mut kept: List[String] = list.new()
+    let Some(take last) = list.pop(mut all) else {
+        return (take kept, None)
+    }
+    for take word in take all {
+        if let Some(take term) = term_of(t, take word) {
+            list.push(mut kept, take term)
+        }
+    }
+    if result.is_ok(std.list.binary_search(t.stop, last)) {
+        return (take kept, None)
+    }
+    let mut prefix = take last
+    for filter in t.filters {
+        if let AsciiFold = filter {
+            prefix = ascii_fold(prefix)
+        }
+    }
+    if string.byte_len(prefix) == 0 || string.byte_len(prefix) > t.max_term_bytes {
+        (take kept, None)
+    } else {
+        (take kept, Some(take prefix))
+    }
+}
+
+// A case-folded word's term under `t`, or None when `t` drops it: a stop
+// word, or a word whose filtered form is empty or over the length bound.
+fn term_of(t: Tokenizer, take word: String) -> Option[String] {
+    if result.is_ok(std.list.binary_search(t.stop, word)) {
+        return None
+    }
+    let term = filter_word(t.filters, take word)
+    if string.byte_len(term) == 0 || string.byte_len(term) > t.max_term_bytes {
+        None
+    } else {
+        Some(take term)
+    }
+}
+
+fn filter_word(filters: List[TokenFilter], take word: String) -> String {
+    let mut term = take word
+    for filter in filters {
+        let next = match filter {
+            AsciiFold => ascii_fold(term),
+            Porter2 => porter2(replace(mut term, string.new())),
+        }
+        term = take next
+    }
+    take term
+}
+
+// `word` with each scalar ASCII_FOLDS holds replaced by its ASCII letters,
+// lowercased, and each combining diacritical mark dropped.
+fn ascii_fold(word: String) -> String {
+    let mut out = string.new()
+    let mut at = 0u64
+    while let Some((c, next)) = string.next_scalar(word, at) {
+        at = next
+        let code = char.to_u32(c)
+        if code < 128 {
+            string.push_char(mut out, c)
+            continue
+        }
+        if code >= 0x300 && code <= 0x36f {
+            continue
+        }
+        let mut lo: u64 = 0
+        let mut hi = ASCII_FOLDS_COUNT
+        let mut folded = false
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let (source, packed) = ASCII_FOLDS[mid]
+            if code < source {
+                hi = mid
+            } else if code > source {
+                lo = mid + 1
+            } else {
+                let mut rest = packed
+                while rest != 0 {
+                    let byte: u32 = rest & 255
+                    let ascii = option.unwrap(char.from_u32(byte))
+                    string.push_char(mut out, char.to_ascii_lower(ascii))
+                    rest = rest >> 8
+                }
+                folded = true
+                break
+            }
+        }
+        if !folded {
+            string.push_char(mut out, c)
+        }
+    }
+    take out
 }
 
 type WordClass: key =
