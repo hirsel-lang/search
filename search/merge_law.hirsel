@@ -59,14 +59,19 @@ pub fn check_merge_page[K, V](mut db: store.Db, s: Text[K, V]) -> Result[(), sto
 
 /// The index rows a `query` read (README O3's fault budget): statistics
 /// totals, TermMeta fetches, fences fetches, the closed posting blocks of the
-/// fences it scored and mention fetches, each counted where the query asks
+/// fences it scored, the key filters it probed and mention fetches, with the
+/// (candidate, newer generation) pairs it masked and the fetched mentions
+/// a generation lacked, each counted where the query asks
 /// for the row.
 pub type QueryReads {
     stats: u64,
     metas: u64,
     fences: u64,
     blocks: u64,
-    mentions: u64
+    filters: u64,
+    mentions: u64,
+    probes: u64,
+    misses: u64
 }
 
 // `query`, and the index rows it read.
@@ -99,7 +104,10 @@ pub fn query_reads[K, V](
             metas: trace.metas,
             fences: trace.fences,
             blocks: trace.blocks,
+            filters: trace.filters,
             mentions: trace.mentions,
+            probes: trace.probes,
+            misses: trace.misses,
         ),
     ))
 }
@@ -249,6 +257,45 @@ pub fn term_rows[K, V](
     Ok((fences, rows))
 }
 
+// The exceptions every packed block of every live generation holds, open
+// and closed, and the blocks that hold any.
+pub fn block_exceptions[K, V](tx: store.Tx, s: Text[K, V]) -> Result[(u64, u64), store.Error] {
+    let mut exceptions = 0u64
+    let mut blocks = 0u64
+    {
+        let low: store.Bound[(u32, String)] = Unbounded
+        let high: store.Bound[(u32, String)] = Unbounded
+        let mut rows = store.range(tx, s.derived.meta, low, high)?
+        while let Some((_, take meta)) = store.next_in(tx, mut rows)? {
+            let held = held_exceptions(meta.pfor)?
+            exceptions += held
+            if held > 0 {
+                blocks += 1
+            }
+        }
+    }
+    let low: store.Bound[(u32, String, Bytes, u64)] = Unbounded
+    let high: store.Bound[(u32, String, Bytes, u64)] = Unbounded
+    let mut rows = store.range(tx, s.derived.blocks, low, high)?
+    while let Some((_, take block)) = store.next_in(tx, mut rows)? {
+        let held = held_exceptions(block.pfor)?
+        exceptions += held
+        if held > 0 {
+            blocks += 1
+        }
+    }
+    Ok((exceptions, blocks))
+}
+
+fn held_exceptions(b: Bytes) -> Result[u64, store.Error] {
+    let l = layout(b)?
+    let mut n = 0u64
+    for column in l.columns {
+        n += list.len(column.exceptions)
+    }
+    Ok(n)
+}
+
 // Replaces the packed bytes of `term`'s first block in its first generation:
 // its TermMeta's open block when no block closed before it, else its first
 // `blocks` row.
@@ -291,7 +338,7 @@ pub fn replace_packed[K, V](
                     mut tx,
                     derived.meta,
                     take key,
-                    TermMeta(closed: false, frontier: take frontier, packed: clone(input.2)),
+                    TermMeta(closed: false, frontier: take frontier, pfor: clone(input.2)),
                 ),
                 TermMeta(closed: true, ..) => {
                     let low: store.Bound[
@@ -309,7 +356,7 @@ pub fn replace_packed[K, V](
                         mut tx,
                         derived.blocks,
                         take first,
-                        PostingBlock(packed: clone(input.2)),
+                        PostingBlock(pfor: clone(input.2)),
                     )
                 },
             }
@@ -469,7 +516,7 @@ fn term_run[K, V](
     if at != count || within != 0 {
         fail("search integrity: a fence names no block")
     }
-    let open = PostingBlock(packed: clone(meta.packed))
+    let open = PostingBlock(pfor: clone(meta.pfor))
     let size = encoded_bytes(open)?
     decode_block(open, mut run)?
     let end = run_len(run)
@@ -509,11 +556,16 @@ pub fn check_integrity[K, V](tx: store.Tx, s: Text[K, V]) -> Result[(), store.Er
         let g = ids[list.len(ids) - 1 - back]
         let mut owned: std.set.Set[Bytes] = std.set.new()
         let mut expected: List[Bytes] = list.new()
+        let mut probe = no_trace()
+        let filters = generation_filters(tx, s, g, mut probe)?
         {
             let low: store.Bound[(u32, Bytes)] = Included((g, list.new()))
             let high: store.Bound[(u32, Bytes)] = Excluded((g + 1, list.new()))
             let mut cursor = store.range(tx, s.derived.mentions, low, high)?
             while let Some((take key, take mention)) = store.next_in(tx, mut cursor)? {
+                if !filters_hold(filters, key.1) {
+                    fail("search integrity: a generation's key filters miss a key it mentions")
+                }
                 let newest = std.set.insert(mut seen, clone(key.1))
                 if let Present(packed) = view mention {
                     let analysis = unpack_analysis(packed)?

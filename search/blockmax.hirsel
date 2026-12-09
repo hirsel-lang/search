@@ -27,7 +27,7 @@ fn term_cursor(take found: Option[Held]) -> Result[Cursor, store.Error] {
     let mut fences: List[Fence] = list.new()
     let mut open: Bytes = list.new()
     if let Some(
-        Held(meta: TermMeta(frontier: take frontier, packed: take packed, ..), fences: take closed),
+        Held(meta: TermMeta(frontier: take frontier, pfor: take packed, ..), fences: take closed),
     ) = take found {
         fences = take closed
         let l = layout(packed)?
@@ -185,14 +185,6 @@ fn posting_contribution(scoring: Scoring, weight: f64, c: Cursor) -> f64 {
     )
 }
 
-// Counts the blocks rows a cursor's fence holds before it is read: none for
-// its last fence, whose one block is the open block in the TermMeta.
-fn trace_fence(mut trace: Trace, c: Cursor) {
-    if !c.loaded && c.at + 1 < list.len(c.fences) {
-        trace.blocks += c.fences[c.at].blocks
-    }
-}
-
 // Reads the cursor's fence if it is not read, and sets `stop` to its first
 // posting past the window's end.
 fn ready_cursor[K, V](
@@ -207,9 +199,10 @@ fn ready_cursor[K, V](
     end_passage: u64,
     filter: Filter,
     ordinal: scoped fn(K) -> u64,
+    mut trace: Trace,
 ) -> Result[(), store.Error] {
     if !c.loaded {
-        load(tx, s, g, term, mut c, low, filter, ordinal)?
+        load(tx, s, g, term, mut c, low, filter, ordinal, mut trace)?
     }
     c.stop = if ends_at(c, end_head, end, end_passage) {
         run_len(c.run)
@@ -268,8 +261,11 @@ fn admitted[K](
 
 // Reads fence `at`'s blocks and stands on its first posting past `low`: the
 // open block, a fence of one block by its key, else the range of block keys
-// from the previous fence's end through its own. Under a
-// filter it keeps only the postings of the units the filter holds.
+// from the previous fence's end or `low`, whichever is later, through its
+// own. A block is keyed by its last posting, so one at or before `low` holds
+// no posting the window reads and is never fetched. Under a filter it keeps
+// only the postings of the units the filter holds. Each blocks row read
+// counts in `trace`.
 fn load[K, V](
     tx: store.Tx,
     s: Text[K, V],
@@ -279,14 +275,25 @@ fn load[K, V](
     low: Option[(Bytes, u64)],
     filter: Filter,
     ordinal: scoped fn(K) -> u64,
+    mut trace: Trace,
 ) -> Result[(), store.Error] {
     let mut run = empty_run()
     let last: Bytes = clone(c.fences[c.at].last)
     let passage = c.fences[c.at].passage
     let blocks = c.fences[c.at].blocks
+    // Whether `low` is at or past the previous fence's end, so the range
+    // starts after it.
+    let past = match view low {
+        Some(
+            (after, after_passage),
+        ) => c.at > 0
+            && !precedes(after, after_passage, c.fences[c.at - 1].last, c.fences[c.at - 1].passage),
+        None => false,
+    }
     if c.at + 1 == list.len(c.fences) {
-        decode_block(PostingBlock(packed: replace(mut c.open, list.new())), mut run)?
+        decode_block(PostingBlock(pfor: replace(mut c.open, list.new())), mut run)?
     } else if blocks == 1 {
+        trace.blocks += 1
         let Some(
             block,
         ) = store.fetch(tx, s.derived.blocks, (g, string.from(term), clone(last), passage))? else {
@@ -294,8 +301,18 @@ fn load[K, V](
         }
         take_block(mut run, block, last, passage)?
     } else {
-        let start: store.Bound[(u32, String, Bytes, u64)] = if c.at == 0 {
-            Included((g, string.from(term), list.new(), 0u64))
+        let start: store.Bound[(u32, String, Bytes, u64)] = if past {
+            let Some((after, after_passage)) = view low else {
+                return Error(MigrationFault)
+            }
+            Excluded((g, string.from(term), clone(after), after_passage))
+        } else if c.at == 0 {
+            match view low {
+                Some(
+                    (after, after_passage),
+                ) => Excluded((g, string.from(term), clone(after), after_passage)),
+                None => Included((g, string.from(term), list.new(), 0u64)),
+            }
         } else {
             let previous = view c.fences[c.at - 1]
             Excluded((g, string.from(term), clone(previous.last), previous.passage))
@@ -311,7 +328,8 @@ fn load[K, V](
             take_block(mut run, block, key.2, key.3)?
             read += 1
         }
-        if read != blocks || !ends_with(run, last, passage) {
+        trace.blocks += read
+        if read == 0 || read > blocks || !ends_with(run, last, passage) {
             return Error(MigrationFault)
         }
     }
@@ -368,7 +386,9 @@ fn cannot_enter(sum: f64, floor: f64, ties_lose: bool) -> bool {
     float.lt(sum, floor) || (ties_lose && float.eq(sum, floor))
 }
 
-// Whether a newer generation or the tail mentions `raw`.
+// Whether a newer generation or the tail mentions `raw`. A newer
+// generation's filters load on its first probe; the mentions of the
+// generations whose filters hold the key are fetched together.
 fn masked[K, V](
     tx: store.Tx,
     s: Text[K, V],
@@ -376,18 +396,45 @@ fn masked[K, V](
     at: u64,
     tail: std.set.Set[Bytes],
     raw: Bytes,
+    mut probes: List[Option[Filters]],
     mut trace: Trace,
 ) -> Result[bool, store.Error] {
     if std.set.contains(tail, raw) {
         return Ok(true)
     }
+    let mut keys: List[(u32, Bytes)] = list.new()
     for newer in at + 1 .. list.len(generations) {
-        trace.mentions += 1
-        if let Some(_) = store.fetch(tx, s.derived.mentions, (generations[newer].id, clone(raw)))? {
-            return Ok(true)
+        trace.probes += 1
+        let g = generations[newer].id
+        let held = match view probes[newer] {
+            Some(f) => filters_hold(f, raw),
+            None => {
+                let f = generation_filters(tx, s, g, mut trace)?
+                let holds = filters_hold(f, raw)
+                probes[newer] = Some(take f)
+                holds
+            },
+        }
+        if held {
+            list.push(mut keys, (g, clone(raw)))
         }
     }
-    Ok(false)
+    if list.len(keys) == 0 {
+        return Ok(false)
+    }
+    trace.mentions += list.len(keys)
+    let mut hidden = false
+    for found in store.fetch_many(tx, s.derived.mentions, keys)? {
+        match found {
+            Some(_) => {
+                hidden = true
+            },
+            None => {
+                trace.misses += 1
+            },
+        }
+    }
+    Ok(hidden)
 }
 
 // Whether (`raw`, `passage`) is at or past the worst retained hit.
@@ -418,6 +465,7 @@ fn block_max_generation[K, V](
     filter: Filter,
     ordinal: scoped fn(K) -> u64,
     qualify: scoped fn(K, u64) -> Result[Membership, store.Error],
+    mut probes: List[Option[Filters]],
     mut trace: Trace,
 ) -> Result[(), store.Error] {
     let g = generations[at].id
@@ -535,7 +583,6 @@ fn block_max_generation[K, V](
         }
         for i in 0u64 .. terms {
             if lead[i] {
-                trace_fence(mut trace, cursors[i])
                 ready_cursor(
                     tx,
                     s,
@@ -548,6 +595,7 @@ fn block_max_generation[K, V](
                     end_passage,
                     filter,
                     ordinal,
+                    mut trace,
                 )?
                 ready[i] = true
             }
@@ -593,7 +641,6 @@ fn block_max_generation[K, V](
                 for i in 0u64 .. terms {
                     if inside[i] && !lead[i] {
                         if !ready[i] {
-                            trace_fence(mut trace, cursors[i])
                             ready_cursor(
                                 tx,
                                 s,
@@ -606,6 +653,7 @@ fn block_max_generation[K, V](
                                 end_passage,
                                 filter,
                                 ordinal,
+                                mut trace,
                             )?
                             ready[i] = true
                         }
@@ -624,7 +672,7 @@ fn block_max_generation[K, V](
                     if mask_answer != None && mask_key == key {
                         hidden = option.unwrap(mask_answer)
                     } else {
-                        hidden = masked(tx, s, generations, at, tail, key, mut trace)?
+                        hidden = masked(tx, s, generations, at, tail, key, mut probes, mut trace)?
                         mask_key = clone(key)
                         mask_answer = Some(hidden)
                     }

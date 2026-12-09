@@ -935,7 +935,10 @@ type Diff {
     replays: u64,
     posting_pages: u64,
     tiered_reopens: u64,
-    cold_looks: u64
+    cold_looks: u64,
+    probes: u64,
+    mentions: u64,
+    misses: u64
 }
 
 // A quantum's `Limits.postings`: from 1 posting, so most pages stop on the
@@ -1186,18 +1189,33 @@ fn tiered_look(
         Error(take problem) => return Error(take problem),
     }
     let mut tables = 0u64
-    for rows in [reads.stats, reads.metas, reads.fences, reads.blocks, reads.mentions] {
+    for rows in [
+        reads.stats,
+        reads.metas,
+        reads.fences,
+        reads.blocks,
+        reads.filters,
+        reads.mentions,
+    ] {
         if rows != 0 {
             tables += 1
         }
     }
-    let rows = reads.stats + reads.metas + reads.fences + reads.blocks + reads.mentions
+    let rows = reads.stats
+        + reads.metas
+        + reads.fences
+        + reads.blocks
+        + reads.filters
+        + reads.mentions
     if faults > 2 * rows + tables {
         fail("search O3: a Tiered look loaded more frames than its own reads reach")
     }
     if faults != 0 {
         tally.cold_looks += 1
     }
+    tally.probes += reads.probes
+    tally.mentions += reads.mentions
+    tally.misses += reads.misses
     Ok(take hits)
 }
 
@@ -1294,6 +1312,9 @@ fn new_diff() -> Diff {
         posting_pages: 0,
         tiered_reopens: 0,
         cold_looks: 0,
+        probes: 0,
+        mentions: 0,
+        misses: 0,
     )
 }
 
@@ -1631,6 +1652,12 @@ fn block_max_differential(
             "search differential: a history never published, merged, rebuilt, queried without a base, queried its own writes, held a deep term, tied at k, filtered, tied two passages of a row, reached idle, replayed a merge and a generation, stopped a fold page on its postings limit, reopened a Tiered twin or faulted a Cold page",
         )
     }
+    // Key filters of 10 bits a key probed 7 times answer about 0.82% of
+    // absent keys falsely (Bloom's (1 - e^(-7/10))^7), so a mention a
+    // generation lacks is fetched for at most 2% of the pairs masked.
+    if tally.probes < 1000 || tally.misses * 50 > tally.probes {
+        fail("search differential: key filters fetched absent mentions for over 2% of masked pairs")
+    }
     Ok(())
 }
 
@@ -1848,8 +1875,9 @@ fn extreme_rows() -> List[Analyzed] {
 }
 
 /// bug: a packed posting block that loses a high bit of a frequency or a
-/// length, shifts a lane across a partial block, or decodes a stale block,
-/// scores a row differently or ranks equal scores out of key order.
+/// length, drops or misplaces an exception's high bits, shifts a lane across
+/// a partial block, or decodes a stale block, scores a row differently or
+/// ranks equal scores out of key order.
 /// oracle: brute-force BM25 over the rows' own analyses, ties in key order.
 @test
 fn packed_scores_rank_parity(clock: Clock, random: Random) -> Result[(), ()] waits {
@@ -1873,6 +1901,28 @@ fn packed_scores_rank_parity(clock: Clock, random: Random) -> Result[(), ()] wai
         fail("search parity: the rows did not commit")
     }
     project_idle(mut db)
+    let counted = result
+        .unwrap(store.look(
+        result.unwrap(store.reader(db)),
+        store.snapshot(db),
+        None,
+        store.copy_env(text),
+        fn(tx, s) -> Result[(u64, u64), store.Error] {
+            search.block_exceptions(tx, s)
+        },
+    ))
+    let Seen(take exceptions_seen) = take counted else {
+        fail("search parity: the exceptions look did not run")
+    }
+    let Ok((exceptions, excepted)) = clone(exceptions_seen.value) else {
+        fail("search parity: a packed block does not lay out")
+    }
+    // Lengths of 1 and 10^9 in one block, or a tf of 10^6 among small ones,
+    // pack cheaper as exceptions over a narrow width than at the widest
+    // offset's: the ranking below then reads them.
+    if exceptions == 0 || excepted == 0 {
+        fail("search parity: no block packed an outlier as an exception")
+    }
     let queries: Inline[
         String,
         5,
@@ -2747,9 +2797,12 @@ fn hybrid_fuses_exact_vectors_inside_the_lexical_window(
 }
 
 /// bug: a block decoder that accepts a LEB128 varint past 64 bits in a
-/// block's unit count, posting count or key length, so a corrupt block
-/// scores from wrapped values instead of refusing.
-/// oracle: LEB128 bounds a u64 at ten octets, the tenth at most 1.
+/// block's unit count, posting count or key length, or a column exception
+/// past the block's postings, of zero high bits or whose high bits overflow
+/// a u64, so a corrupt block scores from wrapped values instead of refusing.
+/// oracle: LEB128 bounds a u64 at ten octets, the tenth at most 1; README
+/// "Posting blocks" bounds an exception's index by the postings and its
+/// high bits by 64 less the column's width, and makes them nonzero.
 @test
 fn posting_block_varint_refuses_tenth_octet_overflow(
     clock: Clock,
@@ -2776,6 +2829,25 @@ fn posting_block_varint_refuses_tenth_octet_overflow(
             ) = look_query(db, store.snapshot(db), docs, text, "red", 1, params, Anyone) {} else {
                 fail("query accepted a block varint exceeding 64 bits")
             }
+        }
+    }
+    // One unit of one posting; the passage column holds the bad exception.
+    let head = b"\x01\x01\x00\x01\x00\x01"
+    let plain = b"\x00\x00\x00"
+    for column in [
+        b"\x00\x00\x01\x01\x00\x01",
+        b"\x00\x00\x01\x00\x00\x00",
+        b"\x3c\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1f",
+    ] {
+        let mut packed: Bytes = clone(head)
+        list.append(mut packed, column)
+        list.append(mut packed, plain)
+        list.append(mut packed, plain)
+        search.replace_packed(mut db, text, "red", take packed)?
+        if let Error(
+            MigrationFault,
+        ) = look_query(db, store.snapshot(db), docs, text, "red", 1, params, Anyone) {} else {
+            fail("query accepted a malformed column exception")
         }
     }
     Ok(())

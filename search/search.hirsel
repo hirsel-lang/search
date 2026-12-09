@@ -54,7 +54,7 @@ type Fence: codec + send {
 type TermMeta: codec + send {
     closed: bool,
     frontier: List[(u64, u64)],
-    packed: Bytes
+    pfor: Bytes
 }
 
 // A term's TermMeta and the fences of its closed blocks, as a query reads
@@ -67,7 +67,7 @@ type Held {
 // One term's postings in one generation, in (key, passage) order, packed as
 // README "Posting blocks" lays out.
 type PostingBlock: codec + send {
-    packed: Bytes
+    pfor: Bytes
 }
 
 // A block's encoded value fits Store's leaf page target unless it holds one
@@ -85,6 +85,115 @@ const BLOCK_POSTINGS: u64 = 1024
 const TERM_BYTES: u64 = 4096
 
 const FRONTIER_PAIRS: u64 = 8
+
+// The keys one fold or merge page wrote into a generation, from the row's
+// own key (the page's least) through `last`, as a Bloom filter (Bloom 1970)
+// of FILTER_KEY_BITS bits a key probed FILTER_PROBES times by double hashing
+// (Kirsch and Mitzenmacher 2006): about 0.8% false positives, and none
+// false negative, so a query fetches a newer generation's mention only when
+// the filter holds the key.
+type KeyFilter: codec + send {
+    last: Bytes,
+    bits: Bytes
+}
+
+const FILTER_KEY_BITS: u64 = 10
+
+const FILTER_PROBES: u64 = 7
+
+// SplitMix64's finalizer (Steele, Lea and Flood 2014).
+fn mix64(x: u64) -> u64 {
+    let mut z = x
+    z = int.wrapping_mul(z ^ (z >> 30), 0xbf58476d1ce4e5b9u64)
+    z = int.wrapping_mul(z ^ (z >> 27), 0x94d049bb133111ebu64)
+    z ^ (z >> 31)
+}
+
+// Hirsel gap: std has no fast non-cryptographic hash (only crc32, crc64avro
+// and sha*), so a key filter hashes keys with FNV-1a 64 finished by
+// SplitMix64's mixer. The second hash is odd, so its probes never repeat
+// within a power-of-two filter.
+fn key_hashes(raw: Bytes) -> (u64, u64) {
+    let mut h = 0xcbf29ce484222325u64
+    for i in 0u64 .. list.len(raw) {
+        let byte: u64 = int.widen(raw[i])
+        h = int.wrapping_mul(h ^ byte, 0x100000001b3u64)
+    }
+    let first = mix64(h)
+    (first, mix64(first ^ 0x9e3779b97f4a7c15u64) | 1u64)
+}
+
+// The filter's bit of probe `p` of a key of hashes (`a`, `b`), in a filter
+// of `bits` bits.
+fn probe_bit(a: u64, b: u64, p: u64, bits: u64) -> u64 {
+    int.wrapping_add(a, int.wrapping_mul(p, b)) % bits
+}
+
+fn filter_of(keys: List[Bytes]) -> Bytes {
+    let mut size = 64u64
+    while size < list.len(keys) * FILTER_KEY_BITS {
+        size = size * 2
+    }
+    let mut bits: Bytes = list.new()
+    list.fill(mut bits, size / 8, 0u8)
+    for raw in keys {
+        let (a, b) = key_hashes(raw)
+        for p in 0u64 .. FILTER_PROBES {
+            let bit = probe_bit(a, b, p, size)
+            bits[bit / 8] = bits[bit / 8] | int.truncate(1u64 << (bit % 8))
+        }
+    }
+    take bits
+}
+
+fn filter_holds(bits: Bytes, raw: Bytes) -> bool {
+    let size = list.len(bits) * 8
+    if size == 0 {
+        return false
+    }
+    let (a, b) = key_hashes(raw)
+    for p in 0u64 .. FILTER_PROBES {
+        let bit = probe_bit(a, b, p, size)
+        let byte: u64 = int.widen(bits[bit / 8])
+        if (byte >> (bit % 8)) & 1u64 == 0 {
+            return false
+        }
+    }
+    true
+}
+
+// A generation's key filters in increasing first key, and the greatest last
+// key of each and every filter before it, so a probe tests only the filters
+// whose span covers the key.
+type Filters {
+    firsts: List[Bytes],
+    reach: List[Bytes],
+    filters: List[KeyFilter]
+}
+
+// Whether a generation's filters hold `raw`: the last filter that starts at
+// or before it, and each earlier one whose span still reaches it.
+fn filters_hold(f: Filters, raw: Bytes) -> bool {
+    let mut low = 0u64
+    let mut high = list.len(f.firsts)
+    while low < high {
+        let middle = low + (high - low) / 2
+        if list.compare_bytes(f.firsts[middle], raw) == Greater {
+            high = middle
+        } else {
+            low = middle + 1
+        }
+    }
+    let mut i = low
+    while i > 0 && list.compare_bytes(f.reach[i - 1], raw) != Less {
+        i -= 1
+        if list.compare_bytes(f.filters[i].last, raw) != Less
+            && filter_holds(f.filters[i].bits, raw) {
+            return true
+        }
+    }
+    false
+}
 
 fn bit_width(x: u64) -> u64 {
     let zeros: u64 = int.widen(int.leading_zeros(x))
@@ -332,29 +441,54 @@ fn common_prefix(a: Bytes, b: Bytes) -> u64 {
     i
 }
 
-// The least and greatest value of one packed column.
+// The bit width of each value over a packed column's least: how many of the
+// column's values are 0 through 64 bits wide above it.
+fn no_widths() -> List[u64] {
+    let mut widths: List[u64] = list.with_capacity(65)
+    list.fill(mut widths, 65, 0u64)
+    take widths
+}
+
+// The width that packs a column of `n` values whose offsets over `least`
+// have the bit widths `widths` counts in the fewest bytes, the wider on a
+// tie, and those bytes. A width b stores every offset's low b bits and,
+// for each offset wider than b, an exception: its index as two bytes and
+// its high bits as a varint of their own width's sevenths (PFOR, Zukowski,
+// Heman, Nes and Boncz 2006). Width the widest offset's holds none.
+fn column_choice(widths: List[u64], n: u64, least: u64) -> (u64, u64) {
+    let mut top = 0u64
+    for w in 0u64 .. 65 {
+        if widths[w] > 0 {
+            top = w
+        }
+    }
+    let head = 1 + varint_size(least)
+    let mut width = top
+    let mut best = head + 1 + (n * top + 7) / 8
+    let mut b = top
+    while b > 0 {
+        b -= 1
+        let mut exceptions = 0u64
+        let mut tail = 0u64
+        for w in b + 1 .. top + 1 {
+            exceptions += widths[w]
+            tail += widths[w] * (2 + (w - b + 6) / 7)
+        }
+        let size = head + varint_size(exceptions) + (n * b + 7) / 8 + tail
+        if size < best {
+            best = size
+            width = b
+        }
+    }
+    (width, best)
+}
+
+// One packed column of a block being sized: its least and greatest value
+// and the bit widths of its offsets over the least.
 type Column {
     least: u64,
-    most: u64
-}
-
-fn widened(c: Column, value: u64) -> Column {
-    Column(
-        least: if value < c.least {
-            value
-        } else {
-            c.least
-        },
-        most: if value > c.most {
-            value
-        } else {
-            c.most
-        },
-    )
-}
-
-fn column_bytes(c: Column, n: u64) -> u64 {
-    1 + varint_size(c.least) + (n * bit_width(c.most - c.least) + 7) / 8
+    most: u64,
+    widths: List[u64]
 }
 
 // The packed size of a block that starts at posting `start`, grown one
@@ -378,9 +512,23 @@ fn grow(mut z: Sizer, r: Run, i: u64) {
     for column in 0u64 .. 3 {
         let value = column_value(r, s, i, column)
         if z.postings == 0 {
-            list.push(mut z.columns, Column(least: value, most: value))
+            let mut widths = no_widths()
+            widths[0] = 1
+            list.push(mut z.columns, Column(least: value, most: value, widths: take widths))
+        } else if value < z.columns[column].least {
+            // A new least moves every offset: count them again.
+            let mut widths = no_widths()
+            for j in s .. i + 1 {
+                widths[bit_width(column_value(r, s, j, column) - value)] += 1
+            }
+            z.columns[column].least = value
+            z.columns[column].widths = take widths
         } else {
-            z.columns[column] = widened(z.columns[column], value)
+            let at = bit_width(value - z.columns[column].least)
+            z.columns[column].widths[at] += 1
+            if value > z.columns[column].most {
+                z.columns[column].most = value
+            }
         }
     }
     if opens(r, s, i) {
@@ -403,16 +551,35 @@ fn grow(mut z: Sizer, r: Run, i: u64) {
     z.postings += 1
 }
 
-fn sized(z: Sizer) -> u64 {
-    let mut size = varint_size(z.units) + varint_size(z.postings) + z.fixed + varint_size(z.count)
+fn sized_head(z: Sizer) -> u64 {
+    varint_size(z.units) + varint_size(z.postings) + z.fixed + varint_size(z.count)
+}
+
+// The block's size with every column packed at its widest offset's width,
+// no exception: at least its packed size.
+fn sized_plain(z: Sizer) -> u64 {
+    let mut size = sized_head(z)
     for column in z.columns {
-        size += column_bytes(column, z.postings)
+        size += 2
+            + varint_size(column.least)
+            + (z.postings * bit_width(column.most - column.least) + 7) / 8
+    }
+    size
+}
+
+fn sized(z: Sizer) -> u64 {
+    let mut size = sized_head(z)
+    for column in z.columns {
+        let (_, cost) = column_choice(column.widths, z.postings, column.least)
+        size += cost
     }
     size
 }
 
 fn fits(z: Sizer) -> bool {
-    z.units <= BLOCK_UNITS && z.postings <= BLOCK_POSTINGS && sized(z) <= PACKED_BYTES
+    z.units <= BLOCK_UNITS
+        && z.postings <= BLOCK_POSTINGS
+        && (sized_plain(z) <= PACKED_BYTES || sized(z) <= PACKED_BYTES)
 }
 
 // The ends of the blocks `r` packs into, greedily: a block takes postings
@@ -439,17 +606,46 @@ fn cut(r: Run, keep: u64) -> List[u64] {
     take ends
 }
 
+// Appends an exception: posting `index` of its block, as two bytes little
+// endian, and its offset's bits above the column's width.
+fn put_exception(mut out: Bytes, index: u64, high: u64) {
+    list.push(mut out, int.truncate(index & 0xff))
+    list.push(mut out, int.truncate(index >> 8))
+    put_varint(mut out, high)
+}
+
 fn pack_column(mut out: Bytes, c: Column, r: Run, s: u64, e: u64, column: u64) {
-    let width = bit_width(c.most - c.least)
+    let n = e - s
+    let (width, _) = column_choice(c.widths, n, c.least)
+    let mut exceptions = 0u64
+    for w in width + 1 .. 65 {
+        exceptions += c.widths[w]
+    }
     list.push(mut out, int.truncate(width))
     put_varint(mut out, c.least)
+    put_varint(mut out, exceptions)
     let mut acc = 0u64
     let mut pending = 0u64
+    let room = low_mask(width)
     for i in s .. e {
-        put_bits(mut out, mut acc, mut pending, column_value(r, s, i, column) - c.least, width)
+        put_bits(
+            mut out,
+            mut acc,
+            mut pending,
+            (column_value(r, s, i, column) - c.least) & room,
+            width,
+        )
     }
     if pending > 0 {
         list.push(mut out, int.truncate(acc))
+    }
+    if exceptions > 0 {
+        for i in s .. e {
+            let offset = column_value(r, s, i, column) - c.least
+            if offset > room {
+                put_exception(mut out, i - s, offset >> width)
+            }
+        }
     }
 }
 
@@ -459,7 +655,7 @@ fn encode_block(r: Run, s: u64, e: u64) -> PostingBlock {
     for i in s .. e {
         grow(mut z, r, i)
     }
-    let mut out: Bytes = list.with_capacity(sized(z))
+    let mut out: Bytes = list.with_capacity(sized_plain(z))
     put_varint(mut out, z.units)
     put_varint(mut out, e - s)
     let mut i = s
@@ -484,13 +680,90 @@ fn encode_block(r: Run, s: u64, e: u64) -> PostingBlock {
     for column in 0u64 .. 3 {
         pack_column(mut out, z.columns[column], r, s, e, column)
     }
-    PostingBlock(packed: take out)
+    PostingBlock(pfor: take out)
+}
+
+// One packed column of a stored block of `n` postings: its width and least,
+// where its bits start, its exceptions' (index, high bits) in increasing
+// index, and where their bytes start and end.
+type Packed {
+    width: u64,
+    least: u64,
+    bits: u64,
+    exceptions: List[(u64, u64)],
+    tail: u64,
+    end: u64
+}
+
+// The column at `at` of a block of `n` postings, which `at` moves past,
+// refusing a width over 64, more exceptions than postings, an exception at
+// width 64, out of order or past the block, or whose high bits are zero or
+// overflow.
+fn take_column(b: Bytes, n: u64, mut at: u64) -> Result[Packed, store.Error] {
+    if at >= list.len(b) {
+        return Error(MigrationFault)
+    }
+    let width: u64 = int.widen(b[at])
+    at += 1
+    let least = take_varint(b, mut at)?
+    let count = take_varint(b, mut at)?
+    let span = (n * width + 7) / 8
+    if width > 64 || count > n || (count > 0 && width == 64) || list.len(b) - at < span {
+        return Error(MigrationFault)
+    }
+    let bits = at
+    at += span
+    let tail = at
+    let mut exceptions: List[(u64, u64)] = list.with_capacity(count)
+    for k in 0u64 .. count {
+        if list.len(b) - at < 2 {
+            return Error(MigrationFault)
+        }
+        let low: u64 = int.widen(b[at])
+        let high_byte: u64 = int.widen(b[at + 1])
+        let index = low | (high_byte << 8)
+        at += 2
+        if index >= n || (k > 0 && index <= exceptions[k - 1].0) {
+            return Error(MigrationFault)
+        }
+        let high = take_varint(b, mut at)?
+        if high == 0 || bit_width(high) + width > 64 {
+            return Error(MigrationFault)
+        }
+        list.push(mut exceptions, (index, high))
+    }
+    Ok(Packed(
+        width: width,
+        least: least,
+        bits: bits,
+        exceptions: take exceptions,
+        tail: tail,
+        end: at,
+    ))
+}
+
+// The `n` values of column `p` of block `b`.
+fn column_values(b: Bytes, p: Packed, n: u64) -> Result[List[u64], store.Error] {
+    let mut values: List[u64] = list.with_capacity(n)
+    let mut next = 0u64
+    for i in 0u64 .. n {
+        let mut offset = get_bits(b, p.bits, i * p.width, p.width)
+        if next < list.len(p.exceptions) && p.exceptions[next].0 == i {
+            offset = offset | (p.exceptions[next].1 << p.width)
+            next += 1
+        }
+        let Some(value) = int.checked_add(p.least, offset) else {
+            return Error(MigrationFault)
+        }
+        list.push(mut values, value)
+    }
+    Ok(take values)
 }
 
 // Appends `block`'s postings to `r`, refusing a block that does not decode
 // exactly.
 fn decode_block(block: PostingBlock, mut r: Run) -> Result[(), store.Error] {
-    let b = view block.packed
+    let b = view block.pfor
     let mut at = 0u64
     let units = take_varint(b, mut at)?
     let n = take_varint(b, mut at)?
@@ -528,29 +801,17 @@ fn decode_block(block: PostingBlock, mut r: Run) -> Result[(), store.Error] {
         return Error(MigrationFault)
     }
     for column in 0u64 .. 3 {
-        if at >= list.len(b) {
-            return Error(MigrationFault)
-        }
-        let width: u64 = int.widen(b[at])
-        at += 1
-        let base = take_varint(b, mut at)?
-        let span = (n * width + 7) / 8
-        if width > 64 || list.len(b) - at < span {
-            return Error(MigrationFault)
-        }
-        for i in 0u64 .. n {
-            let Some(value) = int.checked_add(base, get_bits(b, at, i * width, width)) else {
-                return Error(MigrationFault)
-            }
-            if column == 0 {
-                list.push(mut r.passages, value)
-            } else if column == 1 {
+        let p = take_column(b, n, mut at)?
+        let values = column_values(b, p, n)?
+        if column == 0 {
+            list.append(mut r.passages, values)
+        } else if column == 1 {
+            for value in values {
                 list.push(mut r.tfs, int.wrapping_add(value, 1u64))
-            } else {
-                list.push(mut r.lengths, value)
             }
+        } else {
+            list.append(mut r.lengths, values)
         }
-        at += span
     }
     if at != list.len(b) {
         return Error(MigrationFault)
@@ -703,6 +964,7 @@ type Derived[K, V]: shareable + send {
     fences: store.Table[(u32, String), List[Fence]],
     blocks: store.Table[(u32, String, Bytes, u64), PostingBlock],
     mentions: store.Table[(u32, Bytes), Mention],
+    filters: store.Table[(u32, Bytes), KeyFilter],
     primary: std.codec.Key[K],
     terms: StaticFn[fn(K, V) -> Result[Terms, Capacity]]
 }
@@ -977,11 +1239,15 @@ pub fn declare[K, V](
     let mention_key: std.codec.Key[(u32, Bytes)] = std.codec.key_of()
     let mention_value: std.codec.Codec[Mention] = std.codec.of()
     let mentions = sub_table(mut d, name, ".mentions", take mention_key, take mention_value)?
+    let filter_key: std.codec.Key[(u32, Bytes)] = std.codec.key_of()
+    let filter_value: std.codec.Codec[KeyFilter] = std.codec.of()
+    let filters = sub_table(mut d, name, ".filters", take filter_key, take filter_value)?
     let derived = Derived(
         meta: take meta,
         fences: take fences,
         blocks: take blocks,
         mentions: take mentions,
+        filters: take filters,
         primary: store.key_codec(docs),
         terms: terms,
     )
@@ -1039,7 +1305,8 @@ pub fn set_residency[K, V](
     let (_, fences) = store.table_identity(s.derived.fences)
     let (_, blocks) = store.table_identity(s.derived.blocks)
     let (_, mentions) = store.table_identity(s.derived.mentions)
-    for id in [stats, meta, fences, blocks, mentions] {
+    let (_, filters) = store.table_identity(s.derived.filters)
+    for id in [stats, meta, fences, blocks, mentions, filters] {
         store.set_residency(mut db, id, r)?
     }
     Ok(())
@@ -1253,9 +1520,9 @@ fn put_block[K, V](
     Ok(Fence(last: take last, passage: passage, blocks: 1, frontier: run_frontier(run, s, e)))
 }
 
-// A packed block read as far as its columns' headers: the units' and
+// A packed block read through its columns' headers: the units' and
 // postings' counts, where the unit entries start and end, the last unit's key
-// and posting count, and each column's (width, least, first byte).
+// and posting count, and each column.
 type Layout {
     units: u64,
     postings: u64,
@@ -1263,11 +1530,11 @@ type Layout {
     entries_end: u64,
     last: Bytes,
     last_count: u64,
-    columns: List[(u64, u64, u64)]
+    columns: List[Packed]
 }
 
-// `b`'s layout, refusing a block `decode_block` refuses for its counts, keys
-// or extent.
+// `b`'s layout, refusing a block `decode_block` refuses for its counts, keys,
+// columns or extent.
 fn layout(b: Bytes) -> Result[Layout, store.Error] {
     let mut at = 0u64
     let units = take_varint(b, mut at)?
@@ -1307,19 +1574,9 @@ fn layout(b: Bytes) -> Result[Layout, store.Error] {
         return Error(MigrationFault)
     }
     let entries_end = at
-    let mut columns: List[(u64, u64, u64)] = list.with_capacity(3)
+    let mut columns: List[Packed] = list.with_capacity(3)
     for _ in 0u64 .. 3 {
-        if at >= list.len(b) {
-            return Error(MigrationFault)
-        }
-        let width: u64 = int.widen(b[at])
-        at += 1
-        let base = take_varint(b, mut at)?
-        if width > 64 || list.len(b) - at < (n * width + 7) / 8 {
-            return Error(MigrationFault)
-        }
-        list.push(mut columns, (width, base, at))
-        at += (n * width + 7) / 8
+        list.push(mut columns, take_column(b, n, mut at)?)
     }
     if at != list.len(b) {
         return Error(MigrationFault)
@@ -1337,20 +1594,14 @@ fn layout(b: Bytes) -> Result[Layout, store.Error] {
 
 // The passage of the last posting of the block `l` lays out.
 fn last_passage(b: Bytes, l: Layout) -> Result[u64, store.Error] {
-    let (width, base, start) = l.columns[0]
+    let values = column_values(b, l.columns[0], l.postings)?
     let first = l.postings - l.last_count
-    let Some(opening) = int.checked_add(base, get_bits(b, start, first * width, width)) else {
-        return Error(MigrationFault)
-    }
-    let mut passage = opening
+    let mut passage = values[first]
     for i in first + 1 .. l.postings {
-        let Some(gap) = int.checked_add(base, get_bits(b, start, i * width, width)) else {
-            return Error(MigrationFault)
-        }
         let Some(after) = int.checked_add(passage, 1u64) else {
             return Error(MigrationFault)
         }
-        let Some(next) = int.checked_add(after, gap) else {
+        let Some(next) = int.checked_add(after, values[i]) else {
             return Error(MigrationFault)
         }
         passage = next
@@ -1392,32 +1643,43 @@ fn appended(entries: List[(u64, u64, u64)]) -> Appended {
 
 // Units spliced onto a stored block `l` lays out: the counts the block
 // grows to, the new units' key entries as `encode_block` writes them, the
-// last unit's key, and each column's new values as `appended` gives them.
+// last unit's key, each column's new values as `appended` gives them, and
+// the bit widths of every column's offsets, stored and new.
 type Grown {
     units: u64,
     postings: u64,
     entries: Bytes,
     last: Bytes,
-    columns: List[List[u64]]
+    columns: List[List[u64]],
+    widths: List[List[u64]]
 }
 
-fn grown(l: Layout) -> Grown {
+fn grown(b: Bytes, l: Layout) -> Result[Grown, store.Error] {
     let mut columns: List[List[u64]] = list.with_capacity(3)
-    for _ in 0u64 .. 3 {
+    let mut widths: List[List[u64]] = list.with_capacity(3)
+    for column in 0u64 .. 3 {
         list.push(mut columns, list.new())
+        let p = view l.columns[column]
+        let mut counted = no_widths()
+        for value in column_values(b, p, l.postings)? {
+            counted[bit_width(value - p.least)] += 1
+        }
+        list.push(mut widths, take counted)
     }
-    Grown(
+    Ok(Grown(
         units: l.units,
         postings: l.postings,
         entries: list.new(),
         last: clone(l.last),
         columns: take columns,
-    )
+        widths: take widths,
+    ))
 }
 
-// Splices unit `raw`'s postings onto `g` when no column's width or least
-// changes and the block still fits, exactly as `encode_block` packs the
-// whole run; false, leaving `g` as it was, otherwise.
+// Splices unit `raw`'s postings onto `g` when no column's least or chosen
+// width changes and the block still fits, exactly as `encode_block` packs
+// the whole run; false, leaving `g` as it was, otherwise. A new offset wider
+// than its column's width becomes an exception after the stored ones.
 fn grow_unit(mut g: Grown, l: Layout, raw: Bytes, a: Appended) -> bool {
     let k = list.len(a.pairs)
     let units = g.units + 1
@@ -1435,15 +1697,22 @@ fn grow_unit(mut g: Grown, l: Layout, raw: Bytes, a: Appended) -> bool {
         + varint_size(suffix)
         + suffix
         + varint_size(k)
+    let mut counted: List[List[u64]] = list.with_capacity(3)
     for column in 0u64 .. 3 {
-        let (width, least, _) = l.columns[column]
-        let room = low_mask(width)
+        let p = view l.columns[column]
+        let mut widths = clone(g.widths[column])
         for value in a.columns[column] {
-            if value < least || value - least > room {
+            if value < p.least {
                 return false
             }
+            widths[bit_width(value - p.least)] += 1
         }
-        size += 1 + varint_size(least) + (n * width + 7) / 8
+        let (width, cost) = column_choice(widths, n, p.least)
+        if width != p.width {
+            return false
+        }
+        size += cost
+        list.push(mut counted, take widths)
     }
     if size > PACKED_BYTES {
         return false
@@ -1455,6 +1724,7 @@ fn grow_unit(mut g: Grown, l: Layout, raw: Bytes, a: Appended) -> bool {
     for column in 0u64 .. 3 {
         list.append(mut g.columns[column], a.columns[column])
     }
+    g.widths = take counted
     g.units = units
     g.postings = n
     g.last = clone(raw)
@@ -1462,34 +1732,54 @@ fn grow_unit(mut g: Grown, l: Layout, raw: Bytes, a: Appended) -> bool {
 }
 
 // The block `b`, which `l` lays out, with the units `g` grew by appended.
-// Every stored posting keeps its bits, so the columns' bitstreams are copied
-// and extended rather than repacked.
+// Every stored posting keeps its bits and exceptions, so the columns'
+// bitstreams and exception tails are copied and extended rather than
+// repacked.
 fn splice(b: Bytes, l: Layout, g: Grown) -> Bytes {
     let mut out: Bytes = list.with_capacity(
-        list.len(b) + list.len(g.entries) + 3 * list.len(g.columns[0]) * 8 + 20,
+        list.len(b) + list.len(g.entries) + 3 * list.len(g.columns[0]) * 12 + 30,
     )
     put_varint(mut out, g.units)
     put_varint(mut out, g.postings)
     list.append(mut out, list.slice(b, l.entries, l.entries_end))
     list.append(mut out, g.entries)
     for column in 0u64 .. 3 {
-        let (width, least, start) = l.columns[column]
+        let p = view l.columns[column]
+        let width = p.width
+        let room = low_mask(width)
+        let mut added = 0u64
+        for value in g.columns[column] {
+            if value - p.least > room {
+                added += 1
+            }
+        }
         list.push(mut out, int.truncate(width))
-        put_varint(mut out, least)
+        put_varint(mut out, p.least)
+        put_varint(mut out, list.len(p.exceptions) + added)
         let bits = l.postings * width
         let whole = bits / 8
-        list.append(mut out, list.slice(b, start, start + whole))
+        list.append(mut out, list.slice(b, p.bits, p.bits + whole))
         let mut pending = bits % 8
         let mut acc = 0u64
         if pending > 0 {
-            let byte: u64 = int.widen(b[start + whole])
+            let byte: u64 = int.widen(b[p.bits + whole])
             acc = byte & low_mask(pending)
         }
         for value in g.columns[column] {
-            put_bits(mut out, mut acc, mut pending, value - least, width)
+            put_bits(mut out, mut acc, mut pending, (value - p.least) & room, width)
         }
         if pending > 0 {
             list.push(mut out, int.truncate(acc))
+        }
+        list.append(mut out, list.slice(b, p.tail, p.end))
+        if added > 0 {
+            let values = view g.columns[column]
+            for j in 0u64 .. list.len(values) {
+                let offset = values[j] - p.least
+                if offset > room {
+                    put_exception(mut out, l.postings + j, offset >> width)
+                }
+            }
         }
     }
     take out
@@ -1560,11 +1850,11 @@ fn append_units[K, V](
     let mut closed = false
     let mut full: Option[(Fence, Bytes)] = None
     if let Some(
-        TermMeta(closed: was_closed, frontier: take held, packed: take stored),
+        TermMeta(closed: was_closed, frontier: take held, pfor: take stored),
     ) = store.fetch(tx, env.meta, at)? {
         closed = was_closed
         let l = layout(stored)?
-        let mut open = grown(l)
+        let mut open = grown(stored, l)?
         let mut pairs = take held
         while next < n {
             let (r, t) = units[next]
@@ -1587,7 +1877,7 @@ fn append_units[K, V](
                 TermMeta(
                     closed: closed,
                     frontier: bounding(take pairs),
-                    packed: splice(stored, l, open),
+                    pfor: splice(stored, l, open),
                 ),
             )
         }
@@ -1597,7 +1887,7 @@ fn append_units[K, V](
             } else {
                 take stored
             }
-            decode_block(PostingBlock(packed: take packed), mut run)?
+            decode_block(PostingBlock(pfor: take packed), mut run)?
         } else {
             let (passage, packed) = if next > 0 {
                 let (r, t) = units[next - 1]
@@ -1647,7 +1937,7 @@ fn append_units[K, V](
                 mut tx,
                 env.blocks,
                 (g, string.from(term), clone(fence.last), fence.passage),
-                PostingBlock(packed: take packed),
+                PostingBlock(pfor: take packed),
             )?
             list.push(mut fences, take fence)
         }
@@ -1665,12 +1955,12 @@ fn append_units[K, V](
         0u64
     }
     let e = run_len(run)
-    let PostingBlock(packed: take packed) = encode_block(run, s, e)
+    let PostingBlock(pfor: take packed) = encode_block(run, s, e)
     store.put(
         mut tx,
         env.meta,
         at,
-        TermMeta(closed: closed, frontier: run_frontier(run, s, e), packed: take packed),
+        TermMeta(closed: closed, frontier: run_frontier(run, s, e), pfor: take packed),
     )
 }
 
@@ -1745,16 +2035,68 @@ fn fold_apply[K, V](
     mut page: store.FoldPage[K, V],
 ) -> Result[(), store.Error] {
     let mut rows: List[Folded] = list.new()
+    let mut keys: List[Bytes] = list.new()
     let mut written = 0u64
     let mut g = 0u32
     while let Some(delta) = store.next_change(mut page, written)? {
         g = delta.generation
+        list.push(mut keys, key_bytes(env.primary, delta.key))
         if let Some(take row) = fold_change(mut tx, env, delta)? {
             written += row_postings(row)
             list.push(mut rows, take row)
         }
     }
+    write_filter(mut tx, env, g, take keys)?
     write_rows(mut tx, env, g, rows)
+}
+
+// Writes the key filter of a page's `keys`, every key it mentions in
+// generation `g`. A page written again from the same least key covers every
+// mention of `g` from it through the greater of the two pages' last keys.
+fn write_filter[K, V](
+    mut tx: store.Tx,
+    env: Derived[K, V],
+    g: u32,
+    take keys: List[Bytes],
+) -> Result[(), store.Error] {
+    let n = list.len(keys)
+    if n == 0 {
+        return Ok(())
+    }
+    let mut first = 0u64
+    let mut last = 0u64
+    for i in 1u64 .. n {
+        if list.compare_bytes(keys[i], keys[first]) == Less {
+            first = i
+        }
+        if list.compare_bytes(keys[i], keys[last]) == Greater {
+            last = i
+        }
+    }
+    let low: Bytes = clone(keys[first])
+    let mut high: Bytes = clone(keys[last])
+    let mut covered = take keys
+    if let Some(KeyFilter(last: take held, ..)) = store.fetch(tx, env.filters, (g, clone(low)))? {
+        if list.compare_bytes(held, high) == Greater {
+            high = take held
+        }
+        covered = list.new()
+        let mut cursor = store.range(
+            tx,
+            env.mentions,
+            Included((g, clone(low))),
+            Included((g, clone(high))),
+        )?
+        while let Some(((_, take raw), _)) = store.next_in(tx, mut cursor)? {
+            list.push(mut covered, take raw)
+        }
+    }
+    store.put(
+        mut tx,
+        env.filters,
+        (g, take low),
+        KeyFilter(last: take high, bits: filter_of(covered)),
+    )
 }
 
 // A mask is kept only when older generations remain below the run. A key the
@@ -1772,6 +2114,7 @@ fn fold_merge[K, V](
         None => Unbounded,
     }
     let present: Log[Folded] = log.new()
+    let written: Log[Bytes] = log.new()
     let resume = store.merge_generations(
         mut tx,
         env.mentions,
@@ -1790,6 +2133,7 @@ fn fold_merge[K, V](
             if mask && !merge.masks {
                 return Ok(0)
             }
+            log.append(written, clone(key))
             if let Some(_) = store.fetch(out, env.mentions, (merge.into, clone(key)))? {
                 return Ok(0)
             }
@@ -1808,6 +2152,7 @@ fn fold_merge[K, V](
             }
         },
     )?
+    write_filter(mut tx, env, merge.into, log.finish(take written))?
     write_rows(mut tx, env, merge.into, log.finish(take present))?
     Ok(resume)
 }
@@ -1861,6 +2206,9 @@ fn fold_drop[K, V](
         return Ok(true)
     }
     if drop_rows(mut tx, env.meta, (g, string.from("")), (next, string.from("")), limits.rows)? {
+        return Ok(true)
+    }
+    if drop_rows(mut tx, env.filters, (g, list.new()), (next, list.new()), limits.rows)? {
         return Ok(true)
     }
     drop_rows(mut tx, env.mentions, (g, list.new()), (next, list.new()), limits.rows)
@@ -2407,7 +2755,10 @@ pub fn query_groups[K, V](
 // The index rows one query read, by the table `set_residency` makes Tiered:
 // statistics totals, TermMeta fetches (one per term per generation), fences
 // fetches (one per term per generation whose blocks closed), the closed
-// posting blocks of the fences it scored, and mention fetches. The query
+// posting blocks of the fences it scored, the key filters of the newer
+// generations it masked against, and mention fetches; with them, how many
+// (candidate, newer generation) pairs it asked about and how many mentions
+// it fetched that the generation lacked, the filters' false positives. The query
 // counts each where it asks for the row, so a fault budget can be set from
 // it rather than from the faults.
 type Trace {
@@ -2415,11 +2766,43 @@ type Trace {
     metas: u64,
     fences: u64,
     blocks: u64,
-    mentions: u64
+    filters: u64,
+    mentions: u64,
+    probes: u64,
+    misses: u64
 }
 
 fn no_trace() -> Trace {
-    Trace(stats: 0, metas: 0, fences: 0, blocks: 0, mentions: 0)
+    Trace(stats: 0, metas: 0, fences: 0, blocks: 0, filters: 0, mentions: 0, probes: 0, misses: 0)
+}
+
+// Generation `g`'s key filters, read in one range.
+fn generation_filters[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
+    g: u32,
+    mut trace: Trace,
+) -> Result[Filters, store.Error] {
+    let mut f = Filters(firsts: list.new(), reach: list.new(), filters: list.new())
+    let mut cursor = store.range(
+        tx,
+        s.derived.filters,
+        Included((g, list.new())),
+        Excluded((g + 1, list.new())),
+    )?
+    while let Some(((_, take first), take filter)) = store.next_in(tx, mut cursor)? {
+        trace.filters += 1
+        let n = list.len(f.reach)
+        let reach = if n > 0 && list.compare_bytes(f.reach[n - 1], filter.last) == Greater {
+            clone(f.reach[n - 1])
+        } else {
+            clone(filter.last)
+        }
+        list.push(mut f.firsts, take first)
+        list.push(mut f.reach, take reach)
+        list.push(mut f.filters, take filter)
+    }
+    Ok(take f)
 }
 
 // The corpus's passage count and mean passage length, None while it holds
@@ -2657,6 +3040,10 @@ fn query_ranked[K, V](
         list.push(mut metas, take found)
     }
     std.list.sort(mut order, by_ceiling)
+    let mut probes: List[Option[Filters]] = list.with_capacity(list.len(generations))
+    for _ in 0u64 .. list.len(generations) {
+        list.push(mut probes, None)
+    }
     for (ceiling, at) in order {
         if list.len(best) == k && float.lt(ceiling, best[0].hit.score) {
             break
@@ -2675,6 +3062,7 @@ fn query_ranked[K, V](
             filter,
             ordinal,
             qualify,
+            mut probes,
             mut trace,
         )?
     }
