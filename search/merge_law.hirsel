@@ -701,3 +701,8 @@ pub fn check_integrity[K, V](tx: store.Tx, s: Text[K, V]) -> Result[(), store.Er
     }
     Ok(())
 }
+
+// The terms and prefix `t` gives a prefix query's `text`.
+pub fn prefix_form(t: Tokenizer, text: String) -> (List[String], Option[String]) {
+    prefix_terms(t, text)
+}

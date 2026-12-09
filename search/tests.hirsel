@@ -2220,6 +2220,45 @@ fn term_bound_drops_long_terms(clock: Clock, random: Random) -> Result[(), ()] w
     if list.len(tokens) != 2 || tokens[0] != "abcd" || tokens[1] != "j\u{30c}" {
         fail("term bound: the 4-byte analyzer kept the wrong tokens")
     }
+    // Expected terms from the Snowball Python stemmer: `résumés` stems to
+    // `résumé`, folds then stems to `resum`, and stems then folds to `resume`.
+    let fold_stem = search.filtered(
+        search.filtered(search.tokenizer(list.new()), AsciiFold),
+        Porter2,
+    )
+    let stem_fold = search.filtered(
+        search.filtered(search.tokenizer(list.new()), Porter2),
+        AsciiFold,
+    )
+    let stem_only = search.filtered(search.tokenizer(list.new()), Porter2)
+    for (
+        analyzer,
+        first,
+        second,
+    ) in [
+        (clone(fold_stem), "resum", "naiv"),
+        (clone(stem_fold), "resume", "naiv"),
+        (clone(stem_only), "résumé", "naïv"),
+    ] {
+        let terms = search.tokenize(analyzer, "Résumés naïvely")
+        if list.len(terms) != 2 || terms[0] != first || terms[1] != second {
+            fail("term bound: a filtered analyzer gave the wrong terms")
+        }
+    }
+    // The bound applies to the filtered term: 5-byte `resum` stays, while
+    // 8-byte `résumé` is dropped.
+    let capped = search.tokenize(search.max_term_bytes(clone(fold_stem), 5), "Résumés")
+    if list.len(capped) != 1 || capped[0] != "resum" {
+        fail("term bound: the bound missed the folded stem")
+    }
+    if list.len(search.tokenize(search.max_term_bytes(clone(stem_only), 5), "Résumés")) != 0 {
+        fail("term bound: the bound kept an 8-byte stem")
+    }
+    // A prefix folds but never stems.
+    let (prior, prefix) = search.prefix_form(fold_stem, "Résumés RÉSU")
+    if list.len(prior) != 1 || prior[0] != "resum" || prefix != Some(string.from("resu")) {
+        fail("term bound: the prefix form missed the folding")
+    }
     // Stop entries unsorted, repeated and multi-word, folded like text.
     let mut stop: List[String] = list.new()
     for entry in ["the", "Zeta y", "THE", "Beta", "y"] {
