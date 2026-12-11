@@ -64,8 +64,7 @@ fn open_docs(
         store.writer_opening(Memory, 1074790400u64, store.default_settings()),
     ))
     let mut d = result.unwrap(store.declare(db, Migrate))
-    let doc_codec: std.codec.Codec[Doc] = std.codec.of()
-    let mut decl = result.unwrap(store.declare_table(mut d, "docs", std.codec.key_u64(), doc_codec))
+    let mut decl: store.TableDecl[u64, Doc] = result.unwrap(store.declare_table(mut d, "docs"))
     let text = result
         .unwrap(search.declare(
         mut d,
@@ -177,8 +176,7 @@ fn expect_found(take found: Found, count: u64, what: String) -> List[search.Hit[
 fn disk_search_schema(
     mut d: store.Declare,
 ) -> Result[(Docs, search.Text[u64, Doc], store.ProjectionDecl), store.Error] {
-    let codec: std.codec.Codec[Doc] = std.codec.of()
-    let mut decl = store.declare_table(mut d, "docs", std.codec.key_u64(), codec)?
+    let mut decl: store.TableDecl[u64, Doc] = store.declare_table(mut d, "docs")?
     let text = search.declare(
         mut d,
         mut decl,
@@ -1944,8 +1942,7 @@ fn open_analyzed(
         store.writer_opening(Memory, 1074790400u64, store.default_settings()),
     ))
     let mut d = result.unwrap(store.declare(db, Migrate))
-    let row_codec: std.codec.Codec[Analyzed] = std.codec.of()
-    let mut decl = result.unwrap(store.declare_table(mut d, "docs", std.codec.key_u64(), row_codec))
+    let mut decl: store.TableDecl[u64, Analyzed] = result.unwrap(store.declare_table(mut d, "docs"))
     let text = result
         .unwrap(search.declare(
         mut d,
@@ -2314,8 +2311,7 @@ fn term_bound_drops_long_terms(clock: Clock, random: Random) -> Result[(), ()] w
         store.writer_opening(Memory, 1074790400u64, store.default_settings()),
     ))
     let mut d = result.unwrap(store.declare(db, Migrate))
-    let doc_codec: std.codec.Codec[Doc] = std.codec.of()
-    let mut decl = result.unwrap(store.declare_table(mut d, "docs", std.codec.key_u64(), doc_codec))
+    let mut decl: store.TableDecl[u64, Doc] = result.unwrap(store.declare_table(mut d, "docs"))
     let text = result
         .unwrap(search.declare(mut d, mut decl, "body", bounded(), code.describe(bounded_terms)))
     let docs = result.unwrap(store.finish(mut d, take decl))
@@ -2956,9 +2952,10 @@ fn bm25f_field_boosts_rank_as_hand_counted_analyses(
         store.writer_opening(Memory, 1074790400u64, store.default_settings()),
     ))
     let mut d = result.unwrap(store.declare(db, Migrate))
-    let row_codec: std.codec.Codec[Article] = std.codec.of()
-    let mut decl = result
-        .unwrap(store.declare_table(mut d, "articles", std.codec.key_u64(), row_codec))
+    let mut decl: store.TableDecl[
+        u64,
+        Article,
+    ] = result.unwrap(store.declare_table(mut d, "articles"))
     let text = result
         .unwrap(search.declare(
         mut d,
@@ -3268,9 +3265,7 @@ fn open_notes(clock: Clock, random: Random) -> (store.Db, Notes, search.Text[Str
         store.writer_opening(Memory, 1074790400u64, store.default_settings()),
     ))
     let mut d = result.unwrap(store.declare(db, Migrate))
-    let doc_codec: std.codec.Codec[Doc] = std.codec.of()
-    let mut decl = result
-        .unwrap(store.declare_table(mut d, "notes", std.codec.key_string(), doc_codec))
+    let mut decl: store.TableDecl[String, Doc] = result.unwrap(store.declare_table(mut d, "notes"))
     let text = result
         .unwrap(search.declare(
         mut d,

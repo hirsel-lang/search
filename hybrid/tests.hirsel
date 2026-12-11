@@ -400,8 +400,7 @@ fn dual_leg_query_fuses_oversampled_legs(clock: Clock, random: Random) -> Result
         store.writer_opening(Memory, 1074790400u64, store.default_settings()),
     ))
     let mut d = result.unwrap(store.declare(db, Migrate))
-    let docs: std.codec.Codec[Doc] = std.codec.of()
-    let mut decl = result.unwrap(store.declare_table(mut d, "docs", std.codec.key_u64(), docs))
+    let mut decl: store.TableDecl[u64, Doc] = result.unwrap(store.declare_table(mut d, "docs"))
     let text = result
         .unwrap(search.declare(
         mut d,

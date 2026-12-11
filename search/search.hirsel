@@ -1359,14 +1359,12 @@ fn suffixed(name: String, suffix: String) -> String {
     take full
 }
 
-fn sub_table[J, W](
+fn sub_table[J: key, W: codec](
     mut d: store.Declare,
     name: String,
     suffix: String,
-    take key: std.codec.Key[J],
-    take value: std.codec.Codec[W],
 ) -> Result[store.Table[J, W], store.Error] {
-    let decl = store.declare_table(mut d, suffixed(name, suffix), take key, take value)?
+    let decl: store.TableDecl[J, W] = store.declare_table(mut d, suffixed(name, suffix))?
     store.finish(mut d, take decl)
 }
 
@@ -1388,24 +1386,15 @@ pub fn declare[K, V](
     let docs = store.declared_table(t)?
     let stats = store.aggregate(mut d, mut t, suffixed(name, ".stats"), terms, group_key())?
     let projection = store.projection(mut d, name)?
-    let meta_key: std.codec.Key[(u32, String)] = std.codec.key_of()
-    let meta_value: std.codec.Codec[TermMeta] = std.codec.of()
-    let meta = sub_table(mut d, name, ".terms", take meta_key, take meta_value)?
-    let fences_key: std.codec.Key[(u32, String)] = std.codec.key_of()
-    let fences_value: std.codec.Codec[List[Fence]] = std.codec.of()
-    let fences = sub_table(mut d, name, ".fences", take fences_key, take fences_value)?
-    let block_key: std.codec.Key[(u32, String, Bytes, u64)] = std.codec.key_of()
-    let block_value: std.codec.Codec[PostingBlock] = std.codec.of()
-    let blocks = sub_table(mut d, name, ".blocks", take block_key, take block_value)?
-    let mention_key: std.codec.Key[(u32, Bytes)] = std.codec.key_of()
-    let mention_value: std.codec.Codec[Mention] = std.codec.of()
-    let mentions = sub_table(mut d, name, ".mentions", take mention_key, take mention_value)?
-    let filter_key: std.codec.Key[(u32, Bytes)] = std.codec.key_of()
-    let filter_value: std.codec.Codec[KeyFilter] = std.codec.of()
-    let filters = sub_table(mut d, name, ".filters", take filter_key, take filter_value)?
-    let positions_key: std.codec.Key[(u32, Bytes)] = std.codec.key_of()
-    let positions_value: std.codec.Codec[Positions] = std.codec.of()
-    let positions = sub_table(mut d, name, ".positions", take positions_key, take positions_value)?
+    let meta: store.Table[(u32, String), TermMeta] = sub_table(mut d, name, ".terms")?
+    let fences: store.Table[(u32, String), List[Fence]] = sub_table(mut d, name, ".fences")?
+    let blocks: store.Table[
+        (u32, String, Bytes, u64),
+        PostingBlock,
+    ] = sub_table(mut d, name, ".blocks")?
+    let mentions: store.Table[(u32, Bytes), Mention] = sub_table(mut d, name, ".mentions")?
+    let filters: store.Table[(u32, Bytes), KeyFilter] = sub_table(mut d, name, ".filters")?
+    let positions: store.Table[(u32, Bytes), Positions] = sub_table(mut d, name, ".positions")?
     let derived = Derived(
         meta: take meta,
         fences: take fences,
