@@ -1,3 +1,5 @@
+//! Full-text BM25 and BM25F search, block-max WAND scoring, fuzzy/prefix matching, and snippets over Store tables.
+
 // Search form B's block-max reading of one generation (STORE-SPEC §1.2
 // "Search form B"): per-term cursors over the fences of packed blocks,
 // block-max windows and the MaxScore split. The query in search.hirsel runs

@@ -1,3 +1,5 @@
+//! Dual-leg BM25 and vector retrieval with weighted reciprocal rank fusion and calibrated score fusion.
+
 // Hybrid retrieval (OPTIMAL-STORE-ENDSTATE §III.3, Store 3.4): reciprocal
 // rank fusion of ranked result lists, and `query`, which runs an oversampled
 // hirsel.ai/search@1 BM25 leg and hirsel.ai/vector@1 nearest-neighbor leg

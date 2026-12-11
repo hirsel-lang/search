@@ -1684,7 +1684,7 @@ fn diff_history(
                 based = true
             }
             if based && !tiered {
-                result.unwrap(search.set_residency(mut twin.db, twin.text, Tiered))
+                result.unwrap(search.set_residency(mut twin.db, twin.text, Tiered(compress: true)))
                 tiered = true
             } else if tiered && round % 5 == 0 {
                 let reopened = reopen_twin(tasks, clock, random, take twin)
