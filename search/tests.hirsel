@@ -3448,7 +3448,7 @@ fn inline_split_crossings(clock: Clock, random: Random) -> Result[(), ()] waits 
     let mut steps: List[(u64, Option[String])] = list.new()
     for i in 0u64 .. 300 {
         let mut body = string.from("red shrink\nsolo")
-        string.push_u64(mut body, i)
+        string.push(mut body, "\(i)")
         if i % 3 == 0 {
             string.push(mut body, " red")
         }
@@ -3487,7 +3487,7 @@ fn inline_split_crossings(clock: Clock, random: Random) -> Result[(), ()] waits 
     }
     for i in 0u64 .. 300 {
         let mut solo = string.from("solo")
-        string.push_u64(mut solo, i)
+        string.push(mut solo, "\(i)")
         if note_rows(mut db, text, first[0], solo) != (0u64, 0u64) {
             fail("search crossings: a term of one row owns more than its TermMeta row")
         }
@@ -3499,7 +3499,7 @@ fn inline_split_crossings(clock: Clock, random: Random) -> Result[(), ()] waits 
     }
     for i in 300u64 .. 700 {
         let mut body = string.from("red\nsolo")
-        string.push_u64(mut body, i)
+        string.push(mut body, "\(i)")
         list.push(mut more, (i, Some(clone(body))))
         model[i] = Some(take body)
     }

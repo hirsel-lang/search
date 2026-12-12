@@ -13,8 +13,8 @@ permissions:
 
 jobs:
   toolchain:
-    # The released v0.4.4-pre does not have Store's Cadence.generations.
-    uses: hirsel-lang/registry/.github/workflows/toolchain.yml@c6d04911ed7c6ddfcfea62773e2fc851a268a75f
+    # Keep the same Hirsel revision in qualification and publication.
+    uses: hirsel-lang/registry/.github/workflows/toolchain.yml@d0e0cc7b20d4b644948b943859c7918242b75888
     permissions:
       contents: read
 
