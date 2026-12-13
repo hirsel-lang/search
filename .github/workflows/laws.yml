@@ -9,12 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  toolchain:
-    # Keep the same Store revision in qualification and publication.
-    uses: hirsel-lang/registry/.github/workflows/toolchain.yml@d0e0cc7b20d4b644948b943859c7918242b75888
-
   laws:
-    needs: toolchain
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -23,15 +18,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: hirsel-toolchain
-          path: ${{ runner.temp }}
-      - name: Install the pinned toolchain
-        run: |
-          mkdir "$RUNNER_TEMP/hirsel"
-          tar --zstd -xf "$RUNNER_TEMP/hirsel.tar.zst" -C "$RUNNER_TEMP/hirsel"
-          printf '%s\n' "$RUNNER_TEMP/hirsel" >> "$GITHUB_PATH"
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@bc18c7becac5a04de9eb28b0ba5f44f36de7d43b
       - name: Add each package with the pinned toolchain
         run: |
           source="github:$GITHUB_REPOSITORY"
@@ -47,9 +34,9 @@ jobs:
         run: |
           hirsel fmt --check hybrid hirsel.hcfg hybrid/hirsel.hcfg
           hirsel check hybrid --frozen
-          hirsel audit hybrid --frozen
+          hirsel audit hybrid --locked
           hirsel test hybrid --locked --backend cranelift,llvm --rerun --test-timeout 300 -j 2
           hirsel fmt --check search search/hirsel.hcfg
           hirsel check search --frozen
-          hirsel audit search --frozen
+          hirsel audit search --locked
           hirsel test search --locked --backend cranelift,llvm --rerun --test-timeout 300 -j 2
