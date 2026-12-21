@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   laws:
-    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@854e8e4ad0c50c3637567632d96903003c388132
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@3d9dd860cdac4ad7d748825dd87149e8f73dd470
     with:
       paths: |
         search
@@ -23,7 +23,6 @@ jobs:
       tests: |
         search --grant Clock --grant Random --grant Tasks --grant Fs
         hybrid --grant Clock --grant Random
-      package-store: vendor
       required: |
         hirsel.ai/search@1/tests/porter2_matches_snowball_vocabulary
         hirsel.ai/search@1/tests/bm25f_field_boosts_rank_as_hand_counted_analyses

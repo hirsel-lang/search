@@ -17,7 +17,7 @@ pkg_v1.Lock(
             kind: Published(
                 version: "1.1.0",
                 root: "sha256:b6d1d3d7d874d5b52da18e06d1849a47140833cc071ba9ae295b9b292e9f1eb5",
-                source: Store,
+                source: Git(url: "https://github.com/hirsel-lang/bitpack", rev: "64b92d2d379bc5725902aa9b4e1a2fae79cd2922"),
             ),
             edges: ["std@1"],
         )),
@@ -47,7 +47,7 @@ pkg_v1.Lock(
             kind: Published(
                 version: "1.0.2",
                 root: "sha256:1a25dd66c5f97048200debed2b57e94d79a58e7de90b13c519a9e695239a1b9c",
-                source: Store,
+                source: Git(url: "https://github.com/hirsel-lang/vector", rev: "a440679ef5db3a817ca83838cf2652cd99a2c057"),
             ),
             edges: ["std@1", "store@1"],
         )),

@@ -21,7 +21,7 @@ pkg_v1.Package(
                 package: "hirsel.ai/bitpack",
                 major: 1,
                 root: "sha256:b6d1d3d7d874d5b52da18e06d1849a47140833cc071ba9ae295b9b292e9f1eb5",
-                locator: Store,
+                locator: Git(url: "https://github.com/hirsel-lang/bitpack", rev: "64b92d2d379bc5725902aa9b4e1a2fae79cd2922", dir: None),
                 authority: [],
             ),
         ),
