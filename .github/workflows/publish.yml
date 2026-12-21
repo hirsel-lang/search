@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@bc18c7becac5a04de9eb28b0ba5f44f36de7d43b
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@27f46e447df4de5ff3bb2d15158bbc16a187ea60
       - name: Run the package tests
         run: |
           hirsel test hybrid --locked --rerun --test-timeout 300 -j 2
