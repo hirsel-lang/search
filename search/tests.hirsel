@@ -1036,8 +1036,8 @@ fn draw_postings(mut state: u64) -> u64 {
 
 // Tends the store up to `rounds` quanta with pages of 1 to 300 rows and a
 // drawn postings limit, so passes and merges stop between pages, and replays
-// the written pages after a quarter of the quanta, while a pass or merge is
-// open; true when its debt reached idle. The disk twin takes the same
+// the written pages after one in `replay_odds` quanta, while a pass or merge
+// is open; true when its debt reached idle. The disk twin takes the same
 // replays and quanta.
 fn step_body(
     mut db: store.Db,
@@ -1045,10 +1045,11 @@ fn step_body(
     mut twin: Twin,
     mut state: u64,
     rounds: u64,
+    replay_odds: u64,
     mut tally: Diff,
 ) -> bool waits {
     for _ in 0u64 .. rounds {
-        if draw(mut state) % 4 == 0 {
+        if draw(mut state) % replay_odds == 0 {
             let limit = 1 + draw(mut state) % 300
             let postings = draw_postings(mut state)
             replay(mut db, text, limit, postings, mut tally)
@@ -1519,9 +1520,11 @@ fn deepen(
     let twin_steps: List[Step] = clone(steps)
     let _ = diff_run(mut db, docs, text, take steps, string.from("red"), 0, 0)
     let _ = diff_run(mut twin.db, twin.docs, twin.text, take twin_steps, string.from("red"), 0, 0)
+    // A replay re-runs the open pass's pages, so over this term it costs as
+    // much as the pass; the rounds before already replay multi-block pages.
     let mut idle = false
     for _ in 0u64 .. 40 {
-        if step_body(mut db, text, mut twin, mut state, 1000, mut tally) {
+        if step_body(mut db, text, mut twin, mut state, 1000, 32, mut tally) {
             idle = true
             break
         }
@@ -1674,7 +1677,7 @@ fn diff_history(
             } else {
                 1 + draw(mut state) % 4
             }
-            if step_body(mut db, text, mut twin, mut state, pages, mut tally) {
+            if step_body(mut db, text, mut twin, mut state, pages, 4, mut tally) {
                 check_index(mut db, text)
                 tally.idle += 1
             }
