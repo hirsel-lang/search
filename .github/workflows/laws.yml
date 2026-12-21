@@ -4,39 +4,27 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: laws-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   laws:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    env:
-      HIRSEL_JOBS: 2
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@bc18c7becac5a04de9eb28b0ba5f44f36de7d43b
-      - name: Add each package with the pinned toolchain
-        run: |
-          source="github:$GITHUB_REPOSITORY"
-          scratch=$(mktemp -d "$RUNNER_TEMP/hirsel-consumer.XXXXXXXX")
-          cd "$scratch"
-          hirsel new consumer
-          cd consumer
-          hirsel add "$source/hybrid@$GITHUB_SHA" </dev/null
-          hirsel add "$source/search@$GITHUB_SHA" --allow Dir,Clock,Random </dev/null
-      - name: Fetch locked dependencies
-        run: hirsel fetch . --locked
-      - name: Check packages and run laws
-        run: |
-          hirsel fmt --check hybrid hirsel.hcfg hybrid/hirsel.hcfg
-          hirsel check hybrid --frozen
-          hirsel audit hybrid --locked
-          hirsel test hybrid --locked --backend cranelift,llvm --rerun --test-timeout 300 -j 2
-          hirsel fmt --check search search/hirsel.hcfg
-          hirsel check search --frozen
-          hirsel audit search --locked
-          hirsel test search --locked --backend cranelift,llvm --rerun --test-timeout 300 -j 2
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@11b0538f2a0a177f1e6dff9fa81c74cca3e28200
+    with:
+      paths: |
+        search
+        hybrid
+      tests: |
+        search --grant Clock --grant Random --grant Tasks --grant Fs
+        hybrid --grant Clock --grant Random
+      package-store: vendor
+      required: |
+        hirsel.ai/search@1/tests/porter2_matches_snowball_vocabulary
+        hirsel.ai/search@1/tests/bm25f_field_boosts_rank_as_hand_counted_analyses
+      floors: '{"search --grant Clock --grant Random --grant Tasks --grant Fs": 24, "hybrid --grant Clock --grant Random": 2}'

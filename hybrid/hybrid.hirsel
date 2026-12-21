@@ -305,18 +305,6 @@ fn admitted[K](filter: vector.Filter, ordinal: scoped fn(K) -> u64, key: K) -> b
     }
 }
 
-fn hex(raw: Bytes) -> String {
-    let digits = "0123456789abcdef"
-    let mut out = string.new()
-    for b in raw {
-        let at: u64 = int.widen(b >> 4)
-        string.push(mut out, string.slice(digits, at, at + 1))
-        let low: u64 = int.widen(b & 15u8)
-        string.push(mut out, string.slice(digits, low, low + 1))
-    }
-    take out
-}
-
 // A leg's score on [0, 1]: 0 for a row it did not return, 1 when all its
 // scores are equal.
 fn calibrated(present: bool, x: f64, low: f64, high: f64) -> f64 {
@@ -392,7 +380,7 @@ pub fn query[K, V](
             if admitted(filter, ordinal, row) {
                 let mut raw: Bytes = list.new()
                 std.codec.encode_key(key, mut raw, row)
-                Ok(Group(hex(raw)))
+                Ok(Group(std.hex.encode(raw)))
             } else {
                 Ok(Excluded)
             }
