@@ -175,12 +175,12 @@ pub fn replay_pages[K, V](
     for g in ids {
         let mut rows: List[(K, V)] = list.new()
         {
-            let low: store.Bound[K] = Unbounded
-            let high: store.Bound[K] = Unbounded
-            let mut cursor = store.range(tx, s.docs, low, high)?
-            while let Some((take key, take value)) = store.next_in(tx, mut cursor)? {
-                let raw = key_bytes(s.derived.primary, key)
-                if let Some(_) = store.fetch(tx, s.derived.mentions, (g, take raw))? {
+            let low: store.Bound[(u32, Bytes)] = Included((g, list.new()))
+            let high: store.Bound[(u32, Bytes)] = Excluded((g + 1, list.new()))
+            let mut cursor = store.range(tx, s.derived.mentions, low, high)?
+            while let Some(((_, take raw), _)) = store.next_in(tx, mut cursor)? {
+                let key = std.codec.decode_key(s.derived.primary, raw) ?=> Decode
+                if let Some(take value) = store.fetch(tx, s.docs, key)? {
                     list.push(mut rows, (take key, take value))
                 }
             }
