@@ -21,7 +21,11 @@ pkg_v1.Package(
                 package: "hirsel.ai/bitpack",
                 major: 1,
                 root: "sha256:b6d1d3d7d874d5b52da18e06d1849a47140833cc071ba9ae295b9b292e9f1eb5",
-                locator: Git(url: "https://github.com/hirsel-lang/bitpack", rev: "64b92d2d379bc5725902aa9b4e1a2fae79cd2922", dir: None),
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/bitpack",
+                    rev: "64b92d2d379bc5725902aa9b4e1a2fae79cd2922",
+                    dir: None,
+                ),
                 authority: [],
             ),
         ),
@@ -33,11 +37,13 @@ pkg_v1.Package(
             ("merge_law.hirsel", "search"),
             ("filter_law.hirsel", "search"),
             ("tests.hirsel", "tests"),
+            ("crash_laws.hirsel", "tests"),
             ("example.hirsel", "example"),
         ],
         root_limit: Some(67108864),
         grants: [Clock, Random, Tasks, Dir(".")],
         runs: [
+            ("hirsel.ai/search@1/tests/index_power_cut", TestRun(root_limit: Some(268435456))),
             (
                 "hirsel.ai/search@1/tests/block_max_differential",
                 TestRun(root_limit: Some(268435456)),

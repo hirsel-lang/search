@@ -501,6 +501,12 @@ Each query scores every row in the unprojected tail. Projector steps move those 
   positions row, if no phrase query verified a generation's candidate, or if
   under 1,000 (candidate, newer generation) pairs were masked or over 2% of
   them fetched a mention the generation lacks.
+- `index_power_cut` stops a simulated disk before each write or barrier of a
+  fold, merge and checkpoint in turn, cuts its power, and reopens the store.
+  Term, phrase and Boolean queries must then rank exactly the committed rows
+  as brute force does, before and after the build finishes, and
+  `check_integrity` must pass. A snapshot held across the merge keeps
+  finding the older rows.
 - `inline_split_crossings` folds 300 rows under 404-byte keys a page at a
   time, so `red` and `shrink` grow one open block, close blocks, and
   coarsen past the fences a fences page holds, and each `soloI`, a term of

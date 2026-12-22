@@ -1,0 +1,210 @@
+type CutDisk: send {
+    image: std.sim.fs.Fs,
+    port: core.Served[DirOp],
+    clock: Clock,
+    gates: Receiver[std.sim.fs.ServeGate],
+    tap: Sender[std.sim.world.Receipt],
+    ops: Latest[std.sim.fs.GateCounts],
+}
+
+fn serve_cut_disk(take job: CutDisk) -> std.sim.fs.Fs waits {
+    let CutDisk(
+        image: take saved,
+        port: take port,
+        clock,
+        gates: take gates,
+        tap: take tap,
+        ops: take ops,
+    ) = take job
+    let mut image = take saved
+    let mut plan = std.sim.world.plan(0)
+    std.sim.fs.serve_tapped_gated(
+        mut image,
+        mut plan,
+        clock,
+        take port,
+        take tap,
+        take gates,
+        take ops,
+    )
+    take image
+}
+
+const CUT_ROWS: u64 = 96
+
+fn cut_options() -> store.Opening {
+    store.writer_opening(Directory, 2147483648u64, store.default_settings())
+}
+
+fn put_durably(mut db: store.Db, docs: Docs, take steps: List[Step]) waits {
+    let ran = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        (store.copy_env(docs), take steps),
+        fn(mut tx, input) -> Result[(), store.Error] {
+            for step in input.1 {
+                match step {
+                    Put(key, body) => store.put(mut tx, input.0, key, doc(body, true))?,
+                    Delete(key) => {
+                        let _ = store.delete(mut tx, input.0, key)?
+                    },
+                }
+            }
+            Ok(())
+        },
+    ))
+    let Committed(take done) = take ran else {
+        fail("power cut: the rows did not commit")
+    }
+    result.unwrap(store.durable(mut db, done.ticket))
+}
+
+fn cut_answers(
+    db: store.Db,
+    text: search.Text[u64, Doc],
+    model: List[Option[String]],
+    what: String,
+) waits {
+    for q in ["red", "blue green", "+red -green", "\"red,blue\""] {
+        let found = diff_look(db, text, q, 1000, 0)
+        let Ok(hits) = take found else {
+            fail("\(what): the query \(q) failed")
+        }
+        if !exact(hits, model_ranking(model, q), 1000) {
+            fail("\(what): \(q) differs from the committed rows")
+        }
+    }
+}
+
+// Stops the disk before write or barrier number `stop` of a fold, merge and
+// checkpoint. Returns whether they got that far.
+fn cut_once(clock: Clock, random: Random, tasks: Tasks, stop: u64, seed: u64) -> bool waits {
+    let what = "power cut before write \(stop), plan \(seed)"
+    let (directory, port) = provide.dir(bytes 262144)
+    let (
+        gate,
+        gates,
+    ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(4)
+    let (
+        tap,
+        _taps,
+    ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(1)
+    let ops = latest
+        .new(arc.new(std.sim.fs.GateCounts(all: 0, writes: 0, barriers: 0, sync_dirs: 0)))
+    let disk = task.spawn(
+        tasks,
+        bytes 33554432,
+        CutDisk(
+            image: std.sim.fs.new(),
+            port: take port,
+            clock: clock,
+            gates: take gates,
+            tap: take tap,
+            ops: latest.handle(ops),
+        ),
+        serve_cut_disk,
+    )
+    let mut state = 0xc07u64
+    let mut model: List[Option[String]] = list.new()
+    let mut first: List[Step] = list.new()
+    for r in 0u64 .. CUT_ROWS {
+        let body = draw_body(mut state)
+        list.push(mut first, Put(r, clone(body)))
+        list.push(mut model, Some(take body))
+    }
+    let before = clone(model)
+    let mut second: List[Step] = list.new()
+    for r in 0u64 .. CUT_ROWS / 2 {
+        if r % 3 == 0 {
+            list.push(mut second, Delete(r))
+            model[r] = None
+        } else {
+            let body = draw_body(mut state)
+            list.push(mut second, Put(r, clone(body)))
+            model[r] = Some(take body)
+        }
+    }
+    let mut db = result.unwrap(store.open(tasks, directory, clock, random, cut_options()))
+    let (
+        docs,
+        take text,
+        take shape,
+    ) = result.unwrap(store.bind_declaration(mut db, Migrate, disk_search_schema))
+    put_durably(mut db, docs, take first)
+    project_idle(mut db)
+    let held = store.snapshot(db)
+    put_durably(mut db, docs, take second)
+    let (fire, _fired): (Sender[bool], Receiver[bool]) = channel.new(1)
+    result.unwrap(channel.send(gate, ArmStop(after: stop, scope: WriteOrBarrier, fired: take fire)))
+    let mut failed = false
+    loop {
+        match store.tend(mut db, store.Limits(rows: 32, byte_limit: 1048576, postings: 256)) {
+            Ok(debt) if store.idle(debt) => break,
+            Ok(_) => {},
+            Error(_) => {
+                failed = true
+                break
+            },
+        }
+    }
+    if !failed {
+        for q in ["red", "blue green"] {
+            let found = look_query(db, held, docs, text, q, 1000, search.defaults(), Anyone)
+            let Ok(hits) = take found else {
+                fail("\(what): a snapshot held across the merge refused \(q)")
+            }
+            if !exact(hits, model_ranking(before, q), 1000) {
+                fail("\(what): the merge changed what an older snapshot finds for \(q)")
+            }
+        }
+        failed = result.is_err(store.checkpoint(mut db))
+    }
+    drop(take held)
+    drop(take text)
+    drop(take shape)
+    let closed = store.close(take db)
+    failed = failed || result.is_err(closed)
+    drop(take directory)
+    drop(take gate)
+    let image = result.unwrap(std.sim.fs.power_cut(take disk, std.sim.world.plan(seed)))
+    let reached = option.is_some(std.sim.fs.stopped_at(image))
+    if failed && !reached {
+        fail("\(what): the build failed on a working disk")
+    }
+    let (after, server) = std.sim.fs.mount(tasks, clock, take image, 262144, bytes 33554432)
+    let mut reopened = result.unwrap(store.open(tasks, after, clock, random, cut_options()))
+    let (
+        _,
+        take text_after,
+        take shape_after,
+    ) = result.unwrap(store.bind_declaration(mut reopened, Open, disk_search_schema))
+    cut_answers(reopened, text_after, model, "\(what), reopened")
+    project_idle(mut reopened)
+    check_index(mut reopened, text_after)
+    cut_answers(reopened, text_after, model, "\(what), rebuilt")
+    drop(take text_after)
+    drop(take shape_after)
+    result.unwrap(store.close(take reopened))
+    drop(take after)
+    let _ = result.unwrap(task.join(take server))
+    reached
+}
+
+/// bug: a posting generation, its row map or its cursor reaches the disk
+/// without the others, so a store that lost power while folding, merging or
+/// publishing reopens to an index that misses, repeats or revives rows, or a
+/// merge changes what a snapshot held across it reads.
+/// oracle: brute-force BM25 over the committed rows, keys, passages and score
+/// bits, on reopening and after the build finishes.
+@test
+fn index_power_cut(clock: Clock, random: Random, tasks: Tasks) -> Result[(), ()] waits {
+    let mut stop = 0u64
+    while cut_once(clock, random, tasks, stop, stop + 1) {
+        stop += 1
+    }
+    if stop < 4 {
+        fail("power cut: the build made only \(stop) writes")
+    }
+    Ok(())
+}

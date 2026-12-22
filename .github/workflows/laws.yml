@@ -24,6 +24,31 @@ jobs:
         search --grant Clock --grant Random --grant Tasks --grant Fs
         hybrid --grant Clock --grant Random
       required: |
-        hirsel.ai/search@1/tests/porter2_matches_snowball_vocabulary
+        hirsel.ai/search@1/example/find_document
+        hirsel.ai/search@1/tests/ascii_fold_matches_lucene_foldings
+        hirsel.ai/search@1/tests/block_max_differential
+        hirsel.ai/search@1/tests/bm25_histories
         hirsel.ai/search@1/tests/bm25f_field_boosts_rank_as_hand_counted_analyses
-      floors: '{"search --grant Clock --grant Random --grant Tasks --grant Fs": 24, "hybrid --grant Clock --grant Random": 2}'
+        hirsel.ai/search@1/tests/ceiling_skips_generations
+        hirsel.ai/search@1/tests/filtered_top_k
+        hirsel.ai/search@1/tests/fuzzy_exact_beats_higher_bm25_one_edit
+        hirsel.ai/search@1/tests/fuzzy_prefix_seeks_match_full_osa_matrix
+        hirsel.ai/search@1/tests/index_power_cut
+        hirsel.ai/search@1/tests/inline_split_crossings
+        hirsel.ai/search@1/tests/packed_scores_rank_parity
+        hirsel.ai/search@1/tests/porter2_matches_snowball_vocabulary
+        hirsel.ai/search@1/tests/posting_block_varint_refuses_tenth_octet_overflow
+        hirsel.ai/search@1/tests/query_prefix_matches_spelled_out_completions
+        hirsel.ai/search@1/tests/read_only_search_form_b_law
+        hirsel.ai/search@1/tests/search_merge_page
+        hirsel.ai/search@1/tests/snapshot_bm25
+        hirsel.ai/search@1/tests/snippet_best_window
+        hirsel.ai/search@1/tests/snippet_multibyte
+        hirsel.ai/search@1/tests/snippet_no_match
+        hirsel.ai/search@1/tests/snippet_stop_words
+        hirsel.ai/search@1/tests/snippet_weighs_terms_by_inverse_frequency
+        hirsel.ai/search@1/tests/sparse_filter_ranks_filtered_rows
+        hirsel.ai/search@1/tests/term_bound_drops_long_terms
+        hirsel.ai/hybrid@1/tests/dual_leg_query_fuses_oversampled_legs
+        hirsel.ai/hybrid@1/tests/hand_fusions
+      floors: '{"search --grant Clock --grant Random --grant Tasks --grant Fs": 25, "hybrid --grant Clock --grant Random": 2}'
