@@ -253,6 +253,100 @@ fn visible_corpus(clock: Clock, random: Random) -> Result[(), ()] waits {
             }
         }
     }
+    // Read through unprojected edits. The gap in row 0 cannot close when
+    // unrelated terms are dropped. Row 2 still counts toward both totals.
+    let model: List[
+        Option[String],
+    ] = [
+        Some("red other blue\nother\nred blue red"),
+        None,
+        Some("other other other other\nthe"),
+        None,
+        Some("red blue\nred blue"),
+    ]
+    let q = string.from("\"red,blue\" -green")
+    let wanted = model_ranking(model, q)
+    let completed = model_ranking(model, "blue red")
+    // At distance one with one edit allowed the tier is zero. Fuzzy
+    // scores compress each BM25 value into the lower half of the tier.
+    let mut transposed = model_ranking(model, "red")
+    for i in 0u64 .. list.len(transposed) {
+        let score = transposed[i].2
+        transposed[i].2 = score / (2.0 + 2.0 * score)
+    }
+    let ran = result
+        .unwrap(store.run(
+        mut shared,
+        None,
+        (store.copy_env(docs), store.copy_env(s), take model, take q),
+        fn(mut tx, input) -> Result[List[List[search.Hit[u64]]], store.Error] {
+            for id in [0u64, 2u64] {
+                let Some(body) = view input.2[id] else {
+                    fail("missing test body")
+                }
+                store.put(mut tx, input.0, id, doc(body, true))?
+            }
+            let _ = store.delete(mut tx, input.0, 1)?
+            let keys: List[u64] = [4u64, 1u64, 2u64, 0u64, 4u64, 999u64]
+            // Only red can complete re or match the transposition rde.
+            let prefix = result
+                .unwrap(search.query_prefix_visible(
+                tx,
+                input.1,
+                keys,
+                "blue re",
+                5,
+                1,
+                search.defaults(),
+                scoped fn(_id: u64) -> bool {
+                    true
+                },
+            ))
+            let fuzzy = result
+                .unwrap(search.query_fuzzy_visible(
+                tx,
+                input.1,
+                keys,
+                "rde",
+                5,
+                1,
+                1,
+                1,
+                search.defaults(),
+                scoped fn(_id: u64) -> bool {
+                    true
+                },
+            ))
+            let phrase = search.query_visible(
+                tx,
+                input.1,
+                keys,
+                query_clauses(input.3),
+                5,
+                search.defaults(),
+                scoped fn(_id: u64, _at: u64) -> Result[search.Membership, store.Error] {
+                    Ok(Individual)
+                },
+            )?
+            Ok([take prefix, take fuzzy, take phrase])
+        },
+    ))
+    let done = match take ran {
+        Committed(take done) => take done,
+        Aborted(_) => fail("visible edit query error"),
+        Failed(_) => fail("visible edit transaction failed"),
+        Refused(_) => fail("visible edit transaction refused"),
+        Stopped(_) => fail("visible edit transaction stopped"),
+    }
+    if !exact(done.value[0], completed, 5) {
+        fail("visible prefix differs from plain passage scores")
+    }
+    if !exact(done.value[1], transposed, 5) {
+        fail("visible transposition differs from plain passage scores")
+    }
+    if !exact(done.value[2], wanted, 5) {
+        fail("visible edits differ from plain passage scores")
+    }
     result.unwrap(store.close(take shared))
     result.unwrap(store.close(take private_db))
     Ok(())

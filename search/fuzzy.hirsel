@@ -182,17 +182,9 @@ fn visit_terms(
     }
 }
 
-fn expand_token(
-    tx: store.Tx,
-    scope: Scope,
-    stats: store.Aggregate[Term],
-    token: String,
-    edits: u64,
-    prefix_len: u64,
-    limit: u64,
-    mut indices: Map[String, u64],
-    mut expansions: List[Expansion],
-) -> Result[(), FuzzyError] {
+// Split by scalars, keeping a byte prefix for both the index seek
+// and the transaction-local posting filter.
+fn fuzzy_parts(token: String, edits: u64, prefix_len: u64) -> (String, List[char]) {
     let mut start = 0u64
     let mut prefix_count = 0u64
     let mut needle: List[char] = list.new()
@@ -207,6 +199,22 @@ fn expand_token(
         at = next
     }
     let prefix = string.slice(token, 0, start)
+    (string.from(prefix), take needle)
+}
+
+fn expand_token(
+    tx: store.Tx,
+    scope: Scope,
+    stats: store.Aggregate[Term],
+    token: String,
+    edits: u64,
+    prefix_len: u64,
+    limit: u64,
+    mut indices: Map[String, u64],
+    mut expansions: List[Expansion],
+) -> Result[(), FuzzyError] {
+    let (take prefix, take needle) = fuzzy_parts(token, edits, prefix_len)
+    let start = string.byte_len(prefix)
     visit_terms(
         tx,
         scope,
@@ -270,7 +278,40 @@ pub fn query_fuzzy_visible[K, V](
     params: Bm25,
     allows: scoped fn(K) -> bool,
 ) -> Result[List[Hit[K]], FuzzyError] {
-    let scope = visible_rows(tx, s, keys) ?=> |e| Store(e)
+    let mut needles: List[(String, List[char])] = list.new()
+    // Still read and validate the rows before returning a limit error.
+    if max_edits <= MAX_FUZZY_EDITS && max_expansions <= MAX_FUZZY_EXPANSIONS && k != 0 {
+        for token in tokenize(s.analyzer, text) {
+            list.push(mut needles, fuzzy_parts(token, max_edits, prefix_len))
+        }
+    }
+    // One extra distinct match proves overflow. Finish validating the
+    // input in case the transaction has an earlier error to return.
+    let mut expanded: std.set.Set[String] = std.set.new()
+    let scope = visible_rows(
+        tx,
+        s,
+        keys,
+        Scores,
+        scoped fn(word: String) -> bool {
+            if std.set.len(expanded) > max_expansions {
+                return false
+            }
+            if std.set.contains(expanded, word) {
+                return true
+            }
+            for (prefix, needle) in needles {
+                if std.string.starts_with(word, prefix) {
+                    if let Near(_) = fuzzy_match(needle, word, string.byte_len(prefix), max_edits) {
+                        let _ = std.set.insert(mut expanded, clone(word))
+                        return true
+                    }
+                }
+            }
+            false
+        },
+    )
+        ?=> |e| Store(e)
     scoped_query_fuzzy(tx, s, scope, text, k, max_edits, prefix_len, max_expansions, params, allows)
 }
 
@@ -407,7 +448,30 @@ pub fn query_prefix_visible[K, V](
     params: Bm25,
     allows: scoped fn(K) -> bool,
 ) -> Result[List[Hit[K]], FuzzyError] {
-    let scope = visible_rows(tx, s, keys) ?=> |e| Store(e)
+    let (take whole, take prefix) = prefix_terms(s.analyzer, text)
+    let wanted = word_set(take whole)
+    let mut expanded: std.set.Set[String] = std.set.new()
+    let scope = visible_rows(
+        tx,
+        s,
+        keys,
+        Scores,
+        scoped fn(word: String) -> bool {
+            if k == 0
+                || max_expansions > MAX_FUZZY_EXPANSIONS
+                || std.set.len(expanded) > max_expansions {
+                return false
+            }
+            if let Some(start) = view prefix {
+                if std.string.starts_with(word, start) {
+                    let _ = std.set.insert(mut expanded, clone(word))
+                    return true
+                }
+            }
+            std.set.contains(wanted, word)
+        },
+    )
+        ?=> |e| Store(e)
     scoped_query_prefix(tx, s, scope, text, k, max_expansions, params, allows)
 }
 

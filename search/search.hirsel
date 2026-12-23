@@ -1093,109 +1093,67 @@ pub fn analyze(analyzer: Tokenizer, text: String) -> Terms {
     passages(analyzer, texts)
 }
 
+type Occurrences {
+    counts: List[(u64, u64)],
+    places: List[List[u64]]
+}
+
 /// The analysis of a row of passages under `analyzer`, in the form
 /// `declare`'s extractor returns. Each `(ordinal, text)` is a passage, and
 /// ordinals increase; a text whose ordinal is not greater than the one
 /// before it joins that passage. Every passage counts in the corpus, one
 /// with no token included. Terms are in first-appearance order.
 pub fn passages(analyzer: Tokenizer, texts: List[(u64, String)]) -> Terms {
-    let mut order: List[String] = list.new()
-    let mut slots: Map[String, u64] = map.new()
-    let mut occurs: List[List[(u64, u64)]] = list.new()
-    let mut tally: List[u64] = list.new()
-    let mut seen: List[u64] = list.new()
+    // Map iteration preserves first appearance. Extend the last count
+    // directly so non-positional analyses never allocate position lists.
+    let mut postings: Map[String, Occurrences] = map.new()
     let mut spans: List[(u64, u64)] = list.new()
-    // Per term, its positions in the open passage and in each closed one.
-    let mut open: List[List[u64]] = list.new()
-    let mut places: List[List[List[u64]]] = list.new()
     let mut tokens = 0u64
     for (ordinal, text) in texts {
         let n = list.len(spans)
         if n == 0 || ordinal > spans[n - 1].0 {
-            if n > 0 {
-                close_passage(mut occurs, mut tally, mut seen, mut open, mut places, spans[n - 1].0)
-            }
             list.push(mut spans, (ordinal, 0u64))
         }
-        let said = tokenize(analyzer, text)
         let at = list.len(spans) - 1
-        let mut position = spans[at].1
-        spans[at] = (spans[at].0, spans[at].1 + list.len(said))
+        let (passage, start) = spans[at]
+        let said = tokenize(analyzer, text)
+        let mut position = start
+        spans[at] = (passage, start + list.len(said))
         tokens += list.len(said)
         for take word in take said {
-            let mut slot = list.len(order)
-            let mut fresh = true
-            if let Some(found) = map.get(slots, word) {
-                slot = found
-                fresh = false
-            }
-            if fresh {
-                list.push(mut order, clone(word))
-                map.insert(mut slots, take word, slot)
-                list.push(mut occurs, list.new())
-                list.push(mut tally, 0u64)
-                list.push(mut open, list.new())
-                list.push(mut places, list.new())
-            }
-            if tally[slot] == 0 {
-                list.push(mut seen, slot)
-            }
-            tally[slot] += 1
-            if analyzer.positions {
-                list.push(mut open[slot], position)
-            }
+            map.update_or_insert(
+                mut postings,
+                take word,
+                Occurrences(counts: list.new(), places: list.new()),
+                scoped fn(mut found: Occurrences) {
+                    let held = list.len(found.counts)
+                    if held == 0 || found.counts[held - 1].0 != passage {
+                        list.push(mut found.counts, (passage, 1u64))
+                        if analyzer.positions {
+                            list.push(mut found.places, list.new())
+                        }
+                    } else {
+                        found.counts[held - 1].1 += 1
+                    }
+                    if analyzer.positions {
+                        let last = list.len(found.counts) - 1
+                        list.push(mut found.places[last], position)
+                    }
+                },
+            )
             position += 1
         }
     }
+    let mut parts: Terms = list.with_capacity(map.len(postings) + 2)
     let n = list.len(spans)
-    if n > 0 {
-        close_passage(mut occurs, mut tally, mut seen, mut open, mut places, spans[n - 1].0)
-    }
-    let mut parts: Terms = list.with_capacity(list.len(order) + 2)
     list.push(mut parts, (Corpus, tokens))
     list.push(mut parts, (Passages(take spans), n))
-    let mut slot = 0u64
-    for take term in take order {
-        let found = replace(mut occurs[slot], list.new())
-        let at = replace(mut places[slot], list.new())
-        let count = list.len(found)
-        list.push(
-            mut parts,
-            (
-                Posting(
-                    take term,
-                    take found,
-                    if analyzer.positions {
-                        take at
-                    } else {
-                        list.new()
-                    },
-                ),
-                count,
-            ),
-        )
-        slot += 1
+    for take (take term, take found) in take postings {
+        let Occurrences(counts: take counts, places: take places) = take found
+        let count = list.len(counts)
+        list.push(mut parts, (Posting(take term, take counts, take places), count))
     }
     take parts
-}
-
-// Records the passage `ordinal` for each term `seen` in it, with its tally
-// and positions, and clears them for the next passage.
-fn close_passage(
-    mut occurs: List[List[(u64, u64)]],
-    mut tally: List[u64],
-    mut seen: List[u64],
-    mut open: List[List[u64]],
-    mut places: List[List[List[u64]]],
-    ordinal: u64,
-) {
-    for slot in seen {
-        list.push(mut occurs[slot], (ordinal, tally[slot]))
-        tally[slot] = 0
-        let at = replace(mut open[slot], list.new())
-        list.push(mut places[slot], take at)
-    }
-    list.clear(mut seen)
 }
 
 /// The analysis of a row whose caller counted it: `spans`, each passage's
@@ -1727,30 +1685,34 @@ fn phrase_holds(a: Analysis, phrase: List[String], ordinal: u64) -> Result[bool,
 // A row's analysis from `terms`' result. Its passages and each term's
 // passages are in increasing ordinal, and a term's passages are the row's.
 fn analysis_of(take parts: Result[Terms, Capacity]) -> Result[Analysis, store.Error] {
-    let terms = match take parts {
+    select_analysis(
+        take parts,
+        scoped fn(_word: String) -> bool {
+            true
+        },
+    )
+}
+
+fn select_analysis(
+    take parts: Result[Terms, Capacity],
+    matches: scoped fn(String) -> bool,
+) -> Result[Analysis, store.Error] {
+    let mut terms = match take parts {
         Ok(take terms) => take terms,
         Error(c) => return Error(Full(Allocation(c))),
     }
+    // A caller can reorder Terms. Take the spans first so even discarded
+    // postings are checked against the original passage lengths.
     let mut given: Option[List[(u64, u64)]] = None
-    let mut held: List[(String, List[(u64, u64)])] = list.new()
-    let mut positions: List[List[List[u64]]] = list.new()
-    let mut placed = 0u64
-    for take (take part, _) in take terms {
-        match take part {
-            Corpus => {},
-            Passages(take found) => {
-                if let Some(_) = view given {
-                    return Error(MigrationFault)
-                }
-                given = Some(take found)
-            },
-            Posting(take term, take occurs, take places) => {
-                if list.len(places) > 0 {
-                    placed += 1
-                }
-                list.push(mut held, (take term, take occurs))
-                list.push(mut positions, take places)
-            },
+    for i in 0u64 .. list.len(terms) {
+        if let Passages(_) = view terms[i].0 {
+            if let Some(_) = view given {
+                return Error(MigrationFault)
+            }
+            let Passages(take spans) = replace(mut terms[i].0, Corpus) else {
+                return Error(MigrationFault)
+            }
+            given = Some(take spans)
         }
     }
     let Some(take spans) = take given else {
@@ -1761,8 +1723,22 @@ fn analysis_of(take parts: Result[Terms, Capacity]) -> Result[Analysis, store.Er
             return Error(MigrationFault)
         }
     }
-    for (_, occurs) in held {
-        if list.len(occurs) == 0 {
+    let mut held: List[(String, List[(u64, u64)])] = list.new()
+    let mut positions: List[List[List[u64]]] = list.new()
+    let mut positional: Option[bool] = None
+    for take (take part, _) in take terms {
+        let Posting(take term, take occurs, take places) = take part else {
+            continue
+        }
+        let placed = list.len(places) != 0
+        if let Some(expected) = positional {
+            if placed != expected {
+                return Error(MigrationFault)
+            }
+        } else {
+            positional = Some(placed)
+        }
+        if list.len(occurs) == 0 || (placed && list.len(places) != list.len(occurs)) {
             return Error(MigrationFault)
         }
         for i in 0u64 .. list.len(occurs) {
@@ -1770,34 +1746,25 @@ fn analysis_of(take parts: Result[Terms, Capacity]) -> Result[Analysis, store.Er
             if tf == 0 || (i > 0 && ordinal <= occurs[i - 1].0) {
                 return Error(MigrationFault)
             }
-            let Some(_) = passage_index(spans, ordinal) else {
+            let Some(index) = passage_index(spans, ordinal) else {
                 return Error(MigrationFault)
             }
-        }
-    }
-    if placed == 0 {
-        return Ok(Analysis(passages: take spans, terms: take held, positions: list.new()))
-    }
-    if placed != list.len(held) {
-        return Error(MigrationFault)
-    }
-    for t in 0u64 .. list.len(held) {
-        let occurs = view held[t].1
-        if list.len(positions[t]) != list.len(occurs) {
-            return Error(MigrationFault)
-        }
-        for o in 0u64 .. list.len(occurs) {
-            let places = view positions[t][o]
-            let Some(index) = passage_index(spans, occurs[o].0) else {
-                return Error(MigrationFault)
-            }
-            if list.len(places) != occurs[o].1 || places[list.len(places) - 1] >= spans[index].1 {
-                return Error(MigrationFault)
-            }
-            for p in 1u64 .. list.len(places) {
-                if places[p] <= places[p - 1] {
+            if placed {
+                let at = view places[i]
+                if list.len(at) != tf || at[tf - 1] >= spans[index].1 {
                     return Error(MigrationFault)
                 }
+                for p in 1u64 .. tf {
+                    if at[p] <= at[p - 1] {
+                        return Error(MigrationFault)
+                    }
+                }
+            }
+        }
+        if matches(term) {
+            list.push(mut held, (take term, take occurs))
+            if placed {
+                list.push(mut positions, take places)
             }
         }
     }
@@ -2693,7 +2660,16 @@ pub fn snippet_terms_visible[K, V](
     keys: List[K],
     query_text: String,
 ) -> Result[List[(String, f64)], store.Error] {
-    let scope = visible_rows(tx, s, keys)?
+    let wanted = word_set(tokenize(s.analyzer, query_text))
+    let scope = visible_rows(
+        tx,
+        s,
+        keys,
+        Weights,
+        scoped fn(word: String) -> bool {
+            std.set.contains(wanted, word)
+        },
+    )?
     scoped_snippet_terms(tx, s, scope, query_text)
 }
 
@@ -3550,7 +3526,16 @@ pub fn query_rarest_visible[K, V](
     params: Bm25,
     qualify: scoped fn(K, u64) -> Result[Membership, store.Error],
 ) -> Result[List[Hit[K]], store.Error] {
-    let scope = visible_rows(tx, s, keys)?
+    let wanted = word_set(tokenize(s.analyzer, text))
+    let scope = visible_rows(
+        tx,
+        s,
+        keys,
+        Scores,
+        scoped fn(word: String) -> bool {
+            std.set.contains(wanted, word)
+        },
+    )?
     scoped_query_rarest(tx, s, scope, text, k, params, qualify)
 }
 

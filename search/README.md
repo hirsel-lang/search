@@ -33,10 +33,12 @@ Each call deduplicates keys, skips absent rows and analyzes the remaining
 source rows directly in this transaction. It uses their vocabulary,
 passage counts, lengths and document frequencies, even during an index
 rebuild. The result contains no corpus total, facets or cursor. Work
-includes a fetch per distinct supplied key, analysis of visible content
-and sorting the visible vocabulary. Scratch holds those analyses. Timing
-can still vary with other data in the Store. The caller must refresh
-authorization when it changes snapshots.
+includes batched reads of distinct keys and analysis of visible content.
+Only query terms and matching expansions contribute retained postings.
+Scratch also holds the distinct keys, a batch of source rows, one row's
+analysis and the lengths of matching passages. Snippet weights need no
+retained postings. Timing can still vary with other data in the Store.
+The caller must refresh authorization when it changes snapshots.
 
 ## Declaring
 

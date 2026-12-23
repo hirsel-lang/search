@@ -14,7 +14,25 @@ fn word_order(left: String, right: String) -> Order {
     list.compare_bytes(string.as_bytes(left), string.as_bytes(right))
 }
 
-fn visible_rows[K, V](tx: store.Tx, s: Text[K, V], keys: List[K]) -> Result[Scope, store.Error] {
+// The extractor is arbitrary and published generations can be behind tx.
+// Validate its entire output, but keep only postings that can affect this query.
+type Detail = Weights | Scores | Phrases
+
+fn word_set(take words: List[String]) -> std.set.Set[String] {
+    let mut wanted: std.set.Set[String] = std.set.new()
+    for take word in take words {
+        let _ = std.set.insert(mut wanted, take word)
+    }
+    take wanted
+}
+
+fn visible_rows[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
+    keys: List[K],
+    detail: Detail,
+    matches: scoped fn(String) -> bool,
+) -> Result[Scope, store.Error] {
     let mut seen: std.set.Set[Bytes] = std.set.new()
     let mut rows: List[(Bytes, Analysis)] = list.new()
     let mut frequencies: Map[String, u64] = map.new()
@@ -53,7 +71,7 @@ fn visible_rows[K, V](tx: store.Tx, s: Text[K, V], keys: List[K]) -> Result[Scop
             let Some(row) = selected else {
                 continue
             }
-            let a = analysis_of((code.callable(s.derived.terms))(key, row))?
+            let mut a = select_analysis((code.callable(s.derived.terms))(key, row), matches)?
             passages += list.len(a.passages)
             for (_, length) in a.passages {
                 tokens += length
@@ -67,6 +85,32 @@ fn visible_rows[K, V](tx: store.Tx, s: Text[K, V], keys: List[K]) -> Result[Scop
                     },
                 }
                 map.insert(mut frequencies, clone(word), previous + list.len(occurs))
+            }
+            if let Weights = detail {
+                continue
+            }
+            if list.len(a.terms) == 0 {
+                continue
+            }
+            if let Scores = detail {
+                a.positions = list.new()
+            }
+            // Only matching passages need their individual lengths after
+            // contributing to the corpus totals. Preserve ordinal order.
+            if list.len(a.passages) > 1 {
+                let mut needed: std.set.Set[u64] = std.set.new()
+                for (_, occurs) in a.terms {
+                    for (ordinal, _) in occurs {
+                        let _ = std.set.insert(mut needed, ordinal)
+                    }
+                }
+                let mut spans: List[(u64, u64)] = list.new()
+                for span in a.passages {
+                    if std.set.contains(needed, span.0) {
+                        list.push(mut spans, span)
+                    }
+                }
+                a.passages = take spans
             }
             list.push(mut rows, (clone(labels[i]), take a))
         }
@@ -96,7 +140,31 @@ pub fn query_visible[K, V](
     if k == 0 {
         return Ok(list.new())
     }
-    let scope = visible_rows(tx, s, keys)?
+    let mut wanted: std.set.Set[String] = std.set.new()
+    let mut detail = Scores
+    for clause in clauses {
+        let text = match view clause {
+            Must(text) => text,
+            Should(text) => text,
+            MustNot(text) => text,
+            Phrase(text) => {
+                detail = Phrases
+                text
+            },
+        }
+        for take word in tokenize(s.analyzer, text) {
+            let _ = std.set.insert(mut wanted, take word)
+        }
+    }
+    let scope = visible_rows(
+        tx,
+        s,
+        keys,
+        detail,
+        scoped fn(word: String) -> bool {
+            std.set.contains(wanted, word)
+        },
+    )?
     let mut trace = no_trace()
     let Some(take scoring) = clauses_scoring(tx, s, scope, clauses, params, mut trace)? else {
         return Ok(list.new())
