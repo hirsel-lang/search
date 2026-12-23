@@ -343,7 +343,7 @@ pub fn replace_packed[K, V](
                 ) => store.put(
                     mut tx,
                     derived.meta,
-                    take key,
+                    key,
                     TermMeta(closed: false, frontier: take frontier, pfor: clone(input.2)),
                 ),
                 TermMeta(closed: true, ..) => {
@@ -358,12 +358,7 @@ pub fn replace_packed[K, V](
                         }
                         take first
                     }
-                    store.put(
-                        mut tx,
-                        derived.blocks,
-                        take first,
-                        PostingBlock(pfor: clone(input.2)),
-                    )
+                    store.put(mut tx, derived.blocks, first, PostingBlock(pfor: clone(input.2)))
                 },
             }
         },
@@ -648,7 +643,7 @@ pub fn check_integrity[K, V](tx: store.Tx, s: Text[K, V]) -> Result[(), store.Er
                 Excluded((g + 1, string.from(""))),
             )?
             while let Some((take key, _)) = store.next_in(tx, mut rows)? {
-                let Some(_) = store.fetch(tx, s.derived.meta, take key)? else {
+                let Some(_) = store.fetch(tx, s.derived.meta, key)? else {
                     fail("search integrity: a fences row has no TermMeta")
                 }
             }

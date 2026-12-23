@@ -70,7 +70,7 @@ fn open_docs(
         mut d,
         mut decl,
         "body",
-        search.positional(search.tokenizer(take stop_words)),
+        search.positional(search.tokenizer(stop_words)),
         code.describe(doc_terms),
     ))
     let docs = result.unwrap(store.finish(mut d, take decl))
@@ -280,7 +280,7 @@ fn check_read_only_search(
     }
     // A rare term needs one postings block and at most 50 tail rows.
     // The budget admits that work and excludes tokenizing the full corpus.
-    let looked = store.look(reads, snap, Some(FORM_B_STEPS), take text, form_b_query)?
+    let looked = store.look(reads, snap, Some(FORM_B_STEPS), text, form_b_query)?
     let Seen(take seen) = take looked else {
         fail("read-only query exceeded the Form B step budget")
     }
@@ -2264,7 +2264,7 @@ fn term_bound_drops_long_terms(clock: Clock, random: Random) -> Result[(), ()] w
     for entry in ["the", "Zeta y", "THE", "Beta", "y"] {
         list.push(mut stop, string.from(entry))
     }
-    let left = search.tokenize(search.tokenizer(take stop), "alpha The beta y zeta omega")
+    let left = search.tokenize(search.tokenizer(stop), "alpha The beta y zeta omega")
     if list.len(left) != 2 || left[0] != "alpha" || left[1] != "omega" {
         fail("term bound: the stop list kept the wrong tokens")
     }
@@ -2887,7 +2887,7 @@ fn fuzzy_exact_beats_higher_bm25_one_edit(clock: Clock, random: Random) -> Resul
             store.put(mut tx, table, 2u64, one_term(string.from("red"), 1, 100))?
             let mut both = one_term(string.from("red"), 1, 100)
             list.push(mut both.terms, (string.from("bed"), 1u64))
-            store.put(mut tx, table, 3u64, take both)
+            store.put(mut tx, table, 3u64, both)
         },
     ))
     if let Committed(_) = loaded {} else {

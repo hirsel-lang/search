@@ -2473,7 +2473,7 @@ fn fold_merge[K, V](
                 Masked => None,
                 Present(packed) => Some(folded(clone(key), unpack_analysis(packed)?)?),
             }
-            store.put(mut out, env.mentions, (merge.into, clone(key)), take mention)?
+            store.put(mut out, env.mentions, (merge.into, clone(key)), mention)?
             if let Some(kept) = view row {
                 if env.positional && list.len(kept.terms) > 0 {
                     copy_positions(mut out, env, merge, key)?
@@ -2508,9 +2508,9 @@ fn copy_positions[K, V](
     for i in 0u64 .. n {
         list.push(mut keys, (merge.inputs[n - 1 - i], clone(key)))
     }
-    for take found in store.fetch_many(out, env.positions, take keys)? {
+    for take found in store.fetch_many(out, env.positions, keys)? {
         if let Some(take held) = take found {
-            return store.put(mut out, env.positions, (merge.into, clone(key)), take held)
+            return store.put(mut out, env.positions, (merge.into, clone(key)), held)
         }
     }
     Error(MigrationFault)
@@ -3626,9 +3626,7 @@ fn query_ranked[K, V](
     let mut tail: std.set.Set[Bytes] = std.set.new()
     let mut resume: Option[Bytes] = None
     loop {
-        let Some(
-            take page,
-        ) = store.read_tail(tx, s.projection, s.docs, take resume, TAIL_PAGE)? else {
+        let Some(take page) = store.read_tail(tx, s.projection, s.docs, resume, TAIL_PAGE)? else {
             // No published base for this transaction: score every row.
             let mut rows = store.range(tx, s.docs, Unbounded, Unbounded)?
             while let Some((take key, take value)) = store.next_in(tx, mut rows)? {

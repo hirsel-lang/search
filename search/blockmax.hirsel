@@ -321,7 +321,7 @@ fn load[K, V](
         let mut rows = store.range(
             tx,
             s.derived.blocks,
-            take start,
+            start,
             Included((g, string.from(term), clone(last), passage)),
         )?
         let mut read = 0u64
