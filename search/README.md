@@ -34,9 +34,8 @@ source rows directly in this transaction. It uses their vocabulary,
 passage counts, lengths and document frequencies, even during an index
 rebuild. The result contains no corpus total, facets or cursor. Work
 includes batched reads of distinct keys and analysis of visible content.
-With more than 128 supplied keys the query first reads groups of 128,
-256, 512 and so on, dropping each before the next. This resolves cold
-paths before analysis so a restart never reanalyzes earlier groups.
+For more than 128 supplied keys, `store.prefetch_many` resolves cold
+paths together before ranking. It neither decodes rows nor logs reads.
 The analysis pass reads at most 128 rows at once.
 Only query terms and matching expansions contribute retained postings.
 Scratch also holds the distinct keys, a batch of source rows, one row's
