@@ -217,14 +217,22 @@ type Query {
     keys: List[u64],
 }
 
-// Every ROWS / KEYS-th row, starting at another one for each query.
+// KEYS different rows in no order, drawn anew for each query.
 fn query_at(i: u64, rows: u64, keys: u64) -> Query {
-    let mut permitted: List[u64] = list.with_capacity(keys)
+    let mut permitted: List[u64] = list.new()
     if keys > 0 {
-        let stride = rows / keys
-        for j in 0u64 .. keys {
-            list.push(mut permitted, j * stride + i % stride)
+        let mut x = seeded(i, 4)
+        for row in 0u64 .. rows {
+            list.push(mut permitted, row)
         }
+        for at in 0u64 .. keys {
+            let draw = next(mut x) * 32768 + next(mut x)
+            let from = at + draw % (rows - at)
+            let row = permitted[from]
+            permitted[from] = permitted[at]
+            permitted[at] = row
+        }
+        list.truncate(mut permitted, keys)
     }
     let row = QUERY_ROW + i
     Query(

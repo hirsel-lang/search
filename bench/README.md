@@ -11,8 +11,8 @@ mkdir -p build/run && cd build/run
 ```
 
 `load ROWS` writes the rows in durable transactions of 128, builds the indexes, then times 100 queries
-of each kind in the same process. Kinds that end in `-visible` rank only a list of permitted keys, spread
-evenly over the table. They run at 10, 100, 1,000 and 10,000 keys, up to ROWS, with 10 queries at the
+of each kind in the same process. Kinds that end in `-visible` rank only a list of permitted keys, drawn
+at random with a fixed seed. They run at 10, 100, 1,000 and 10,000 keys, up to ROWS, with 10 queries at the
 largest size.
 
 `KIND ROWS KEYS` opens the Store that `load` left and times the first query, when no page has been read
