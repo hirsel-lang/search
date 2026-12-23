@@ -1,0 +1,23 @@
+# Benchmark
+
+Ingest and query times of `search`, `hybrid` and `hirsel.ai/vector@1` over one Store of generated rows.
+Each row has 64 words and a 384-dimension embedding.
+
+```sh
+hirsel build bench --release -o build/search-bench
+mkdir -p build/run && cd build/run
+../search-bench load 10000
+../search-bench search-visible 10000 100
+```
+
+`load ROWS` writes the rows in durable transactions of 128, builds the indexes, then times 100 queries
+of each kind in the same process. Kinds that end in `-visible` rank only a list of permitted keys, spread
+evenly over the table. They run at 10, 100, 1,000 and 10,000 keys, up to ROWS, with 10 queries at the
+largest size.
+
+`KIND ROWS KEYS` opens the Store that `load` left and times the first query, when no page has been read
+yet. KEYS is 0 for `search`, `vector` and `hybrid`.
+
+Stdout has the best 10 keys of every query, which depend only on ROWS. The line on stderr has the times.
+There, `write_ns` leaves out making the rows, and `recall_percent` compares `vector`, which reads 8 of 64
+clusters, with the exact ranking. The keys printed for `vector` are the exact ones.

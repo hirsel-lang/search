@@ -1,0 +1,48 @@
+pkg_v1.Package(
+    name: "local/search_bench",
+    version: "1.0.0",
+    min_hirsel: "0.5.2",
+    description: Some("Ingest and query times of text, vector and hybrid search over one Store."),
+    charge: ChargeV1,
+    sources: [("main.hirsel", "main")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("store", Toolchain(package: "store", major: 1, authority: [])),
+        (
+            "search",
+            Path(
+                package: "hirsel.ai/search",
+                major: 1,
+                path: "../search",
+                authority: [Dir, Clock, Random, Tasks],
+            ),
+        ),
+        (
+            "hybrid",
+            Path(
+                package: "hirsel.ai/hybrid",
+                major: 1,
+                path: "../hybrid",
+                authority: [Dir, Clock, Random, Tasks],
+            ),
+        ),
+        (
+            "vector",
+            Published(
+                package: "hirsel.ai/vector",
+                major: 1,
+                root: "sha256:49fc147b9db62695f51a1546a43c11a24978148bdd44fc01dd38df204367cc5f",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/vector",
+                    rev: "bdcb40638c5ce43fdb951964d2c0a76d662af1b5",
+                ),
+                authority: [Dir, Clock, Random],
+            ),
+        ),
+    ],
+    build: Some(Build(root_limit: Some(1073741824))),
+    program: Some(Program(
+        module: Some("main"),
+        grants: Some([Args, Clock, Dir("."), Random, Stderr, Stdout, Tasks]),
+    )),
+)

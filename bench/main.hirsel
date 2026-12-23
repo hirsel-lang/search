@@ -1,0 +1,456 @@
+// search-bench load ROWS
+// search-bench search|vector|hybrid ROWS 0
+// search-bench search-visible|vector-visible|hybrid-visible ROWS KEYS
+//
+// `load` writes ROWS generated rows to a Store in `store`, then times QUERIES queries of every
+// kind, one at a time (a tenth as many over 10,000 keys). The others open that Store and time its first query. Stdout is the
+// answers, and stderr has the times as one line of JSON.
+
+const MASK: u64 = 0x7fffffffu64
+
+const WORDS: u64 = 64u64
+
+const DIMS: u64 = 384u64
+
+const CENTERS: u64 = 64u64
+
+const QUERIES: u64 = 100u64
+
+const BEST: u64 = 10u64
+
+const BATCH: u64 = 128u64
+
+const PROBES: u32 = 8u32
+
+// Queries draw their words and vectors as rows from here on do.
+const QUERY_ROW: u64 = 1000000000u64
+
+type Page: codec + send {
+    body: String,
+    code: List[i8],
+    embedding: vector.Stored,
+}
+
+type Handles: shareable + send {
+    pages: store.Table[u64, Page],
+    text: search.Text[u64, Page],
+    flat: vector.Vectors[u64, Page],
+    ivf: vector.Ivf[u64, Page],
+}
+
+fn next(mut x: u64) -> u64 {
+    x = (int.wrapping_mul(x, 1103515245u64) + 12345u64) & MASK
+    x >> 16
+}
+
+fn seeded(row: u64, salt: u64) -> u64 {
+    let mut x = (int.wrapping_mul(row, 2654435761u64) + salt) & MASK
+    let _ = next(mut x)
+    x
+}
+
+// Three letters without a vowel. The product of two draws makes low numbers common.
+fn push_word(mut out: String, mut x: u64) {
+    let letters = b"bcdfghjklmnpqrst"
+    let n = (next(mut x) & 4095) * (next(mut x) & 4095) >> 12
+    for shift in [8u64, 4u64, 0u64] {
+        string.push_char(
+            mut out,
+            option.unwrap(char.from_u32(int.widen(letters[(n >> shift) & 15]))),
+        )
+    }
+}
+
+fn text_of(row: u64, words: u64) -> String {
+    let mut x = seeded(row, 1)
+    let mut out = string.new()
+    for i in 0u64 .. words {
+        if i > 0 {
+            string.push(mut out, " ")
+        }
+        push_word(mut out, mut x)
+    }
+    take out
+}
+
+// One of CENTERS centers with values from -96 to 95, and noise from -32 to 31.
+fn code_of(row: u64) -> List[i8] {
+    let mut noise = seeded(row, 2)
+    let mut center = seeded(next(mut noise) % CENTERS, 3)
+    let mut out: List[i8] = list.with_capacity(DIMS)
+    for _ in 0u64 .. DIMS {
+        let biased = next(mut center) % 192 + (next(mut noise) & 63)
+        let value: i64 = int.truncate(biased)
+        list.push(mut out, int.truncate(value - 128))
+    }
+    take out
+}
+
+fn space() -> vector.Space {
+    vector.Space(
+        model: "generated",
+        revision: "1",
+        dimensions: DIMS,
+        normalization: Raw,
+        distance: Dot,
+    )
+}
+
+fn embedding_of(row: u64) -> vector.Embedding {
+    let mut values: List[f64] = list.with_capacity(DIMS)
+    for x in code_of(row) {
+        list.push(mut values, float.from_int(x))
+    }
+    vector.Embedding(space: space(), values: take values)
+}
+
+fn terms(_id: u64, page: Page) -> Result[search.Terms, Capacity] {
+    Ok(search.analyze(search.tokenizer(list.new()), page.body))
+}
+
+fn code_in(_id: u64, page: Page) -> Result[List[i8], Capacity] {
+    Ok(clone(page.code))
+}
+
+fn ordinal(id: u64) -> u64 {
+    id
+}
+
+fn schema(mut d: store.Declare) -> Handles {
+    let mut decl: store.TableDecl[u64, Page] = result.unwrap(store.declare_table(mut d, "pages"))
+    let text = result
+        .unwrap(search.declare(
+        mut d,
+        mut decl,
+        "text",
+        search.tokenizer(list.new()),
+        code.describe(terms),
+    ))
+    let flat = result
+        .unwrap(vector.declare(
+        mut d,
+        mut decl,
+        "flat",
+        Dot,
+        code.describe(code_in),
+        code.describe(ordinal),
+    ))
+    let pages = result.unwrap(store.finish(mut d, take decl))
+    let shape = vector.Shape(dims: DIMS, clusters: int.truncate(CENTERS), steps: 1099511627776)
+    let ivf = result
+        .unwrap(vector.declare_ivf(
+        mut d,
+        pages,
+        "ivf",
+        Dot,
+        code.describe(code_in),
+        code.describe(ordinal),
+        shape,
+    ))
+    Handles(pages: take pages, text: take text, flat: take flat, ivf: take ivf)
+}
+
+fn open(tasks: Tasks, dir: Dir, clock: Clock, random: Random) -> (store.Db, Handles) waits {
+    let opening = store.writer_opening(Directory, 1073741824, store.default_settings())
+    let mut db = result.unwrap(store.open(tasks, dir, clock, random, opening))
+    let mut d = result.unwrap(store.declare(db, Migrate))
+    let h = schema(mut d)
+    let _ = result.unwrap(store.seal(mut db, take d))
+    (take db, take h)
+}
+
+fn load(mut db: store.Db, h: Handles, clock: Clock, rows: u64) -> String waits {
+    let began = host.mono_ns(clock)
+    let mut making = 0u64
+    let mut from = 0u64
+    while from < rows {
+        let until = order.min(from + BATCH, rows)
+        let start = host.mono_ns(clock)
+        let mut batch: List[Page] = list.with_capacity(BATCH)
+        for row in from .. until {
+            list.push(
+                mut batch,
+                Page(
+                    body: text_of(row, WORDS),
+                    code: code_of(row),
+                    embedding: vector.Stored(source_revision: 1, embedding: embedding_of(row)),
+                ),
+            )
+        }
+        making += host.mono_ns(clock) - start
+        let done = result
+            .unwrap(store.run_scoped(
+            mut db,
+            None,
+            scoped fn(mut tx) -> Result[(), ()] {
+                for i in 0u64 .. list.len(batch) {
+                    result.unwrap(store.put(mut tx, h.pages, from + i, batch[i]))
+                }
+                Ok(())
+            },
+        ))
+        let Committed(store.Done(ticket: take ticket, ..)) = take done else {
+            fail("rows did not commit")
+        }
+        result.unwrap(store.durable(mut db, ticket))
+        from = until
+    }
+    let written = host.mono_ns(clock)
+    let limits = store.Limits(rows: 256, byte_limit: 4194304, postings: 16384)
+    let mut quanta = 0u64
+    while !store.idle(result.unwrap(store.tend(mut db, limits))) {
+        quanta += 1
+    }
+    let _ = result.unwrap(store.checkpoint(mut db))
+    let tended = host.mono_ns(clock) - written
+    "\"write_ns\":\(written - began - making),\"index_ns\":\(tended),\"index_steps\":\(quanta)"
+}
+
+fn read(_id: u64, page: Page) -> (u64, Option[vector.Stored]) {
+    (1, Some(clone(page.embedding)))
+}
+
+type Query {
+    text: String,
+    code: List[i8],
+    embedding: vector.Embedding,
+    keys: List[u64],
+}
+
+// Every ROWS / KEYS-th row, starting at another one for each query.
+fn query_at(i: u64, rows: u64, keys: u64) -> Query {
+    let mut permitted: List[u64] = list.with_capacity(keys)
+    if keys > 0 {
+        let stride = rows / keys
+        for j in 0u64 .. keys {
+            list.push(mut permitted, j * stride + i % stride)
+        }
+    }
+    let row = QUERY_ROW + i
+    Query(
+        text: text_of(row, 3),
+        code: code_of(row),
+        embedding: embedding_of(row),
+        keys: take permitted,
+    )
+}
+
+fn found(tx: store.Tx, h: Handles, op: String, q: Query) -> List[u64] {
+    let mut out: List[u64] = list.with_capacity(BEST)
+    match op {
+        "search" => for hit in result
+            .unwrap(search.query(
+            tx,
+            h.text,
+            q.text,
+            BEST,
+            search.defaults(),
+            scoped fn(_id: u64) -> bool {
+                true
+            },
+        )) {
+            list.push(mut out, hit.key)
+        },
+        "vector" => for hit in result
+            .unwrap(vector.query_ivf(tx, h.ivf, q.code, BEST, PROBES, Every)) {
+            list.push(mut out, hit.key)
+        },
+        "vector-exact" => for hit in result
+            .unwrap(vector.query_ivf_exact(tx, h.ivf, q.code, BEST, Every)) {
+            list.push(mut out, hit.key)
+        },
+        "hybrid" => for hit in result
+            .unwrap(hybrid.query(
+            tx,
+            std.codec.key_u64(),
+            h.text,
+            Flat(store.copy_env(h.flat)),
+            q.text,
+            q.code,
+            BEST,
+            search.defaults(),
+            Rrf(60, 1, 1),
+            Every,
+            scoped fn(id: u64) -> u64 {
+                id
+            },
+        )) {
+            list.push(mut out, hit.key)
+        },
+        "search-visible" => for hit in result
+            .unwrap(search.query_visible(
+            tx,
+            h.text,
+            q.keys,
+            [Should(clone(q.text))],
+            BEST,
+            search.defaults(),
+            scoped fn(_id: u64, _passage: u64) -> Result[search.Membership, store.Error] {
+                Ok(Individual)
+            },
+        )) {
+            list.push(mut out, hit.key)
+        },
+        "vector-visible" => for hit in result
+            .unwrap(vector.query_visible(
+            tx,
+            h.pages,
+            q.keys,
+            space(),
+            q.embedding,
+            BEST,
+            scoped fn(id: u64, page: Page) -> (u64, Option[vector.Stored]) {
+                read(id, page)
+            },
+        )) {
+            list.push(mut out, hit.key)
+        },
+        "hybrid-visible" => for hit in result
+            .unwrap(hybrid.query_visible(
+            tx,
+            h.text,
+            h.pages,
+            q.keys,
+            space(),
+            q.text,
+            q.embedding,
+            BEST,
+            search.defaults(),
+            Rrf(60, 1, 1),
+            scoped fn(id: u64, page: Page) -> (u64, Option[vector.Stored]) {
+                read(id, page)
+            },
+        )) {
+            list.push(mut out, hit.key)
+        },
+        _ => fail(
+            "load | search | vector | hybrid | search-visible | vector-visible | hybrid-visible",
+        ),
+    }
+    take out
+}
+
+fn ask(db: store.Db, h: Handles, op: String, q: Query) -> List[u64] waits {
+    let looked = result
+        .unwrap(store.look_scoped(
+        result.unwrap(store.reader(db)),
+        store.snapshot(db),
+        None,
+        scoped fn(tx: store.Tx) -> List[u64] {
+            found(tx, h, op, q)
+        },
+    ))
+    let Seen(store.Seen(value: take keys, ..)) = take looked else {
+        fail("a query ran out of steps")
+    }
+    take keys
+}
+
+fn rank(sorted: List[u64], percent: u64) -> u64 {
+    sorted[(list.len(sorted) * percent + 99) / 100 - 1]
+}
+
+fn time(
+    db: store.Db,
+    h: Handles,
+    clock: Clock,
+    op: String,
+    rows: u64,
+    keys: u64,
+    queries: u64,
+    mut answers: String,
+) -> (u64, String) waits {
+    string.push(mut answers, "\(op) \(keys)\n")
+    let mut times: List[u64] = list.with_capacity(queries)
+    let mut total = 0u64
+    let mut kept = 0u64
+    for i in 0u64 .. queries {
+        let q = query_at(i, rows, keys)
+        let from = host.mono_ns(clock)
+        let mut hits = ask(db, h, op, q)
+        let took = host.mono_ns(clock) - from
+        list.push(mut times, took)
+        total += took
+        if op == "vector" {
+            let exact = ask(db, h, "vector-exact", q)
+            for key in hits {
+                if list.contains(exact, key) {
+                    kept += 1
+                }
+            }
+            hits = take exact
+        }
+        for key in hits {
+            string.push(mut answers, "\(key) ")
+        }
+        string.push(mut answers, "\n")
+    }
+    list.sort_ordered(mut times)
+    let recall = if op == "vector" {
+        ",\"recall_percent\":\(kept * 100 / (queries * BEST))"
+    } else {
+        ""
+    }
+    (
+        total, "\"\(op).\(keys)\":{\"p50_ns\":\(rank(times, 50)),\"p95_ns\":\(rank(times, 95)),\"max_ns\":\(rank(times, 100))\(recall)}",
+    )
+}
+
+pub fn main(
+    argv: Args,
+    clock: Clock,
+    root: Dir,
+    random: Random,
+    err: Stderr,
+    out: Stdout,
+    tasks: Tasks,
+) -> Result[(), WriteError] waits {
+    let op = option.unwrap(args.get(argv, 0))
+    let rows = result.unwrap(int.parse_uint(option.unwrap(args.get(argv, 1)), 10))
+    if op == "load" {
+        result.unwrap(host.mkdir(root, "store"))
+    }
+    let dir = result.unwrap(std.dir.narrow(root, "store"))
+    let (take opened, h) = open(tasks, dir, clock, random)
+    let mut db = take opened
+    let mut answers = string.new()
+    let mut elapsed = 0u64
+    let mut figures = string.new()
+    if op == "load" {
+        figures = load(mut db, h, clock, rows)
+        for (
+            kind,
+            visible,
+        ) in [
+            ("search", false),
+            ("vector", false),
+            ("hybrid", false),
+            ("search-visible", true),
+            ("vector-visible", true),
+            ("hybrid-visible", true),
+        ] {
+            for keys in [0u64, 10u64, 100u64, 1000u64, 10000u64] {
+                if visible == (keys > 0) && keys <= rows {
+                    let queries = if keys == 10000 {
+                        QUERIES / 10
+                    } else {
+                        QUERIES
+                    }
+                    let (total, line) = time(db, h, clock, kind, rows, keys, queries, mut answers)
+                    elapsed += total
+                    string.push(mut figures, ",\(line)")
+                }
+            }
+        }
+    } else {
+        let keys = result.unwrap(int.parse_uint(option.unwrap(args.get(argv, 2)), 10))
+        let (total, line) = time(db, h, clock, op, rows, keys, 1, mut answers)
+        elapsed = total
+        figures = take line
+    }
+    result.unwrap(store.close(take db))
+    stdout.write(out, answers)?
+    stderr.write(
+        err, "hirsel-perf {\"helpers\":[],\"cache_hit\":false,\"prior_ops\":0,\"elapsed_ns\":\(elapsed),\(figures)}\n",
+    )
+}
