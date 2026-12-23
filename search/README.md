@@ -10,6 +10,34 @@ into generations of packed posting blocks, which a query reads passage at a
 time with block-max bounds. A row is one or more passages; a hit is one
 passage of one row.
 
+## Visibility
+
+Use a separate Store database with its own tables, statistics and indexes
+for each tenant. Within one database, `Filter`, `allows` and group
+qualifiers narrow relevance. They provide no access boundary for scores.
+Whole-table queries and `statistics(s)` use the entire corpus. Other rows
+can change IDF, mean passage length, prefix and fuzzy expansions and
+their refusal at the expansion limit.
+
+For finer permissions, derive a list of authorized primary keys in the
+same transaction and call
+`search.query_visible(tx, s, keys, clauses, k, params, qualify)`. Use a
+single `Should(text)` for a text query. Boolean and phrase clauses use
+the same rules as `query_boolean`. Return `Individual`, `Group(name)` or
+`Excluded` from the qualifier to narrow or group the visible passages.
+`query_prefix_visible`, `query_fuzzy_visible`, `query_rarest_visible` and
+`snippet_terms_visible` take the same arguments as their whole-table
+counterparts with `keys` inserted after `s`.
+
+Each call deduplicates keys, skips absent rows and analyzes the remaining
+source rows directly in this transaction. It uses their vocabulary,
+passage counts, lengths and document frequencies, even during an index
+rebuild. The result contains no corpus total, facets or cursor. Work
+includes a fetch per distinct supplied key, analysis of visible content
+and sorting the visible vocabulary. Scratch holds those analyses. Timing
+can still vary with other data in the Store. The caller must refresh
+authorization when it changes snapshots.
+
 ## Declaring
 
 Call `search.declare(mut d, mut t, name, analyzer, terms)` between

@@ -130,8 +130,61 @@ type Expansion {
     df: u64
 }
 
+fn visit_terms(
+    tx: store.Tx,
+    scope: Scope,
+    stats: store.Aggregate[Term],
+    prefix: String,
+    visit: scoped fn(String, u64) -> Result[Option[u64], FuzzyError],
+) -> Result[(), FuzzyError] {
+    if let Restricted(v) = scope {
+        for word in v.vocabulary {
+            if std.string.starts_with(word, prefix) {
+                let Some(df) = map.get(v.frequencies, word) else {
+                    fail("missing term frequency")
+                }
+                let _ = visit(word, df)?
+            }
+        }
+        return Ok(())
+    }
+    let upper: store.Bound[Term] = match after_prefix(prefix, string.byte_len(prefix)) {
+        Some(take end) => Excluded(Posting(take end, list.new(), list.new())),
+        None => Unbounded,
+    }
+    let mut lower = string.from(prefix)
+    loop {
+        let mut terms = store.group_range(
+            tx,
+            stats,
+            Included(Posting(take lower, list.new(), list.new())),
+            clone(upper),
+        )
+            ?=> |e| Store(e)
+        loop {
+            let Some((take group, totals)) = store.next_group(mut terms) ?=> |e| Store(e) else {
+                return Ok(())
+            }
+            let Posting(take term, _, _) = take group else {
+                fail("search: a posting range returned a corpus or passage group")
+            }
+            if let Some(end) = visit(term, totals.sum)? {
+                let Some(take next) = after_prefix(term, end) else {
+                    return Ok(())
+                }
+                if !std.string.starts_with(next, prefix) {
+                    return Ok(())
+                }
+                lower = take next
+                break
+            }
+        }
+    }
+}
+
 fn expand_token(
     tx: store.Tx,
+    scope: Scope,
     stats: store.Aggregate[Term],
     token: String,
     edits: u64,
@@ -154,41 +207,18 @@ fn expand_token(
         at = next
     }
     let prefix = string.slice(token, 0, start)
-    let upper: store.Bound[Term] = match after_prefix(token, start) {
-        Some(take end) => Excluded(Posting(take end, list.new(), list.new())),
-        None => Unbounded,
-    }
-    let mut lower = string.from(prefix)
-    loop {
-        let mut terms = store.group_range(
-            tx,
-            stats,
-            Included(Posting(take lower, list.new(), list.new())),
-            clone(upper),
-        )
-            ?=> |e| Store(e)
-        loop {
-            let Some((take group, totals)) = store.next_group(mut terms) ?=> |e| Store(e) else {
-                return Ok(())
-            }
-            let Posting(take term, _, _) = take group else {
-                fail("search: a posting range returned a corpus or passage group")
-            }
+    visit_terms(
+        tx,
+        scope,
+        stats,
+        prefix,
+        scoped fn(term: String, df: u64) -> Result[Option[u64], FuzzyError] {
             match fuzzy_match(needle, term, start, edits) {
-                SkipPrefix(end) => {
-                    let Some(take next) = after_prefix(term, end) else {
-                        return Ok(())
-                    }
-                    if !std.string.starts_with(next, prefix) {
-                        return Ok(())
-                    }
-                    lower = take next
-                    break
-                },
+                SkipPrefix(end) => return Ok(Some(end)),
                 Near(distance) => {
                     if let Some(slot) = map.get(indices, term) {
                         expansions[slot].distance = lesser(expansions[slot].distance, distance)
-                        continue
+                        return Ok(None)
                     }
                     let slot = list.len(expansions)
                     if slot == limit {
@@ -197,13 +227,14 @@ fn expand_token(
                     map.insert(mut indices, clone(term), slot)
                     list.push(
                         mut expansions,
-                        Expansion(term: take term, distance: distance, df: totals.sum),
+                        Expansion(term: clone(term), distance: distance, df: df),
                     )
                 },
                 Outside => {},
             }
-        }
-    }
+            Ok(None)
+        },
+    )
 }
 
 /// Rank rows by their smallest edit distance to any analyzed query token.
@@ -224,6 +255,37 @@ pub fn query_fuzzy[K, V](
     params: Bm25,
     allows: scoped fn(K) -> bool,
 ) -> Result[List[Hit[K]], FuzzyError] {
+    scoped_query_fuzzy(tx, s, Whole, text, k, max_edits, prefix_len, max_expansions, params, allows)
+}
+
+pub fn query_fuzzy_visible[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
+    keys: List[K],
+    text: String,
+    k: u64,
+    max_edits: u64,
+    prefix_len: u64,
+    max_expansions: u64,
+    params: Bm25,
+    allows: scoped fn(K) -> bool,
+) -> Result[List[Hit[K]], FuzzyError] {
+    let scope = visible_rows(tx, s, keys) ?=> |e| Store(e)
+    scoped_query_fuzzy(tx, s, scope, text, k, max_edits, prefix_len, max_expansions, params, allows)
+}
+
+fn scoped_query_fuzzy[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
+    scope: Scope,
+    text: String,
+    k: u64,
+    max_edits: u64,
+    prefix_len: u64,
+    max_expansions: u64,
+    params: Bm25,
+    allows: scoped fn(K) -> bool,
+) -> Result[List[Hit[K]], FuzzyError] {
     if max_edits > MAX_FUZZY_EDITS {
         return Error(EditLimit(max_edits))
     }
@@ -235,7 +297,7 @@ pub fn query_fuzzy[K, V](
         return Ok(take hits)
     }
     let mut trace = no_trace()
-    let Some((documents, mean)) = corpus_of(tx, s.stats, mut trace) ?=> |e| Store(e) else {
+    let Some((documents, mean)) = corpus_of(tx, scope, s.stats, mut trace) ?=> |e| Store(e) else {
         return Ok(take hits)
     }
     let mut indices: Map[String, u64] = map.new()
@@ -245,6 +307,7 @@ pub fn query_fuzzy[K, V](
         if std.set.insert(mut seen, clone(token)) {
             expand_token(
                 tx,
+                scope,
                 s.stats,
                 token,
                 max_edits,
@@ -283,6 +346,7 @@ pub fn query_fuzzy[K, V](
         let found = query_ranked(
             tx,
             s,
+            scope,
             k - list.len(hits),
             scoring,
             Every,
@@ -330,6 +394,33 @@ pub fn query_prefix[K, V](
     params: Bm25,
     allows: scoped fn(K) -> bool,
 ) -> Result[List[Hit[K]], FuzzyError] {
+    scoped_query_prefix(tx, s, Whole, text, k, max_expansions, params, allows)
+}
+
+pub fn query_prefix_visible[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
+    keys: List[K],
+    text: String,
+    k: u64,
+    max_expansions: u64,
+    params: Bm25,
+    allows: scoped fn(K) -> bool,
+) -> Result[List[Hit[K]], FuzzyError] {
+    let scope = visible_rows(tx, s, keys) ?=> |e| Store(e)
+    scoped_query_prefix(tx, s, scope, text, k, max_expansions, params, allows)
+}
+
+fn scoped_query_prefix[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
+    scope: Scope,
+    text: String,
+    k: u64,
+    max_expansions: u64,
+    params: Bm25,
+    allows: scoped fn(K) -> bool,
+) -> Result[List[Hit[K]], FuzzyError] {
     if max_expansions > MAX_FUZZY_EXPANSIONS {
         return Error(ExpansionLimit(max_expansions))
     }
@@ -337,7 +428,7 @@ pub fn query_prefix[K, V](
         return Ok(list.new())
     }
     let mut trace = no_trace()
-    let Some((documents, mean)) = corpus_of(tx, s.stats, mut trace) ?=> |e| Store(e) else {
+    let Some((documents, mean)) = corpus_of(tx, scope, s.stats, mut trace) ?=> |e| Store(e) else {
         return Ok(list.new())
     }
     let (take whole, take prefix) = prefix_terms(s.analyzer, text)
@@ -347,7 +438,7 @@ pub fn query_prefix[K, V](
         if !std.set.insert(mut seen, clone(term)) {
             continue
         }
-        let df = document_frequency(tx, s.stats, clone(term), mut trace) ?=> |e| Store(e)
+        let df = document_frequency(tx, scope, s.stats, clone(term), mut trace) ?=> |e| Store(e)
         if df != 0 {
             list.push(
                 mut terms,
@@ -360,40 +451,30 @@ pub fn query_prefix[K, V](
         }
     }
     if let Some(take start) = take prefix {
-        let upper: store.Bound[Term] = match after_prefix(start, string.byte_len(start)) {
-            Some(take end) => Excluded(Posting(take end, list.new(), list.new())),
-            None => Unbounded,
-        }
-        let mut range = store.group_range(
-            tx,
-            s.stats,
-            Included(Posting(take start, list.new(), list.new())),
-            upper,
-        )
-            ?=> |e| Store(e)
         let mut expanded = 0u64
-        loop {
-            let Some((take group, totals)) = store.next_group(mut range) ?=> |e| Store(e) else {
-                break
-            }
-            let Posting(take term, _, _) = take group else {
-                fail("search: a posting range returned a corpus or passage group")
-            }
-            if expanded == max_expansions {
-                return Error(TooManyExpansions(max_expansions))
-            }
-            expanded += 1
-            if std.set.insert(mut seen, clone(term)) {
-                list.push(
-                    mut terms,
-                    Weighted(
-                        term: take term,
-                        weight: inverse_frequency(documents, totals.sum),
-                        required: false,
-                    ),
-                )
-            }
-        }
+        visit_terms(
+            tx,
+            scope,
+            s.stats,
+            start,
+            scoped fn(term: String, df: u64) -> Result[Option[u64], FuzzyError] {
+                if expanded == max_expansions {
+                    return Error(TooManyExpansions(max_expansions))
+                }
+                expanded += 1
+                if std.set.insert(mut seen, clone(term)) {
+                    list.push(
+                        mut terms,
+                        Weighted(
+                            term: clone(term),
+                            weight: inverse_frequency(documents, df),
+                            required: false,
+                        ),
+                    )
+                }
+                Ok(None)
+            },
+        )?
     }
     if list.len(terms) == 0 {
         return Ok(list.new())
@@ -408,6 +489,7 @@ pub fn query_prefix[K, V](
     let hits = query_ranked(
         tx,
         s,
+        scope,
         k,
         scoring,
         Every,

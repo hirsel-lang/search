@@ -7,6 +7,7 @@ pkg_v1.Package(
     charge: ChargeV1,
     sources: [
         ("search.hirsel", "search"),
+        ("visible.hirsel", "search"),
         ("fuzzy.hirsel", "search"),
         ("blockmax.hirsel", "search"),
         ("tokenizer.hirsel", "search"),
@@ -37,6 +38,7 @@ pkg_v1.Package(
             ("merge_law.hirsel", "search"),
             ("filter_law.hirsel", "search"),
             ("tests.hirsel", "tests"),
+            ("visible_law.hirsel", "tests"),
             ("crash_laws.hirsel", "tests"),
             ("example.hirsel", "example"),
         ],

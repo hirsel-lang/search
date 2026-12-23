@@ -25,8 +25,11 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/vector",
                 major: 1,
-                root: "sha256:2476cba5860f1a893065dd07674814ffba70d98c8c45ea44fce5e048353bc27f",
-                locator: Git(url: "https://github.com/hirsel-lang/vector", rev: "174f5a168689d63e9014ea45ec12863eb20cf3c8", dir: None),
+                root: "sha256:49fc147b9db62695f51a1546a43c11a24978148bdd44fc01dd38df204367cc5f",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/vector",
+                    rev: "bdcb40638c5ce43fdb951964d2c0a76d662af1b5",
+                ),
                 authority: [Dir, Clock, Random],
             ),
         ),

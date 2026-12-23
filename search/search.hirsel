@@ -2684,15 +2684,34 @@ pub fn snippet_terms[K, V](
     s: Text[K, V],
     query_text: String,
 ) -> Result[List[(String, f64)], store.Error] {
+    scoped_snippet_terms(tx, s, Whole, query_text)
+}
+
+pub fn snippet_terms_visible[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
+    keys: List[K],
+    query_text: String,
+) -> Result[List[(String, f64)], store.Error] {
+    let scope = visible_rows(tx, s, keys)?
+    scoped_snippet_terms(tx, s, scope, query_text)
+}
+
+fn scoped_snippet_terms[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
+    scope: Scope,
+    query_text: String,
+) -> Result[List[(String, f64)], store.Error] {
     let mut terms: List[(String, f64)] = list.new()
     let mut trace = no_trace()
-    let Some((documents, _)) = corpus_of(tx, s.stats, mut trace)? else {
+    let Some((documents, _)) = corpus_of(tx, scope, s.stats, mut trace)? else {
         return Ok(take terms)
     }
     let mut seen: std.set.Set[String] = std.set.new()
     for take term in tokenize(s.analyzer, query_text) {
         if std.set.insert(mut seen, clone(term)) {
-            let df = document_frequency(tx, s.stats, clone(term), mut trace)?
+            let df = document_frequency(tx, scope, s.stats, clone(term), mut trace)?
             list.push(mut terms, (take term, inverse_frequency(documents, df)))
         }
     }
@@ -3087,6 +3106,19 @@ fn score_row[K, V](
         return Ok(())
     }
     let analysis = analysis_of((code.callable(s.derived.terms))(key, value))?
+    let raw = key_bytes(s.derived.primary, key)
+    score_analysis(mut best, k, s.derived.primary, scoring, raw, analysis, qualify)
+}
+
+fn score_analysis[K](
+    mut best: List[RankedHit[K]],
+    k: u64,
+    primary: std.codec.Key[K],
+    scoring: Scoring,
+    raw: Bytes,
+    analysis: Analysis,
+    qualify: scoped fn(K, u64) -> Result[Membership, store.Error],
+) -> Result[(), store.Error] {
     let mut scores = passage_scores(scoring, analysis)
     if constrained(scoring) {
         let mut kept: List[(u64, f64)] = list.with_capacity(list.len(scores))
@@ -3100,8 +3132,7 @@ fn score_row[K, V](
     if list.len(scores) == 0 {
         return Ok(())
     }
-    let raw = key_bytes(s.derived.primary, key)
-    offer_passages(mut best, k, s.derived.primary, raw, scores, qualify)
+    offer_passages(mut best, k, primary, raw, scores, qualify)
 }
 
 const TAIL_PAGE: store.Limits = store.Limits(rows: 256, byte_limit: 1048576, postings: 4096)
@@ -3192,6 +3223,7 @@ pub fn query_groups[K, V](
     query_ranked(
         tx,
         s,
+        Whole,
         k,
         scoring,
         Every,
@@ -3271,9 +3303,18 @@ fn generation_filters[K, V](
 // no token.
 fn corpus_of(
     tx: store.Tx,
+    scope: Scope,
     stats: store.Aggregate[Term],
     mut trace: Trace,
 ) -> Result[Option[(u64, f64)], store.Error] {
+    if let Restricted(v) = scope {
+        if v.tokens == 0 {
+            return Ok(None)
+        }
+        let total: f64 = float.from_int(v.tokens)
+        let count: f64 = float.from_int(v.passages)
+        return Ok(Some((v.passages, total / count)))
+    }
     trace.stats += 1
     let tokens = store.totals(tx, stats, Corpus)?.sum
     if tokens == 0 {
@@ -3292,10 +3333,19 @@ fn corpus_of(
 // The passages that hold `term`.
 fn document_frequency(
     tx: store.Tx,
+    scope: Scope,
     stats: store.Aggregate[Term],
     take term: String,
     mut trace: Trace,
 ) -> Result[u64, store.Error] {
+    if let Restricted(v) = scope {
+        return Ok(
+            match map.get(v.frequencies, term) {
+                Some(n) => n,
+                None => 0u64,
+            },
+        )
+    }
     trace.stats += 1
     Ok(store.totals(tx, stats, Posting(term, list.new(), list.new()))?.sum)
 }
@@ -3316,11 +3366,12 @@ pub type Clause = Must(String) | Should(String) | MustNot(String) | Phrase(Strin
 fn clauses_scoring[K, V](
     tx: store.Tx,
     s: Text[K, V],
+    scope: Scope,
     clauses: List[Clause],
     params: Bm25,
     mut trace: Trace,
 ) -> Result[Option[Scoring], store.Error] {
-    let Some((documents, mean)) = corpus_of(tx, s.stats, mut trace)? else {
+    let Some((documents, mean)) = corpus_of(tx, scope, s.stats, mut trace)? else {
         return Ok(None)
     }
     // Each scored-clause term asked about: its slot in `terms`, None for a
@@ -3351,7 +3402,7 @@ fn clauses_scoring[K, V](
             let slot = match map.get(asked, term) {
                 Some(found) => clone(found),
                 None => {
-                    let df = document_frequency(tx, s.stats, clone(term), mut trace)?
+                    let df = document_frequency(tx, scope, s.stats, clone(term), mut trace)?
                     let found = if df == 0 {
                         None
                     } else {
@@ -3405,7 +3456,7 @@ fn scoring_of[K, V](
 ) -> Result[Option[Scoring], store.Error] {
     let mut clauses: List[Clause] = list.new()
     list.push(mut clauses, Should(string.from(text)))
-    clauses_scoring(tx, s, clauses, params, mut trace)
+    clauses_scoring(tx, s, Whole, clauses, params, mut trace)
 }
 
 /// The `k` best passages among the rows `tx` sees, best first, that the
@@ -3426,6 +3477,17 @@ pub fn query_boolean[K, V](
     query_traced_boolean(tx, s, clauses, k, params, filter, ordinal, allows, mut trace)
 }
 
+fn check_positions[K, V](s: Text[K, V], clauses: List[Clause]) -> Result[(), store.Error] {
+    if !s.derived.positional {
+        for clause in clauses {
+            if let Phrase(_) = view clause {
+                return Error(Missing(suffixed(s.name, ".positions")))
+            }
+        }
+    }
+    Ok(())
+}
+
 // `query_boolean`, counting the index rows it reads in `trace`.
 fn query_traced_boolean[K, V](
     tx: store.Tx,
@@ -3438,22 +3500,17 @@ fn query_traced_boolean[K, V](
     allows: scoped fn(K) -> bool,
     mut trace: Trace,
 ) -> Result[List[Hit[K]], store.Error] {
-    if !s.derived.positional {
-        for clause in clauses {
-            if let Phrase(_) = view clause {
-                return Error(Missing(suffixed(s.name, ".positions")))
-            }
-        }
-    }
+    check_positions(s, clauses)?
     if k == 0 {
         return Ok(list.new())
     }
-    let Some(take scoring) = clauses_scoring(tx, s, clauses, params, mut trace)? else {
+    let Some(take scoring) = clauses_scoring(tx, s, Whole, clauses, params, mut trace)? else {
         return Ok(list.new())
     }
     query_ranked(
         tx,
         s,
+        Whole,
         k,
         scoring,
         filter,
@@ -3481,16 +3538,41 @@ pub fn query_rarest[K, V](
     params: Bm25,
     qualify: scoped fn(K, u64) -> Result[Membership, store.Error],
 ) -> Result[List[Hit[K]], store.Error] {
+    scoped_query_rarest(tx, s, Whole, text, k, params, qualify)
+}
+
+pub fn query_rarest_visible[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
+    keys: List[K],
+    text: String,
+    k: u64,
+    params: Bm25,
+    qualify: scoped fn(K, u64) -> Result[Membership, store.Error],
+) -> Result[List[Hit[K]], store.Error] {
+    let scope = visible_rows(tx, s, keys)?
+    scoped_query_rarest(tx, s, scope, text, k, params, qualify)
+}
+
+fn scoped_query_rarest[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
+    scope: Scope,
+    text: String,
+    k: u64,
+    params: Bm25,
+    qualify: scoped fn(K, u64) -> Result[Membership, store.Error],
+) -> Result[List[Hit[K]], store.Error] {
     if k == 0 {
         return Ok(list.new())
     }
     let mut trace = no_trace()
-    let Some((documents, mean)) = corpus_of(tx, s.stats, mut trace)? else {
+    let Some((documents, mean)) = corpus_of(tx, scope, s.stats, mut trace)? else {
         return Ok(list.new())
     }
     let mut rarest: Option[(String, u64)] = None
     for take term in tokenize(s.analyzer, text) {
-        let df = document_frequency(tx, s.stats, clone(term), mut trace)?
+        let df = document_frequency(tx, scope, s.stats, clone(term), mut trace)?
         if df == 0 {
             return Ok(list.new())
         }
@@ -3519,6 +3601,7 @@ pub fn query_rarest[K, V](
     query_ranked(
         tx,
         s,
+        scope,
         k,
         scoring,
         Every,
@@ -3615,6 +3698,7 @@ fn by_ceiling(left: (f64, u64), right: (f64, u64)) -> Order {
 fn query_ranked[K, V](
     tx: store.Tx,
     s: Text[K, V],
+    scope: Scope,
     k: u64,
     scoring: Scoring,
     filter: Filter,
@@ -3623,6 +3707,12 @@ fn query_ranked[K, V](
     mut trace: Trace,
 ) -> Result[List[Hit[K]], store.Error] {
     let mut best: List[RankedHit[K]] = list.new()
+    if let Restricted(v) = scope {
+        for (raw, analysis) in v.rows {
+            score_analysis(mut best, k, s.derived.primary, scoring, raw, analysis, qualify)?
+        }
+        return Ok(ranked_hits(take best))
+    }
     let mut tail: std.set.Set[Bytes] = std.set.new()
     let mut resume: Option[Bytes] = None
     loop {

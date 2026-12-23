@@ -1,0 +1,256 @@
+type Answers = (List[List[search.Hit[u64]]], List[(String, f64)])
+
+fn visible_cases(db: store.Db, s: search.Text[u64, Doc], isolated: bool) -> Answers waits {
+    let Seen(
+        take found,
+    ) = result
+        .unwrap(store.look(
+        result.unwrap(store.reader(db)),
+        store.snapshot(db),
+        None,
+        (store.copy_env(s), isolated),
+        fn(tx, input) -> Answers {
+            let s = view input.0
+            let mut keys: List[u64] = list.new()
+            for i in 0u64 .. 16 {
+                list.push(mut keys, 15 - i)
+            }
+            list.push(mut keys, 0)
+            list.push(mut keys, 999)
+            let mut out: List[List[search.Hit[u64]]] = list.new()
+            let p = search.defaults()
+            for text in ["red blue", "+red -green", "\"red,blue\"", "reed"] {
+                let clauses = query_clauses(text)
+                let hits = if input.1 {
+                    search.query_boolean(
+                        tx,
+                        s,
+                        clauses,
+                        5,
+                        p,
+                        Every,
+                        scoped fn(id: u64) -> u64 {
+                            id
+                        },
+                        scoped fn(id: u64) -> bool {
+                            id != 3
+                        },
+                    )
+                } else {
+                    search.query_visible(
+                        tx,
+                        s,
+                        keys,
+                        clauses,
+                        5,
+                        p,
+                        scoped fn(
+                            id: u64,
+                            _passage: u64,
+                        ) -> Result[search.Membership, store.Error] {
+                            if id == 3 {
+                                Ok(Excluded)
+                            } else {
+                                Ok(Individual)
+                            }
+                        },
+                    )
+                }
+                list.push(mut out, result.unwrap(take hits))
+            }
+            let grouped = if input.1 {
+                search.query_groups(
+                    tx,
+                    s,
+                    "red blue",
+                    5,
+                    p,
+                    scoped fn(id: u64, _passage: u64) -> Result[search.Membership, store.Error] {
+                        Ok(Group("\(id / 2)"))
+                    },
+                )
+            } else {
+                search.query_visible(
+                    tx,
+                    s,
+                    keys,
+                    query_clauses("red blue"),
+                    5,
+                    p,
+                    scoped fn(id: u64, _passage: u64) -> Result[search.Membership, store.Error] {
+                        Ok(Group("\(id / 2)"))
+                    },
+                )
+            }
+            list.push(mut out, result.unwrap(take grouped))
+            for cap in 0u64 .. 2 {
+                let fuzzy = if input.1 {
+                    search.query_fuzzy(
+                        tx,
+                        s,
+                        "red",
+                        5,
+                        1,
+                        1,
+                        cap,
+                        p,
+                        scoped fn(_id: u64) -> bool {
+                            true
+                        },
+                    )
+                } else {
+                    search.query_fuzzy_visible(
+                        tx,
+                        s,
+                        keys,
+                        "red",
+                        5,
+                        1,
+                        1,
+                        cap,
+                        p,
+                        scoped fn(_id: u64) -> bool {
+                            true
+                        },
+                    )
+                }
+                let prefix = if input.1 {
+                    search.query_prefix(
+                        tx,
+                        s,
+                        "re",
+                        5,
+                        cap,
+                        p,
+                        scoped fn(_id: u64) -> bool {
+                            true
+                        },
+                    )
+                } else {
+                    search.query_prefix_visible(
+                        tx,
+                        s,
+                        keys,
+                        "re",
+                        5,
+                        cap,
+                        p,
+                        scoped fn(_id: u64) -> bool {
+                            true
+                        },
+                    )
+                }
+                if cap == 0 {
+                    let Error(TooManyExpansions(0)) = fuzzy else {
+                        fail("fuzzy cap")
+                    }
+                    let Error(TooManyExpansions(0)) = prefix else {
+                        fail("prefix cap")
+                    }
+                } else {
+                    list.push(mut out, result.unwrap(take fuzzy))
+                    list.push(mut out, result.unwrap(take prefix))
+                }
+            }
+            let rare = if input.1 {
+                search.query_rarest(
+                    tx,
+                    s,
+                    "red blue",
+                    5,
+                    p,
+                    scoped fn(_id: u64, _at: u64) -> Result[search.Membership, store.Error] {
+                        Ok(Individual)
+                    },
+                )
+            } else {
+                search.query_rarest_visible(
+                    tx,
+                    s,
+                    keys,
+                    "red blue",
+                    5,
+                    p,
+                    scoped fn(_id: u64, _at: u64) -> Result[search.Membership, store.Error] {
+                        Ok(Individual)
+                    },
+                )
+            }
+            list.push(mut out, result.unwrap(take rare))
+            let weights = if input.1 {
+                search.snippet_terms(tx, s, "red blue reed")
+            } else {
+                search.snippet_terms_visible(tx, s, keys, "red blue reed")
+            }
+            (take out, result.unwrap(take weights))
+        },
+    )) else {
+        fail("visible queries refused")
+    }
+    clone(found.value)
+}
+
+/// bug: unrelated rows affect scoring, top-k, term expansion or refusal.
+/// oracle: an independent database containing only the admitted rows.
+@test
+fn visible_corpus(clock: Clock, random: Random) -> Result[(), ()] waits {
+    let (take base, docs, s) = open_docs(clock, random, stop_the())
+    let (take twin, only, index) = open_docs(clock, random, stop_the())
+    let mut shared = take base
+    let mut private_db = take twin
+    let mut state = 0x7d16u64
+    let mut rows: List[Step] = list.new()
+    for i in 0u64 .. 16 {
+        let body = if i < 6 {
+            string.from("red blue\nred blue")
+        } else {
+            draw_body(mut state)
+        }
+        list.push(mut rows, Put(i, take body))
+    }
+    let _ = result.unwrap(run_query(mut private_db, only, index, clone(rows), "red", 5))
+    project_idle(mut private_db)
+    let (oracle, expected_weights) = visible_cases(private_db, index, true)
+    for round in 0u64 .. 3 {
+        for i in 16u64 .. 96 {
+            if round == 2 {
+                list.push(mut rows, Delete(i))
+            } else if round == 1 {
+                list.push(mut rows, Put(i, draw_body(mut state)))
+            } else {
+                list.push(mut rows, Put(i, "red red red reed read rest"))
+            }
+        }
+        let _ = result.unwrap(run_query(mut shared, docs, s, clone(rows), "red", 5))
+        list.clear(mut rows)
+        project_idle(mut shared)
+        if round == 1 {
+            result.unwrap(search.rebuild(mut shared, s))
+            let _ = result.unwrap(store.index_build_step(mut shared, 1))
+        }
+        let (actual, weights) = visible_cases(shared, s, false)
+        if round == 1 {
+            while let Some(_) = result.unwrap(store.index_build_step(mut shared, 7)) {}
+            project_idle(mut shared)
+        }
+        for i in 0u64 .. list.len(expected_weights) {
+            if weights[i].0 != expected_weights[i].0
+                || float.to_bits64(weights[i].1) != float.to_bits64(expected_weights[i].1) {
+                fail("snippet weights changed")
+            }
+        }
+        for i in 0u64 .. list.len(oracle) {
+            if !same_ranking(actual[i], oracle[i]) {
+                fail("visible ranking changed in case \(i)")
+            }
+            for j in 0u64 .. list.len(oracle[i]) {
+                if float.to_bits64(actual[i][j].score) != float.to_bits64(oracle[i][j].score) {
+                    fail("visible score bits changed")
+                }
+            }
+        }
+    }
+    result.unwrap(store.close(take shared))
+    result.unwrap(store.close(take private_db))
+    Ok(())
+}

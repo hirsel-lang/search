@@ -6,6 +6,30 @@ table by BM25 (`hirsel.ai/search@1`) and by nearest neighbor
 transaction and fuses them; `hybrid.fuse` fuses ranked key lists by exact
 reciprocal rank fusion and reads no store.
 
+## Visibility and citations
+
+Prefer one Store database and index set per tenant. `Filter` and
+`allows` are relevance filters. Whole-corpus scores and IVF probes can
+depend on rows outside those filters.
+
+For finer access rules call
+`hybrid.query_visible(tx, s, table, keys, space, text, q, k, params, fusion, read)`.
+The text index must belong to `table`. Supply the keys authorized in this
+snapshot, a `vector.Space`, a `vector.Embedding` query and a reader
+returning the source revision and optional `vector.Stored` for each row.
+Both legs see the same key set. Only current embeddings of the right
+space can rank. A row without a current embedding can still match text.
+
+Each `VisibleHit` gives the key, source revision, best matching passage
+ordinal (`None` for a vector-only hit), both ranks and the fused score.
+Resolve citations in this transaction or recheck authorization and
+revision before displaying source text later. Retrieve a page ending
+at rank k by asking for k and dropping the earlier hits. Both legs are
+complete before fusion, so earlier pages keep their order and scores
+on the same snapshot. A change to permissions requires a new query.
+Each leg reads the visible keys directly. Timing can vary with other
+data in the Store.
+
 ## Dual-leg queries
 
 Call `hybrid.query(tx, key, s, ann, text, q, k, params, fusion, filter,

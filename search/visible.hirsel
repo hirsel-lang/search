@@ -1,0 +1,99 @@
+// A transaction-local view. Never attach a materialized corpus to a handle
+// that could survive a change in permissions or a new snapshot.
+type Scope = Whole | Restricted(Visible)
+
+type Visible {
+    tokens: u64,
+    passages: u64,
+    frequencies: Map[String, u64],
+    vocabulary: List[String],
+    rows: List[(Bytes, Analysis)]
+}
+
+fn word_order(left: String, right: String) -> Order {
+    list.compare_bytes(string.as_bytes(left), string.as_bytes(right))
+}
+
+fn visible_rows[K, V](tx: store.Tx, s: Text[K, V], keys: List[K]) -> Result[Scope, store.Error] {
+    let mut seen: std.set.Set[Bytes] = std.set.new()
+    let mut rows: List[(Bytes, Analysis)] = list.new()
+    let mut frequencies: Map[String, u64] = map.new()
+    let mut vocabulary: List[String] = list.new()
+    let mut tokens = 0u64
+    let mut passages = 0u64
+    for key in keys {
+        let raw = key_bytes(s.derived.primary, key)
+        if !std.set.insert(mut seen, clone(raw)) {
+            continue
+        }
+        let Some(take row) = store.fetch(tx, s.docs, key)? else {
+            continue
+        }
+        let a = analysis_of((code.callable(s.derived.terms))(key, row))?
+        passages += list.len(a.passages)
+        for (_, length) in a.passages {
+            tokens += length
+        }
+        for (word, occurs) in a.terms {
+            let previous = match map.get(frequencies, word) {
+                Some(n) => n,
+                None => {
+                    list.push(mut vocabulary, clone(word))
+                    0u64
+                },
+            }
+            map.insert(mut frequencies, clone(word), previous + list.len(occurs))
+        }
+        list.push(mut rows, (take raw, take a))
+    }
+    std.list.sort(mut vocabulary, word_order)
+    Ok(Restricted(Visible(
+        tokens: tokens,
+        passages: passages,
+        frequencies: take frequencies,
+        vocabulary: take vocabulary,
+        rows: take rows,
+    )))
+}
+
+/// Rank only authorized keys, with statistics over those same rows.
+/// Use one Should for plain text. The qualifier can group or narrow hits.
+pub fn query_visible[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
+    keys: List[K],
+    clauses: List[Clause],
+    k: u64,
+    params: Bm25,
+    qualify: scoped fn(K, u64) -> Result[Membership, store.Error],
+) -> Result[List[Hit[K]], store.Error] {
+    check_positions(s, clauses)?
+    if k == 0 {
+        return Ok(list.new())
+    }
+    let scope = visible_rows(tx, s, keys)?
+    let mut trace = no_trace()
+    let Some(take scoring) = clauses_scoring(tx, s, scope, clauses, params, mut trace)? else {
+        return Ok(list.new())
+    }
+    query_ranked(
+        tx,
+        s,
+        scope,
+        k,
+        scoring,
+        Every,
+        scoped fn(_key: K) -> u64 {
+            0
+        },
+        qualify,
+        mut trace,
+    )
+}
+
+/// Check that a second retrieval leg reads this index's source.
+pub fn indexes[K, V](s: Text[K, V], table: store.Table[K, V]) -> bool {
+    let (a, t) = store.table_identity(s.docs)
+    let (b, u) = store.table_identity(table)
+    a.hi == b.hi && a.lo == b.lo && t == u
+}

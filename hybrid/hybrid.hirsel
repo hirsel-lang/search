@@ -292,7 +292,7 @@ type Row[K] {
     lexical: u64,
     lexical_score: f64,
     vector: u64,
-    vector_score: i64
+    vector_score: f64
 }
 
 fn admitted[K](filter: vector.Filter, ordinal: scoped fn(K) -> u64, key: K) -> bool {
@@ -312,6 +312,8 @@ fn calibrated(present: bool, x: f64, low: f64, high: f64) -> f64 {
         0.0
     } else if float.eq(high, low) {
         1.0
+    } else if !std.float.is_finite(high - low) {
+        (0.5 * x - 0.5 * low) / (0.5 * high - 0.5 * low)
     } else {
         (x - low) / (high - low)
     }
@@ -357,17 +359,11 @@ pub fn query[K, V](
     filter: vector.Filter,
     ordinal: scoped fn(K) -> u64,
 ) -> Result[List[Fused[K]], QueryError] {
-    if let Calibrated(lexical, nearest) = fusion {
-        if !std.float.is_finite(lexical)
-            || !std.float.is_finite(nearest)
-            || float.lt(lexical, 0.0)
-            || float.lt(nearest, 0.0) {
-            return Error(Weights)
-        }
+    if !valid_weights(fusion) {
+        return Error(Weights)
     }
-    let mut hits: List[Fused[K]] = list.new()
     if k == 0 {
-        return Ok(take hits)
+        return Ok(list.new())
     }
     let wide = depth(k)
     let lexical_hits = search.query_groups(
@@ -392,6 +388,31 @@ pub fn query[K, V](
         Ivf(v, probes) => vector.query_ivf(tx, v, q, wide, probes, clone(filter)),
     }
         ?=> |e| Vector(e)
+    let mut neighbors: List[vector.Neighbor[K]] = list.new()
+    for take vector.Hit(key: take row, score: score) in take nearest {
+        list.push(mut neighbors, vector.Neighbor(key: take row, score: float.from_int(score)))
+    }
+    Ok(combine(key, take lexical_hits, take neighbors, k, fusion))
+}
+
+fn valid_weights(fusion: Fusion) -> bool {
+    if let Calibrated(a, b) = fusion {
+        return std.float.is_finite(a)
+            && std.float.is_finite(b)
+            && !float.lt(a, 0.0)
+            && !float.lt(b, 0.0)
+    }
+    true
+}
+
+fn combine[K](
+    key: std.codec.Key[K],
+    take lexical_hits: List[search.Hit[K]],
+    take nearest: List[vector.Neighbor[K]],
+    k: u64,
+    fusion: Fusion,
+) -> List[Fused[K]] {
+    let mut hits: List[Fused[K]] = list.new()
     let mut slots: Map[Bytes, u64] = map.new()
     let mut rows: List[Row[K]] = list.new()
     let mut rank = 0u64
@@ -409,12 +430,12 @@ pub fn query[K, V](
                 lexical: rank,
                 lexical_score: score,
                 vector: 0,
-                vector_score: 0,
+                vector_score: 0.0,
             ),
         )
     }
     rank = 0
-    for take vector.Hit(key: take row, score: score) in take nearest {
+    for take vector.Neighbor(key: take row, score: score) in take nearest {
         rank += 1
         let mut raw: Bytes = list.new()
         std.codec.encode_key(key, mut raw, row)
@@ -488,7 +509,7 @@ pub fn query[K, V](
                     first = false
                 }
                 if row.vector != 0 {
-                    let x: f64 = float.from_int(row.vector_score)
+                    let x: f64 = row.vector_score
                     if near_first || float.lt(x, near_low) {
                         near_low = x
                     }
@@ -501,12 +522,7 @@ pub fn query[K, V](
             let mut scored: List[(f64, Row[K])] = list.with_capacity(list.len(rows))
             for take row in take rows {
                 let l = calibrated(row.lexical != 0, row.lexical_score, low, high)
-                let v = calibrated(
-                    row.vector != 0,
-                    float.from_int(row.vector_score),
-                    near_low,
-                    near_high,
-                )
+                let v = calibrated(row.vector != 0, row.vector_score, near_low, near_high)
                 list.push(mut scored, (lexical * l + nearer * v, take row))
             }
             std.list.sort(mut scored, by_score)
@@ -518,10 +534,109 @@ pub fn query[K, V](
             }
         },
     }
-    Ok(take hits)
+    take hits
 }
 
 fn fused[K](take row: Row[K], score: f64) -> Fused[K] {
     let Row(key: take key, passage: passage, lexical: lexical, vector: nearer, ..) = take row
     Fused(key: take key, passage: passage, lexical: lexical, vector: nearer, score: score)
+}
+
+pub type VisibleError = Store(store.Error) | Embedding(vector.EmbeddingError) | Weights | Source
+
+pub type VisibleHit[K] {
+    key: K,
+    source_revision: u64,
+    passage: Option[u64],
+    lexical: u64,
+    vector: u64,
+    score: f64
+}
+
+/// Fuse complete legs over one authorized set so that increasing k on
+/// the same snapshot preserves every earlier page.
+pub fn query_visible[K, V](
+    tx: store.Tx,
+    s: search.Text[K, V],
+    table: store.Table[K, V],
+    keys: List[K],
+    space: vector.Space,
+    text: String,
+    q: vector.Embedding,
+    k: u64,
+    params: search.Bm25,
+    fusion: Fusion,
+    read: scoped fn(K, V) -> (u64, Option[vector.Stored]),
+) -> Result[List[VisibleHit[K]], VisibleError] {
+    if !search.indexes(s, table) {
+        return Error(Source)
+    }
+    if !valid_weights(fusion) {
+        return Error(Weights)
+    }
+    let key = store.key_codec(table)
+    let mut revisions: Map[Bytes, u64] = map.new()
+    let nearest = vector.query_visible(
+        tx,
+        table,
+        keys,
+        space,
+        q,
+        list.len(keys),
+        scoped fn(id: K, value: V) -> (u64, Option[vector.Stored]) {
+            let (revision, take stored) = read(id, value)
+            let mut raw: Bytes = list.new()
+            std.codec.encode_key(key, mut raw, id)
+            map.insert(mut revisions, take raw, revision)
+            (revision, take stored)
+        },
+    )
+        ?=> |e| Embedding(e)
+    let mut clauses: List[search.Clause] = list.new()
+    list.push(mut clauses, Should(string.from(text)))
+    let lexical = search.query_visible(
+        tx,
+        s,
+        keys,
+        clauses,
+        list.len(keys),
+        params,
+        scoped fn(id: K, _passage: u64) -> Result[search.Membership, store.Error] {
+            let mut raw: Bytes = list.new()
+            std.codec.encode_key(key, mut raw, id)
+            Ok(Group(std.hex.encode(raw)))
+        },
+    )
+        ?=> |e| Store(e)
+    let ranked = combine(key, take lexical, take nearest, k, fusion)
+    let mut out: List[VisibleHit[K]] = list.new()
+    for take Fused(
+        key: take id,
+        passage: passage,
+        lexical: l,
+        vector: v,
+        score: score,
+    ) in take ranked {
+        let mut raw: Bytes = list.new()
+        std.codec.encode_key(key, mut raw, id)
+        let Some(revision) = map.get(revisions, raw) else {
+            return Error(Source)
+        }
+        list.push(
+            mut out,
+            VisibleHit(
+                key: take id,
+                source_revision: revision,
+                passage: if l == 0 {
+                    None
+                } else {
+                    Some(passage)
+                },
+                lexical: l,
+                vector: v,
+                score: score,
+            ),
+        )
+    }
+    Ok(take out)
 }
