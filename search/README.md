@@ -1,7 +1,7 @@
 # Lexical search
 
 Install this package with `hirsel add github:hirsel-lang/search/search`.
-Hirsel 0.5.0 or later supplies `std@1` and `store@1`.
+Hirsel 0.5.2 or later supplies `std@1` and `store@1`.
 
 `hirsel.ai/search@1/search` ranks the rows of a `store` table by BM25. This is form B
 of a search index (STORE-SPEC §1.2 "Search form B"): a store aggregate of
