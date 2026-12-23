@@ -21,30 +21,55 @@ fn visible_rows[K, V](tx: store.Tx, s: Text[K, V], keys: List[K]) -> Result[Scop
     let mut vocabulary: List[String] = list.new()
     let mut tokens = 0u64
     let mut passages = 0u64
-    for key in keys {
-        let raw = key_bytes(s.derived.primary, key)
-        if !std.set.insert(mut seen, clone(raw)) {
-            continue
-        }
-        let Some(take row) = store.fetch(tx, s.docs, key)? else {
-            continue
-        }
-        let a = analysis_of((code.callable(s.derived.terms))(key, row))?
-        passages += list.len(a.passages)
-        for (_, length) in a.passages {
-            tokens += length
-        }
-        for (word, occurs) in a.terms {
-            let previous = match map.get(frequencies, word) {
-                Some(n) => n,
-                None => {
-                    list.push(mut vocabulary, clone(word))
-                    0u64
-                },
+    let mut at = 0u64
+    while at < list.len(keys) limit list.len(keys) {
+        let mut group: List[K] = list.new()
+        let mut labels: List[Bytes] = list.new()
+        let end = order.min(at + 128, list.len(keys))
+        for j in at .. end {
+            let key = view keys[j]
+            let raw = key_bytes(s.derived.primary, key)
+            if std.set.insert(mut seen, clone(raw)) {
+                list.push(mut group, clone(key))
+                list.push(mut labels, take raw)
             }
-            map.insert(mut frequencies, clone(word), previous + list.len(occurs))
         }
-        list.push(mut rows, (take raw, take a))
+        at = end
+        let batch = store.fetch_many(tx, s.docs, group)
+        if let Error(Missed) = batch {
+            return Error(Missed)
+        }
+        for i in 0 .. list.len(group) {
+            let key = view group[i]
+            // On a batch error, an earlier row's own error still takes precedence.
+            let single = match view batch {
+                Ok(_) => None,
+                Error(_) => store.fetch(tx, s.docs, key)?,
+            }
+            let selected = match view batch {
+                Ok(values) => view values[i],
+                Error(_) => view single,
+            }
+            let Some(row) = selected else {
+                continue
+            }
+            let a = analysis_of((code.callable(s.derived.terms))(key, row))?
+            passages += list.len(a.passages)
+            for (_, length) in a.passages {
+                tokens += length
+            }
+            for (word, occurs) in a.terms {
+                let previous = match map.get(frequencies, word) {
+                    Some(n) => n,
+                    None => {
+                        list.push(mut vocabulary, clone(word))
+                        0u64
+                    },
+                }
+                map.insert(mut frequencies, clone(word), previous + list.len(occurs))
+            }
+            list.push(mut rows, (clone(labels[i]), take a))
+        }
     }
     std.list.sort(mut vocabulary, word_order)
     Ok(Restricted(Visible(

@@ -15,6 +15,9 @@ fn visible_cases(db: store.Db, s: search.Text[u64, Doc], isolated: bool) -> Answ
             for i in 0u64 .. 16 {
                 list.push(mut keys, 15 - i)
             }
+            for key in 1000u64 .. 1128 {
+                list.push(mut keys, key)
+            }
             list.push(mut keys, 0)
             list.push(mut keys, 999)
             let mut out: List[List[search.Hit[u64]]] = list.new()
