@@ -46,8 +46,8 @@ pkg_v1.Lock(
         ("hirsel.ai/vector@1", LockRow(
             kind: Published(
                 version: "1.0.3",
-                root: "sha256:333fd1dc4ea9480b8e84478406092a4c3931259cc3d904f15dde89ec3d516414",
-                source: Git(url: "https://github.com/hirsel-lang/vector", rev: "7b6690948beacd6ff076d62d0881ba5df4cc1298"),
+                root: "sha256:b0d0414897d13b1348772cc4273176e3aff732c141c0b5ab8e18d022423f5648",
+                source: Git(url: "https://github.com/hirsel-lang/vector", rev: "623cad4daed1637954075bf0fa168a593a622b7e"),
             ),
             edges: ["std@1", "store@1"],
         )),
