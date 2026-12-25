@@ -54,7 +54,7 @@ fn visible_rows[K, V](
         for key in list.slice(keys, start, stop) {
             let raw = key_bytes(s.derived.primary, key)
             if std.set.insert(mut seen, clone(raw)) {
-                list.push(mut distinct, clone(key))
+                list.push(mut distinct, std.codec.decode_key(s.derived.primary, raw) ?=> Decode)
                 list.push(mut labels, take raw)
             }
         }
