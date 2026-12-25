@@ -52,7 +52,8 @@ jobs:
         hirsel.ai/search@1/tests/sparse_filter_ranks_filtered_rows
         hirsel.ai/search@1/tests/term_bound_drops_long_terms
         hirsel.ai/search@1/tests/visible_corpus
+        hirsel.ai/search@1/tests/win8_differential_oracle_law
         hirsel.ai/hybrid@1/tests/dual_leg_query_fuses_oversampled_legs
         hirsel.ai/hybrid@1/tests/hand_fusions
         hirsel.ai/hybrid@1/tests/visible_pages
-      floors: '{"search --grant Clock --grant Random --grant Tasks --grant Fs": 26, "hybrid --grant Clock --grant Random": 3}'
+      floors: '{"search --grant Clock --grant Random --grant Tasks --grant Fs": 27, "hybrid --grant Clock --grant Random": 3}'

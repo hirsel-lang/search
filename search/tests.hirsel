@@ -1296,6 +1296,7 @@ fn tiered_look(
         reads.metas,
         reads.fences,
         reads.blocks,
+        reads.docs,
         reads.filters,
         reads.mentions,
         reads.positions,
@@ -1308,6 +1309,7 @@ fn tiered_look(
         + reads.metas
         + reads.fences
         + reads.blocks
+        + reads.docs
         + reads.filters
         + reads.mentions
         + reads.positions
@@ -1395,6 +1397,7 @@ fn check_index(mut db: store.Db, text: search.Text[u64, Doc]) waits {
         None,
         store.copy_env(text),
         fn(mut tx, t) -> Result[(u64, u64), store.Error] {
+            let _ = search.check_inline_block_sizes(tx, t)?
             search.check_integrity(tx, t)?
             Ok((list.len(search.generation_ids(tx, t)?), search.folded_rows(tx, t)?))
         },
@@ -3232,8 +3235,9 @@ fn posting_block_varint_refuses_tenth_octet_overflow(
             }
         }
     }
-    // One unit of one posting; the passage column holds the bad exception.
-    let head = b"\x01\x01\x00\x01\x00\x01"
+    // One unit of one posting with passage column present (flags = 2);
+    // the passage column holds the bad exception.
+    let head = b"\x01\x01\x00\x02"
     let plain = b"\x00\x00\x00"
     for column in [
         b"\x00\x00\x01\x01\x00\x01",
@@ -3249,6 +3253,25 @@ fn posting_block_varint_refuses_tenth_octet_overflow(
             MigrationFault,
         ) = look_query(db, store.snapshot(db), docs, text, "red", 1, params, Anyone) {} else {
             fail("query accepted a malformed column exception")
+        }
+    }
+    // Two units of one posting each (flags = 0); the docID-delta column holds
+    // the bad exception.
+    let doc_head = b"\x02\x02\x00\x00"
+    for column in [
+        b"\x00\x00\x01\x01\x00\x01",
+        b"\x00\x00\x01\x00\x00\x00",
+        b"\x3c\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1f",
+    ] {
+        let mut packed: Bytes = clone(doc_head)
+        list.append(mut packed, column)
+        list.append(mut packed, plain)
+        list.append(mut packed, plain)
+        search.replace_packed(mut db, text, "red", take packed)?
+        if let Error(
+            MigrationFault,
+        ) = look_query(db, store.snapshot(db), docs, text, "red", 1, params, Anyone) {} else {
+            fail("query accepted a malformed docID column exception")
         }
     }
     Ok(())
@@ -3455,6 +3478,18 @@ fn inline_split_crossings(clock: Clock, random: Random) -> Result[(), ()] waits 
         if i % 3 == 0 {
             string.push(mut body, " red")
         }
+        // Multiple passages of `red` per row ensure `red` splits past 20
+        // inline-sized blocks and coarsens its fences row even with dense u32
+        // docIDs.
+        for p in 0u64 .. 22 {
+            string.push(mut body, "\nred")
+            if (i + p) % 4 == 0 {
+                string.push(mut body, " red")
+            }
+            if (i + p) % 5 == 0 {
+                string.push(mut body, " pad extra")
+            }
+        }
         list.push(mut steps, (i, Some(clone(body))))
         model[i] = Some(take body)
     }
@@ -3503,6 +3538,12 @@ fn inline_split_crossings(clock: Clock, random: Random) -> Result[(), ()] waits 
     for i in 300u64 .. 700 {
         let mut body = string.from("red\nsolo")
         string.push(mut body, "\(i)")
+        for p in 0u64 .. 16 {
+            string.push(mut body, "\nred")
+            if (i + p) % 3 == 0 {
+                string.push(mut body, " red")
+            }
+        }
         list.push(mut more, (i, Some(clone(body))))
         model[i] = Some(take body)
     }
@@ -3520,5 +3561,677 @@ fn inline_split_crossings(clock: Clock, random: Random) -> Result[(), ()] waits 
         fail("search crossings: red did not stay split")
     }
     result.unwrap(store.close(take db))
+    Ok(())
+}
+
+// Draws a multi-passage body over a 16-word vocabulary with prefix and 1-edit
+// neighbors, stop words, occasional empty docs, and varied lengths so queries
+// exercise all Bloom filter sizes, tie-breaking, phrases, prefix, and fuzzy.
+fn win8_draw_body(mut state: u64) -> String {
+    let words: Inline[
+        String,
+        16,
+    ] = [
+        string.from("red"),
+        string.from("bed"),
+        string.from("blue"),
+        string.from("blur"),
+        string.from("green"),
+        string.from("greed"),
+        string.from("gold"),
+        string.from("bold"),
+        string.from("alpha"),
+        string.from("alpine"),
+        string.from("altar"),
+        string.from("beta"),
+        string.from("betel"),
+        string.from("gamma"),
+        string.from("delta"),
+        string.from("the"),
+    ]
+    let mode = draw(mut state) % 16
+    if mode == 0 {
+        return string.from("the")
+    }
+    if mode == 1 {
+        return string.new()
+    }
+    let count = if mode == 2 {
+        32 + draw(mut state) % 48
+    } else {
+        2 + draw(mut state) % 10
+    }
+    let mut body = string.new()
+    for i in 0u64 .. count {
+        if i > 0 {
+            string.push(
+                mut body,
+                if draw(mut state) % 5 == 0 {
+                    "\n"
+                } else {
+                    " "
+                },
+            )
+        }
+        string.push(mut body, words[draw(mut state) % 16])
+    }
+    take body
+}
+
+fn win8_check_inline[K, V](mut db: store.Db, text: search.Text[K, V], tag: String) waits {
+    let ran = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        store.copy_env(text),
+        fn(mut tx, t) -> Result[(u64, u64), store.Error] {
+            let counts = search.check_inline_block_sizes(tx, t)?
+            search.check_integrity(tx, t)?
+            Ok(counts)
+        },
+    ))
+    let Committed(take done) = take ran else {
+        fail("win8 oracle (\(tag)): inline/integrity check did not commit")
+    }
+    let (blocks, max_block) = done.value
+    if blocks == 0 || max_block > 896u64 {
+        fail("win8 oracle (\(tag)): inline block invariant failed")
+    }
+}
+
+fn win8_look_bool(
+    db: store.Db,
+    snap: store.Snapshot,
+    text: search.Text[u64, Doc],
+    q: String,
+    k: u64,
+) -> List[search.Hit[u64]] waits {
+    let read = result.unwrap(store.reader(db))
+    let looked = result
+        .unwrap(store.look(
+        read,
+        snap,
+        None,
+        (store.copy_env(text), store.copy_env(q), k),
+        fn(tx, input) -> Found {
+            search.query_boolean(
+                tx,
+                input.0,
+                query_clauses(input.1),
+                input.2,
+                search.defaults(),
+                search.Every,
+                scoped fn(_id: u64) -> u64 {
+                    0
+                },
+                scoped fn(_id: u64) -> bool {
+                    true
+                },
+            )
+        },
+    ))
+    let Seen(take seen) = take looked else {
+        fail("win8 oracle: boolean look did not run")
+    }
+    result.unwrap(clone(seen.value))
+}
+
+fn win8_look_filtered(
+    db: store.Db,
+    snap: store.Snapshot,
+    text: search.Text[u64, Doc],
+    q: String,
+    k: u64,
+    bits: std.bitset.BitSet,
+) -> List[search.Hit[u64]] waits {
+    let read = result.unwrap(store.reader(db))
+    let looked = result
+        .unwrap(store.look(
+        read,
+        snap,
+        None,
+        (store.copy_env(text), store.copy_env(q), k, clone(bits)),
+        fn(tx, input) -> Found {
+            search.query_filtered(
+                tx,
+                input.0,
+                input.1,
+                input.2,
+                search.defaults(),
+                Only(clone(input.3)),
+                scoped fn(key: u64) -> u64 {
+                    key
+                },
+                scoped fn(_id: u64) -> bool {
+                    true
+                },
+            )
+        },
+    ))
+    let Seen(take seen) = take looked else {
+        fail("win8 oracle: filtered look did not run")
+    }
+    result.unwrap(clone(seen.value))
+}
+
+fn win8_look_prefix(
+    db: store.Db,
+    snap: store.Snapshot,
+    text: search.Text[u64, Doc],
+    q: String,
+    k: u64,
+) -> List[search.Hit[u64]] waits {
+    let read = result.unwrap(store.reader(db))
+    let looked = result
+        .unwrap(store.look(
+        read,
+        snap,
+        None,
+        (store.copy_env(text), store.copy_env(q), k),
+        fn(tx, input) -> Result[List[search.Hit[u64]], search.FuzzyError] {
+            search.query_prefix(
+                tx,
+                input.0,
+                input.1,
+                input.2,
+                64,
+                search.defaults(),
+                scoped fn(_id: u64) -> bool {
+                    true
+                },
+            )
+        },
+    ))
+    let Seen(take seen) = take looked else {
+        fail("win8 oracle: prefix look did not run")
+    }
+    result.unwrap(clone(seen.value))
+}
+
+fn win8_look_fuzzy(
+    db: store.Db,
+    snap: store.Snapshot,
+    text: search.Text[u64, Doc],
+    q: String,
+    k: u64,
+) -> List[search.Hit[u64]] waits {
+    let read = result.unwrap(store.reader(db))
+    let looked = result
+        .unwrap(store.look(
+        read,
+        snap,
+        None,
+        (store.copy_env(text), store.copy_env(q), k),
+        fn(tx, input) -> Result[List[search.Hit[u64]], search.FuzzyError] {
+            search.query_fuzzy(
+                tx,
+                input.0,
+                input.1,
+                input.2,
+                1,
+                0,
+                64,
+                search.defaults(),
+                scoped fn(_id: u64) -> bool {
+                    true
+                },
+            )
+        },
+    ))
+    let Seen(take seen) = take looked else {
+        fail("win8 oracle: fuzzy look did not run")
+    }
+    result.unwrap(clone(seen.value))
+}
+
+fn win8_check_snapshot(
+    db: store.Db,
+    snap: store.Snapshot,
+    docs: Docs,
+    text: search.Text[u64, Doc],
+    model: List[Option[String]],
+    tag: String,
+) waits {
+    // 1. Plain single-term, multi-term, stop-word, and missing-term queries
+    // across exact tie-breaking cutoffs k = 1, 3, 7, 100.
+    for q in ["red", "red blue", "alpha beta gamma", "gold delta bold", "the", "missing"] {
+        let ranking = model_ranking(model, q)
+        for k in [1u64, 3u64, 7u64, 100u64] {
+            let hits = result
+                .unwrap(look_query(
+                db,
+                snap,
+                docs,
+                text,
+                string.from(q),
+                k,
+                search.defaults(),
+                Anyone,
+            ))
+            if !exact(hits, ranking, k) {
+                fail("win8 oracle (\(tag)): query '\(q)' k=\(k) differs from brute-force BM25")
+            }
+        }
+    }
+    // 2. Boolean & positional phrase queries (Must, Should, MustNot, Phrase).
+    for q in ["+red -green", "\"red,blue\" alpha", "\"alpha,beta\" -gamma", "+gold -gold"] {
+        let ranking = model_ranking(model, q)
+        for k in [1u64, 5u64, 100u64] {
+            let hits = win8_look_bool(db, snap, text, string.from(q), k)
+            if !exact(hits, ranking, k) {
+                fail("win8 oracle (\(tag)): boolean '\(q)' k=\(k) differs from brute-force BM25")
+            }
+        }
+    }
+    // 3. Filtered query spanning published and tail keys via BitSet.
+    let mut bits = std.bitset.new(list.len(model))
+    for id in 0u64 .. list.len(model) {
+        if id % 7 == 0 || id % 13 == 2 {
+            std.bitset.set(mut bits, id)
+        }
+    }
+    let filtered_q = string.from("red alpha blue")
+    let mut expected_filtered: List[(u64, u64, f64)] = list.new()
+    for (key, passage, score) in model_ranking(model, filtered_q) {
+        if std.bitset.get(bits, key) {
+            list.push(mut expected_filtered, (key, passage, score))
+        }
+    }
+    for k in [1u64, 5u64, 100u64] {
+        let hits = win8_look_filtered(db, snap, text, clone(filtered_q), k, clone(bits))
+        if !exact(hits, expected_filtered, k) {
+            fail("win8 oracle (\(tag)): filtered query k=\(k) differs from brute-force BM25")
+        }
+    }
+    // 4. Prefix queries verified against brute-force spelled-out completions.
+    for (
+        pq,
+        spelled,
+    ) in [("red al", "red alpha alpine altar"), ("bl", "blue blur"), ("be", "bed beta betel")] {
+        let hits = win8_look_prefix(db, snap, text, string.from(pq), 100)
+        let ranking = model_ranking(model, spelled)
+        if !exact(hits, ranking, 100) {
+            fail("win8 oracle (\(tag)): prefix '\(pq)' differs from spelled-out brute-force BM25")
+        }
+    }
+    // 5. Fuzzy queries: exact tier precedes 1-edit tier with no duplicate
+    // (key, passage) hits, matching the union of exact ("red") and 1-edit ("bed").
+    for (exact_term, edit_term) in [("red", "bed"), ("gold", "bold")] {
+        let hits = win8_look_fuzzy(db, snap, text, string.from(exact_term), 500)
+        let exact_rank = model_ranking(model, exact_term)
+        let edit_rank = model_ranking(model, edit_term)
+        let mut expected_keys: List[(u64, u64)] = list.new()
+        for (key, passage, _) in exact_rank {
+            list.push(mut expected_keys, (key, passage))
+        }
+        for (key, passage, _) in edit_rank {
+            let mut dup = false
+            for (ek, ep) in expected_keys {
+                if ek == key && ep == passage {
+                    dup = true
+                    break
+                }
+            }
+            if !dup {
+                list.push(mut expected_keys, (key, passage))
+            }
+        }
+        if list.len(hits) != list.len(expected_keys) {
+            fail("win8 oracle (\(tag)): fuzzy '\(exact_term)' hit count differs from oracle")
+        }
+        for i in 0u64 .. list.len(exact_rank) {
+            if hits[i].key != exact_rank[i].0 || hits[i].passage != exact_rank[i].1 {
+                fail("win8 oracle (\(tag)): fuzzy '\(exact_term)' exact tier differs from oracle")
+            }
+        }
+        for i in list.len(exact_rank) .. list.len(hits) {
+            if hits[i].key != expected_keys[i].0 || hits[i].passage != expected_keys[i].1 {
+                fail("win8 oracle (\(tag)): fuzzy '\(exact_term)' 1-edit tier differs from oracle")
+            }
+        }
+    }
+}
+
+fn win8_article_ranking(model: List[Option[Article]], q: String) -> List[(u64, u64, f64)] {
+    let analyzer = search.tokenizer(list.new())
+    let query_terms = search.tokenize(analyzer, q)
+    let mut total = 0u64
+    let mut present_count = 0u64
+    let mut rows: List[(u64, u64, List[(String, u64)])] = list.new()
+    for key in 0u64 .. list.len(model) {
+        if let Some(art) = view model[key] {
+            present_count += 1
+            let title_toks = search.tokenize(analyzer, art.title)
+            let body_toks = search.tokenize(analyzer, art.body)
+            let length = list.len(title_toks) * 3 + list.len(body_toks)
+            total += length
+            let mut counts: Map[String, u64] = map.new()
+            for tok in title_toks {
+                let prev = std.map.get_or(counts, tok, 0u64)
+                map.insert(mut counts, clone(tok), prev + 3)
+            }
+            for tok in body_toks {
+                let prev = std.map.get_or(counts, tok, 0u64)
+                map.insert(mut counts, clone(tok), prev + 1)
+            }
+            let mut pairs: List[(String, u64)] = list.new()
+            for (term, tf) in counts {
+                list.push(mut pairs, (clone(term), tf))
+            }
+            list.push(mut rows, (key, length, take pairs))
+        }
+    }
+    let mut ranking: List[(u64, u64, f64)] = list.new()
+    if total == 0 || present_count == 0 {
+        return take ranking
+    }
+    let n: f64 = float.from_int(present_count)
+    let mean = float.from_int(total) / n
+    let mut dedup: List[String] = list.new()
+    for term in query_terms {
+        if !holds_token(dedup, term) {
+            list.push(mut dedup, clone(term))
+        }
+    }
+    let mut weights: List[f64] = list.new()
+    for term in dedup {
+        let mut df = 0u64
+        for (_, _, pairs) in rows {
+            for (held, _) in pairs {
+                if held == term {
+                    df += 1
+                    break
+                }
+            }
+        }
+        let found: f64 = float.from_int(df)
+        let absent: f64 = float.from_int(present_count - df)
+        list.push(mut weights, float.log1p((absent + 0.5) / (found + 0.5)))
+    }
+    for (key, length, pairs) in rows {
+        let size: f64 = float.from_int(length)
+        let norm = 1.0 - 0.75 + 0.75 * (size / mean)
+        let mut score: f64 = 0.0
+        let mut matched = false
+        for i in 0u64 .. list.len(dedup) {
+            for (held, tf) in pairs {
+                if held == dedup[i] {
+                    matched = true
+                    let frequency: f64 = float.from_int(tf)
+                    score += weights[i] * (frequency / (frequency / 2.2 + (1.2 / 2.2) * norm))
+                }
+            }
+        }
+        if matched {
+            list.push(mut ranking, (key, 0u64, score))
+        }
+    }
+    sort_ranking(mut ranking)
+    take ranking
+}
+
+fn win8_check_articles(
+    db: store.Db,
+    snap: store.Snapshot,
+    text: search.Text[u64, Article],
+    model: List[Option[Article]],
+    tag: String,
+) waits {
+    let read = result.unwrap(store.reader(db))
+    for q in ["red fox cat", "dog", "cat red", "alpha beta"] {
+        let ranking = win8_article_ranking(model, q)
+        let looked = result
+            .unwrap(store.look(
+            read,
+            snap,
+            None,
+            (store.copy_env(text), string.from(q)),
+            fn(tx, input) -> Found {
+                search.query(
+                    tx,
+                    input.0,
+                    input.1,
+                    100,
+                    search.defaults(),
+                    scoped fn(_id: u64) -> bool {
+                        true
+                    },
+                )
+            },
+        ))
+        let Seen(take seen) = take looked else {
+            fail("win8 oracle (\(tag)): article look did not run")
+        }
+        let hits = result.unwrap(clone(seen.value))
+        if !exact(hits, ranking, 100) {
+            fail("win8 oracle (\(tag)): BM25F query '\(q)' differs from brute-force oracle")
+        }
+    }
+}
+
+/// bug: inline-sized posting blocks (> 896 B / > 1024 B INLINE_MAX), dense u32
+/// docID dictionary mapping, or the incremental transactional `.tail` covering
+/// index (Bloom fast-skip, 1-byte prefix-coded streaming scorer, galloping scan,
+/// or BM25F/positional tail packing) drops, double-counts, mis-scores, or breaks
+/// tie order across unprojected tails, partial folds, multi-generation merges,
+/// read-your-own-writes, or held MVCC snapshots.
+/// oracle: naive brute-force BM25 and BM25F over the model rows (bit-exact IEEE
+/// 754 score, key, and passage parity) plus `check_inline_block_sizes` and
+/// `check_integrity`.
+@test
+fn win8_differential_oracle_law(clock: Clock, random: Random) -> Result[(), ()] waits {
+    let (take opened, docs, text) = open_docs(clock, random, stop_the())
+    let mut db = take opened
+    let mut state = 0x51a7c0deu64
+    let mut model: List[Option[String]] = list.new()
+    for _ in 0u64 .. 340 {
+        list.push(mut model, None)
+    }
+    // Phase 1: bulk load 220 docs and fold into Gen 1.
+    let mut wave1: List[Step] = list.new()
+    for key in 0u64 .. 220 {
+        let body = win8_draw_body(mut state)
+        list.push(mut wave1, Put(key, clone(body)))
+        model[key] = Some(take body)
+    }
+    let _ = run_query(mut db, docs, text, take wave1, string.from("red"), 0)
+    project_idle(mut db)
+    win8_check_inline(mut db, text, string.from("gen1"))
+    let snap1 = store.snapshot(db)
+    let model1 = clone(model)
+    win8_check_snapshot(db, snap1, docs, text, model1, string.from("gen1"))
+    // Phase 2: 95 unprojected tail mutations mixing brand-new inserts,
+    // overwrites of Gen 1 docs, and deletes of Gen 1 docs.
+    let mut tail_wave: List[Step] = list.new()
+    for key in 220u64 .. 270 {
+        let body = win8_draw_body(mut state)
+        list.push(mut tail_wave, Put(key, clone(body)))
+        model[key] = Some(take body)
+    }
+    for i in 0u64 .. 45 {
+        let key = (i * 5) % 220
+        if i % 3 == 0 {
+            list.push(mut tail_wave, Delete(key))
+            model[key] = None
+        } else {
+            let body = win8_draw_body(mut state)
+            list.push(mut tail_wave, Put(key, clone(body)))
+            model[key] = Some(take body)
+        }
+    }
+    // Also exercise read-your-own-writes inside the committing transaction.
+    let ryow_q = string.from("red alpha")
+    let ryow_hits = result.unwrap(run_query(mut db, docs, text, take tail_wave, clone(ryow_q), 25))
+    if !exact(ryow_hits, model_ranking(model, ryow_q), 25) {
+        fail("win8 oracle (ryow): in-tx query differs from brute-force BM25")
+    }
+    let snap2 = store.snapshot(db)
+    let model2 = clone(model)
+    win8_check_snapshot(db, snap2, docs, text, model2, string.from("tail-95"))
+    // Phase 3: partial folds so rows move progressively from `.tail` into Gen 2.
+    for step in 0u64 .. 4 {
+        let Ok(
+            _,
+        ) = store.tend(mut db, store.Limits(rows: 20, byte_limit: 1048576, postings: 128)) else {
+            fail("win8 oracle: partial fold quantum failed")
+        }
+        win8_check_snapshot(db, store.snapshot(db), docs, text, model, "partial-\(step)")
+    }
+    project_idle(mut db)
+    win8_check_inline(mut db, text, string.from("post-wave2"))
+    win8_check_snapshot(db, store.snapshot(db), docs, text, model, string.from("post-wave2"))
+    // Phase 4: second large wave spanning Gen 1 + Gen 2 + new tail, then merge.
+    let mut wave3: List[Step] = list.new()
+    for key in 270u64 .. 340 {
+        let body = win8_draw_body(mut state)
+        list.push(mut wave3, Put(key, clone(body)))
+        model[key] = Some(take body)
+    }
+    for i in 0u64 .. 40 {
+        let key = (i * 7 + 1) % 270
+        if i % 2 == 0 {
+            list.push(mut wave3, Delete(key))
+            model[key] = None
+        } else {
+            let body = win8_draw_body(mut state)
+            list.push(mut wave3, Put(key, clone(body)))
+            model[key] = Some(take body)
+        }
+    }
+    let _ = run_query(mut db, docs, text, take wave3, string.from("red"), 0)
+    win8_check_snapshot(db, store.snapshot(db), docs, text, model, string.from("multi-gen-tail"))
+    project_idle(mut db)
+    win8_check_inline(mut db, text, string.from("merged"))
+    win8_check_snapshot(db, store.snapshot(db), docs, text, model, string.from("merged"))
+    // Phase 5: held MVCC snapshots must remain bit-exact after overwrites,
+    // deletes, folds, and merges.
+    win8_check_snapshot(db, snap1, docs, text, model1, string.from("held-snap1"))
+    win8_check_snapshot(db, snap2, docs, text, model2, string.from("held-snap2"))
+    drop(take snap1)
+    drop(take snap2)
+    result.unwrap(store.close(take db))
+    // Phase 6: BM25F multi-field (`search.fields`) across published + unprojected
+    // `.tail` overwrites/deletes + held snapshot.
+    let mut adb = result
+        .unwrap(store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 1074790400u64, store.default_settings()),
+    ))
+    let mut ad = result.unwrap(store.declare(adb, Migrate))
+    let mut adecl: store.TableDecl[
+        u64,
+        Article,
+    ] = result.unwrap(store.declare_table(mut ad, "articles"))
+    let atext = result
+        .unwrap(search.declare(
+        mut ad,
+        mut adecl,
+        "article",
+        search.tokenizer(list.new()),
+        code.describe(article_terms),
+    ))
+    let articles = result.unwrap(store.finish(mut ad, take adecl))
+    let _ = result.unwrap(store.seal(mut adb, take ad))
+    let art_words: Inline[
+        String,
+        6,
+    ] = [
+        string.from("red"),
+        string.from("fox"),
+        string.from("dog"),
+        string.from("cat"),
+        string.from("alpha"),
+        string.from("beta"),
+    ]
+    let mut amodel: List[Option[Article]] = list.new()
+    for _ in 0u64 .. 70 {
+        list.push(mut amodel, None)
+    }
+    let mut a_init: List[(u64, Option[Article])] = list.new()
+    for key in 0u64 .. 45 {
+        let mut title = string.from(art_words[draw(mut state) % 6])
+        if key % 3 == 0 {
+            string.push(mut title, " ")
+            string.push(mut title, art_words[draw(mut state) % 6])
+        }
+        let mut body = string.from(art_words[draw(mut state) % 6])
+        for _ in 0u64 .. 1 + draw(mut state) % 5 {
+            string.push(mut body, " ")
+            string.push(mut body, art_words[draw(mut state) % 6])
+        }
+        let art = Article(title: take title, body: take body)
+        amodel[key] = Some(clone(art))
+        list.push(mut a_init, (key, Some(take art)))
+    }
+    let _ = result
+        .unwrap(store.run(
+        mut adb,
+        None,
+        (store.copy_env(articles), take a_init),
+        fn(mut tx, input) -> Result[(), store.Error] {
+            for (key, maybe) in input.1 {
+                match maybe {
+                    Some(row) => store.put(mut tx, input.0, key, clone(row))?,
+                    None => {
+                        let _ = store.delete(mut tx, input.0, key)?
+                    },
+                }
+            }
+            Ok(())
+        },
+    ))
+    project_idle(mut adb)
+    win8_check_inline(mut adb, atext, string.from("bm25f-gen1"))
+    let art_snap1 = store.snapshot(adb)
+    let amodel1 = clone(amodel)
+    win8_check_articles(adb, art_snap1, atext, amodel1, string.from("bm25f-gen1"))
+    let mut a_tail: List[(u64, Option[Article])] = list.new()
+    for key in 45u64 .. 70 {
+        let art = Article(
+            title: clone(art_words[draw(mut state) % 6]),
+            body: "\(art_words[draw(mut state) % 6]) \(art_words[draw(mut state) % 6])",
+        )
+        amodel[key] = Some(clone(art))
+        list.push(mut a_tail, (key, Some(take art)))
+    }
+    for i in 0u64 .. 15 {
+        let key = i * 3
+        if i % 3 == 0 {
+            amodel[key] = None
+            list.push(mut a_tail, (key, None))
+        } else {
+            let art = Article(
+                title: "\(art_words[draw(mut state) % 6]) \(art_words[draw(mut state) % 6])",
+                body: clone(art_words[draw(mut state) % 6]),
+            )
+            amodel[key] = Some(clone(art))
+            list.push(mut a_tail, (key, Some(take art)))
+        }
+    }
+    let _ = result
+        .unwrap(store.run(
+        mut adb,
+        None,
+        (store.copy_env(articles), take a_tail),
+        fn(mut tx, input) -> Result[(), store.Error] {
+            for (key, maybe) in input.1 {
+                match maybe {
+                    Some(row) => store.put(mut tx, input.0, key, clone(row))?,
+                    None => {
+                        let _ = store.delete(mut tx, input.0, key)?
+                    },
+                }
+            }
+            Ok(())
+        },
+    ))
+    win8_check_articles(adb, store.snapshot(adb), atext, amodel, string.from("bm25f-tail"))
+    project_idle(mut adb)
+    win8_check_inline(mut adb, atext, string.from("bm25f-merged"))
+    win8_check_articles(adb, store.snapshot(adb), atext, amodel, string.from("bm25f-merged"))
+    win8_check_articles(adb, art_snap1, atext, amodel1, string.from("bm25f-held-snap1"))
+    drop(take art_snap1)
+    result.unwrap(store.close(take adb))
     Ok(())
 }

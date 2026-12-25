@@ -1,28 +1,21 @@
 //! Full-text BM25 and BM25F search, block-max WAND scoring, fuzzy/prefix matching, and snippets over Store tables.
 
 // Search form B's block-max reading of one generation (STORE-SPEC §1.2
-// "Search form B"): per-term cursors over the fences of packed blocks,
-// block-max windows and the MaxScore split. The query in search.hirsel runs
-// it per generation. A posting's position is its key, then its passage.
-// A term in one generation of the query's transaction. The first fence past
-// the consumed windows is at `at`. Only this fence can have a cached bound
-// or loaded postings: under a filter, only the postings of the units the
-// filter holds. `pos` is the current posting and `stop` is the first past
-// the window. The last fence is the open block's, which waits packed in
-// `open`, read with its TermMeta, until the fence loads.
+// "Search form B"): per-term cursors over the fences of inline-sized packed
+// blocks keyed by dense generation-local u32 docIDs, block-max windows and
+// the MaxScore split. The query in search.hirsel runs it per generation. A
+// posting's position within a generation is its (doc_id, passage), which is
+// strictly order-isomorphic to (primary_key_bytes, passage).
 type Cursor {
     fences: List[Fence],
-    heads: List[u64],
     open: Bytes,
     at: u64,
     maximum: f64,
     bounded: bool,
     loaded: bool,
     run: Run,
-    unit_heads: List[u64],
     pos: u64,
-    stop: u64,
-    head: u64
+    stop: u64
 }
 
 fn term_cursor(take found: Option[Held]) -> Result[Cursor, store.Error] {
@@ -34,30 +27,22 @@ fn term_cursor(take found: Option[Held]) -> Result[Cursor, store.Error] {
         fences = take closed
         let l = layout(packed)?
         let passage = last_passage(packed, l)?
-        let Layout(last: take last, ..) = take l
         list.push(
             mut fences,
-            Fence(last: take last, passage: passage, blocks: 1, frontier: take frontier),
+            Fence(last_doc: l.last_doc, passage: passage, blocks: 1, frontier: take frontier),
         )
         open = take packed
     }
-    let mut heads: List[u64] = list.with_capacity(list.len(fences))
-    for fence in fences {
-        list.push(mut heads, key_head(fence.last))
-    }
     Ok(Cursor(
         fences: take fences,
-        heads: take heads,
         open: take open,
         at: 0,
         maximum: 0.0,
         bounded: false,
         loaded: false,
         run: empty_run(),
-        unit_heads: list.new(),
         pos: 0,
         stop: 0,
-        head: 0,
     ))
 }
 
@@ -77,57 +62,40 @@ fn next_fence(mut c: Cursor) {
     c.bounded = false
 }
 
-fn posting_key(c: Cursor, p: u64) -> View[Bytes] in c {
-    view c.run.units[c.run.unit_of[p]]
+fn posting_doc(c: Cursor, p: u64) -> u32 {
+    c.run.units[c.run.unit_of[p]]
 }
 
-fn posting_head(c: Cursor, p: u64) -> u64 {
-    c.unit_heads[c.run.unit_of[p]]
-}
-
-// Orders (head, key, passage) positions.
-fn compare_position(
-    head: u64,
-    key: Bytes,
-    passage: u64,
-    other_head: u64,
-    other: Bytes,
-    other_passage: u64,
-) -> Order {
-    if head != other_head {
-        return compare_u64(head, other_head)
-    }
-    let order = list.compare_bytes(key, other)
-    if order != Equal {
-        return order
+// Orders (doc_id, passage) positions within a generation.
+fn compare_doc_position(doc: u32, passage: u64, other_doc: u32, other_passage: u64) -> Order {
+    if doc != other_doc {
+        return compare_u32(doc, other_doc)
     }
     compare_u64(passage, other_passage)
 }
 
-fn compare_posting(c: Cursor, p: u64, head: u64, key: Bytes, passage: u64) -> Order {
-    compare_position(posting_head(c, p), posting_key(c, p), c.run.passages[p], head, key, passage)
+fn compare_posting(c: Cursor, p: u64, doc: u32, passage: u64) -> Order {
+    compare_doc_position(posting_doc(c, p), c.run.passages[p], doc, passage)
 }
 
 // Orders two cursors by their current postings.
 fn compare_current(left: Cursor, right: Cursor) -> Order {
-    compare_position(
-        left.head,
-        posting_key(left, left.pos),
+    compare_doc_position(
+        posting_doc(left, left.pos),
         left.run.passages[left.pos],
-        right.head,
-        posting_key(right, right.pos),
+        posting_doc(right, right.pos),
         right.run.passages[right.pos],
     )
 }
 
-// The first posting from `from` in the loaded fence that is past (`key`,
+// The first posting from `from` in the loaded fence that is past (`doc`,
 // `passage`).
-fn first_after(c: Cursor, from: u64, head: u64, key: Bytes, passage: u64) -> u64 {
+fn first_after(c: Cursor, from: u64, doc: u32, passage: u64) -> u64 {
     let mut low = from
     let mut high = run_len(c.run)
     while low < high {
         let middle = low + (high - low) / 2
-        if compare_posting(c, middle, head, key, passage) == Greater {
+        if compare_posting(c, middle, doc, passage) == Greater {
             high = middle
         } else {
             low = middle + 1
@@ -137,20 +105,20 @@ fn first_after(c: Cursor, from: u64, head: u64, key: Bytes, passage: u64) -> u64
 }
 
 // Moves a cursor of a read fence to its first posting before `stop` at or
-// past (`key`, `passage`): a step when it is near, else a binary search.
-fn catch_up(mut c: Cursor, head: u64, key: Bytes, passage: u64) {
-    if c.pos >= c.stop || behind(c, head, key, passage) == false {
+// past (`doc`, `passage`): a step when it is near, else a binary search.
+fn catch_up(mut c: Cursor, doc: u32, passage: u64) {
+    if c.pos >= c.stop || behind(c, doc, passage) == false {
         return
     }
     let mut low = c.pos + 1
     let mut high = c.stop
     if low < high {
-        set_pos(mut c, low)
-        if behind(c, head, key, passage) {
+        c.pos = low
+        if behind(c, doc, passage) {
             low += 1
             while low < high {
                 let middle = low + (high - low) / 2
-                if compare_posting(c, middle, head, key, passage) == Less {
+                if compare_posting(c, middle, doc, passage) == Less {
                     low = middle + 1
                 } else {
                     high = middle
@@ -158,23 +126,16 @@ fn catch_up(mut c: Cursor, head: u64, key: Bytes, passage: u64) {
             }
         }
     }
-    set_pos(mut c, low)
+    c.pos = low
 }
 
-fn behind(c: Cursor, head: u64, key: Bytes, passage: u64) -> bool {
-    compare_posting(c, c.pos, head, key, passage) == Less
+fn behind(c: Cursor, doc: u32, passage: u64) -> bool {
+    compare_posting(c, c.pos, doc, passage) == Less
 }
 
-fn set_pos(mut c: Cursor, p: u64) {
-    c.pos = p
-    if p < run_len(c.run) {
-        c.head = posting_head(c, p)
-    }
-}
-
-// Whether the cursor's current posting is at (`key`, `passage`).
-fn stands_at(c: Cursor, head: u64, key: Bytes, passage: u64) -> bool {
-    c.pos < c.stop && compare_posting(c, c.pos, head, key, passage) == Equal
+// Whether the cursor's current posting is at (`doc`, `passage`).
+fn stands_at(c: Cursor, doc: u32, passage: u64) -> bool {
+    c.pos < c.stop && compare_posting(c, c.pos, doc, passage) == Equal
 }
 
 // The current posting's contribution.
@@ -187,6 +148,37 @@ fn posting_contribution(scoring: Scoring, weight: f64, c: Cursor) -> f64 {
     )
 }
 
+// Resolves generation `g`'s dense u32 `doc_id` to its primary key bytes,
+// caching each 32-doc prefix-compressed chunk in `doc_cache`.
+fn resolve_doc[K, V](
+    tx: store.Tx,
+    s: Text[K, V],
+    g: u32,
+    doc_id: u32,
+    mut doc_cache: Map[u32, List[Bytes]],
+    mut trace: Trace,
+) -> Result[Bytes, store.Error] {
+    let chunk_idx = doc_id / DOC_CHUNK
+    let offset: u64 = int.widen(doc_id % DOC_CHUNK)
+    if let Some(keys) = map.get(doc_cache, chunk_idx) {
+        if offset >= list.len(keys) {
+            return Error(MigrationFault)
+        }
+        return Ok(clone(keys[offset]))
+    }
+    trace.docs += 1
+    let Some(DocChunk(take packed)) = store.fetch(tx, s.derived.docs, (g, chunk_idx))? else {
+        return Error(MigrationFault)
+    }
+    let keys = unpack_doc_chunk(packed)?
+    if offset >= list.len(keys) {
+        return Error(MigrationFault)
+    }
+    let raw = clone(keys[offset])
+    map.insert(mut doc_cache, chunk_idx, take keys)
+    Ok(take raw)
+}
+
 // Reads the cursor's fence if it is not read, and sets `stop` to its first
 // posting past the window's end.
 fn ready_cursor[K, V](
@@ -195,32 +187,29 @@ fn ready_cursor[K, V](
     g: u32,
     term: String,
     mut c: Cursor,
-    low: Option[(Bytes, u64)],
-    end_head: u64,
-    end: Bytes,
+    low: Option[(u32, u64)],
+    end_doc: u32,
     end_passage: u64,
     filter: Filter,
     ordinal: scoped fn(K) -> u64,
+    mut doc_cache: Map[u32, List[Bytes]],
     mut trace: Trace,
 ) -> Result[(), store.Error] {
     if !c.loaded {
-        load(tx, s, g, term, mut c, low, filter, ordinal, mut trace)?
+        load(tx, s, g, term, mut c, low, filter, ordinal, mut doc_cache, mut trace)?
     }
-    c.stop = if ends_at(c, end_head, end, end_passage) {
+    c.stop = if ends_at(c, end_doc, end_passage) {
         run_len(c.run)
     } else {
-        first_after(c, c.pos, end_head, end, end_passage)
+        first_after(c, c.pos, end_doc, end_passage)
     }
     Ok(())
 }
 
-// Decodes onto `run` the postings of `block` that `admit` keeps, refusing a
-// block whose first posting does not follow `prior`, the last posting of
-// the block before it, which becomes this block's last.
-// Whether the last posting read, `prior`, is (`last`, `passage`).
-fn ends_at_key(prior: Option[(Bytes, u64)], last: Bytes, passage: u64) -> bool {
-    match view prior {
-        Some((key, at)) => key == last && at == passage,
+// Whether the last posting read, `prior`, is (`last_doc`, `passage`).
+fn ends_at_doc(prior: Option[(u32, u64)], last_doc: u32, passage: u64) -> bool {
+    match prior {
+        Some((doc, at)) => doc == last_doc && at == passage,
         None => false,
     }
 }
@@ -228,168 +217,179 @@ fn ends_at_key(prior: Option[(Bytes, u64)], last: Bytes, passage: u64) -> bool {
 fn take_block(
     mut run: Run,
     block: PostingBlock,
-    mut prior: Option[(Bytes, u64)],
-    admit: scoped fn(Bytes) -> Result[bool, store.Error],
+    mut prior: Option[(u32, u64)],
+    admit: scoped fn(u32) -> Result[bool, store.Error],
 ) -> Result[Edges, store.Error] {
     let edges = decode_kept(block, mut run, admit)?
-    if let Some((last, passage)) = view prior {
-        if !precedes(last, passage, edges.first, edges.first_passage) {
+    if let Some((last_doc, passage)) = prior {
+        if !precedes_doc(last_doc, passage, edges.first_doc, edges.first_passage) {
             return Error(MigrationFault)
         }
     }
-    prior = Some((clone(edges.last), edges.last_passage))
-    Ok(take edges)
+    prior = Some((edges.last_doc, edges.last_passage))
+    Ok(edges)
 }
 
 // Reads fence `at`'s blocks and stands on its first posting past `low`: the
 // open block, a fence of one block by its key, else the range of block keys
 // from the previous fence's end or `low`, whichever is later, through its
-// own. A block is keyed by its last posting, so one at or before `low` holds
-// no posting the window reads and is never fetched. Under a filter it keeps
-// only the postings of the units the filter holds. Each blocks row read
-// counts in `trace`.
+// own. A block is keyed by its last (doc_id, passage), so one at or before
+// `low` holds no posting the window reads and is never fetched.
 fn load[K, V](
     tx: store.Tx,
     s: Text[K, V],
     g: u32,
     term: String,
     mut c: Cursor,
-    low: Option[(Bytes, u64)],
+    low: Option[(u32, u64)],
     filter: Filter,
     ordinal: scoped fn(K) -> u64,
+    mut doc_cache: Map[u32, List[Bytes]],
     mut trace: Trace,
 ) -> Result[(), store.Error] {
     let mut run = empty_run()
-    let last: Bytes = clone(c.fences[c.at].last)
+    let last_doc = c.fences[c.at].last_doc
     let passage = c.fences[c.at].passage
     let blocks = c.fences[c.at].blocks
-    // Whether `low` is at or past the previous fence's end, so the range
-    // starts after it.
-    let past = match view low {
+    let past = match low {
         Some(
-            (after, after_passage),
+            (after_doc, after_passage),
         ) => c.at > 0
-            && !precedes(after, after_passage, c.fences[c.at - 1].last, c.fences[c.at - 1].passage),
+            && !precedes_doc(
+                after_doc,
+                after_passage,
+                c.fences[c.at - 1].last_doc,
+                c.fences[c.at - 1].passage,
+            ),
         None => false,
     }
-    // A filter's units are decided once each; their tf and length columns
-    // are read only at the postings it keeps.
-    let admit = scoped fn(unit: Bytes) -> Result[bool, store.Error] {
+    let admit = scoped fn(doc_id: u32) -> Result[bool, store.Error] {
         match filter {
             Every => Ok(true),
             Only(_) => {
-                let decoded = std.codec.decode_key(s.derived.primary, unit) ?=> Decode
+                let raw = resolve_doc(tx, s, g, doc_id, mut doc_cache, mut trace)?
+                let decoded = std.codec.decode_key(s.derived.primary, raw) ?=> Decode
                 Ok(admits(filter, ordinal, decoded))
             },
         }
     }
-    let mut prior: Option[(Bytes, u64)] = None
-    let mut first: Option[(Bytes, u64)] = None
+    let mut prior: Option[(u32, u64)] = None
+    let mut first: Option[(u32, u64)] = None
     if c.at + 1 == list.len(c.fences) {
         let open = PostingBlock(pfor: replace(mut c.open, list.new()))
         let edges = take_block(mut run, open, mut prior, admit)?
-        first = Some((clone(edges.first), edges.first_passage))
+        first = Some((edges.first_doc, edges.first_passage))
     } else if blocks == 1 {
         trace.blocks += 1
         let Some(
             block,
-        ) = store.fetch(tx, s.derived.blocks, (g, string.from(term), clone(last), passage))? else {
+        ) = store.fetch(tx, s.derived.blocks, (g, string.from(term), last_doc, passage))? else {
             return Error(MigrationFault)
         }
         let edges = take_block(mut run, block, mut prior, admit)?
-        first = Some((clone(edges.first), edges.first_passage))
-        if !ends_at_key(prior, last, passage) {
+        first = Some((edges.first_doc, edges.first_passage))
+        if !ends_at_doc(prior, last_doc, passage) {
             return Error(MigrationFault)
         }
     } else {
-        let start: store.Bound[(u32, String, Bytes, u64)] = if past {
-            let Some((after, after_passage)) = view low else {
+        let start: store.Bound[(u32, String, u32, u64)] = if past {
+            let Some((after_doc, after_passage)) = low else {
                 return Error(MigrationFault)
             }
-            Excluded((g, string.from(term), clone(after), after_passage))
+            Excluded((g, string.from(term), after_doc, after_passage))
         } else if c.at == 0 {
-            match view low {
+            match low {
                 Some(
-                    (after, after_passage),
-                ) => Excluded((g, string.from(term), clone(after), after_passage)),
-                None => Included((g, string.from(term), list.new(), 0u64)),
+                    (after_doc, after_passage),
+                ) => Excluded((g, string.from(term), after_doc, after_passage)),
+                None => Included((g, string.from(term), 0u32, 0u64)),
             }
         } else {
             let previous = view c.fences[c.at - 1]
-            Excluded((g, string.from(term), clone(previous.last), previous.passage))
+            Excluded((g, string.from(term), previous.last_doc, previous.passage))
         }
         let mut rows = store.range(
             tx,
             s.derived.blocks,
             start,
-            Included((g, string.from(term), clone(last), passage)),
+            Included((g, string.from(term), last_doc, passage)),
         )?
         let mut read = 0u64
         while let Some((take key, take block)) = store.next_in(tx, mut rows)? {
             let edges = take_block(mut run, block, mut prior, admit)?
-            if !ends_at_key(prior, key.2, key.3) {
+            if !ends_at_doc(prior, key.2, key.3) {
                 return Error(MigrationFault)
             }
             if read == 0 {
-                first = Some((clone(edges.first), edges.first_passage))
+                first = Some((edges.first_doc, edges.first_passage))
             }
             read += 1
         }
         trace.blocks += read
-        if read == 0 || read > blocks || !ends_at_key(prior, last, passage) {
+        if read == 0 || read > blocks || !ends_at_doc(prior, last_doc, passage) {
             return Error(MigrationFault)
         }
     }
     if c.at > 0 {
         let previous = view c.fences[c.at - 1]
-        if let Some((key, at)) = view first {
-            if !precedes(previous.last, previous.passage, key, at) {
+        if let Some((doc, at)) = first {
+            if !precedes_doc(previous.last_doc, previous.passage, doc, at) {
                 return Error(MigrationFault)
             }
         }
     }
-    let mut unit_heads: List[u64] = list.with_capacity(list.len(run.units))
-    for unit in run.units {
-        list.push(mut unit_heads, key_head(unit))
-    }
     c.run = take run
-    c.unit_heads = take unit_heads
     c.loaded = true
-    let from = match low {
-        Some((after, after_passage)) => first_after(c, 0, key_head(after), after, after_passage),
+    c.pos = match low {
+        Some((after_doc, after_passage)) => first_after(c, 0, after_doc, after_passage),
         None => 0,
     }
-    set_pos(mut c, from)
     Ok(())
 }
 
 // Whether the cursor's fence ends at the window's end.
-fn ends_at(c: Cursor, head: u64, end: Bytes, end_passage: u64) -> bool {
+fn ends_at(c: Cursor, end_doc: u32, end_passage: u64) -> bool {
     let fence = view c.fences[c.at]
-    compare_position(c.heads[c.at], fence.last, fence.passage, head, end, end_passage) == Equal
+    fence.last_doc == end_doc && fence.passage == end_passage
 }
 
 fn earlier_fence(left: Cursor, right: Cursor) -> bool {
     let l = view left.fences[left.at]
     let r = view right.fences[right.at]
-    compare_position(
-        left.heads[left.at],
-        l.last,
-        l.passage,
-        right.heads[right.at],
-        r.last,
-        r.passage,
-    )
-        == Less
+    compare_doc_position(l.last_doc, l.passage, r.last_doc, r.passage) == Less
 }
 
-// Whether a bound keeps every passage it covers out of the heap. Passages of
-// equal score rank by position, so once every live cursor stands at or past
-// the worst hit's position a bound equal to its score cannot enter either:
-// in a corpus of few distinct (tf, length) pairs most bounds tie the worst
-// score exactly.
-fn cannot_enter(sum: f64, floor: f64, ties_lose: bool) -> bool {
-    float.lt(sum, floor) || (ties_lose && float.eq(sum, floor))
+// Whether a bound keeps every passage it covers out of the heap. Resolves
+// `bound_pos` to its primary key bytes lazily only on an exact f64 tie with
+// the heap's worst score.
+fn cannot_enter_at[K, V](
+    sum: f64,
+    best: List[RankedHit[K]],
+    tx: store.Tx,
+    s: Text[K, V],
+    g: u32,
+    bound_pos: Option[(u32, u64)],
+    mut resolved_pos: Option[(Bytes, u64)],
+    mut doc_cache: Map[u32, List[Bytes]],
+    mut trace: Trace,
+) -> Result[bool, store.Error] {
+    let floor = best[0].hit.score
+    if float.lt(sum, floor) {
+        return Ok(true)
+    }
+    if !float.eq(sum, floor) {
+        return Ok(false)
+    }
+    if let Some((raw, passage)) = view resolved_pos {
+        return Ok(at_or_past(best, raw, passage))
+    }
+    let Some((doc, passage)) = bound_pos else {
+        return Ok(false)
+    }
+    let raw = resolve_doc(tx, s, g, doc, mut doc_cache, mut trace)?
+    let lose = at_or_past(best, raw, passage)
+    resolved_pos = Some((take raw, passage))
+    Ok(lose)
 }
 
 // Whether a newer generation or the tail mentions `raw`. A newer
@@ -449,20 +449,7 @@ fn at_or_past[K](best: List[RankedHit[K]], raw: Bytes, passage: u64) -> bool {
 }
 
 // Block-max top-k over generation `at` (Ding and Suel 2011; Lucene's
-// MaxScoreBulkScorer and Tantivy's block_wand read the same bounds): the
-// terms' postings are read in windows, each ending at the least fence end of
-// the cursors. A window whose fences' bounds, summed in query order, cannot
-// reach the heap is passed without reading a block. Otherwise the terms
-// split as MaxScore splits them (Turtle and Flood 1995): those whose bounds,
-// taken by increasing bound, cannot place a passage alone are read only at
-// passages the others hold, and only when the passage's bound with them can
-// still enter; each passage read is scored exactly as form A scores it. A
-// fence's blocks are read only when a window needs them. A window lacking a
-// required term holds no match and is passed; with required terms, the
-// rarest leads and a passage enters only when every required term holds it.
-// `metas` follows the scoring terms with the excluded terms, whose cursors
-// bound the windows alike and are read only at a passage that can enter, as
-// is a row's positions row, once, when a phrase must hold.
+// MaxScoreBulkScorer and Tantivy's block_wand read the same bounds).
 fn block_max_generation[K, V](
     mut best: List[RankedHit[K]],
     k: u64,
@@ -489,7 +476,6 @@ fn block_max_generation[K, V](
     if list.len(cursors) != all {
         return Error(MigrationFault)
     }
-    // The required term every match holds that the fewest passages do.
     let mut rarest = terms
     for i in 0u64 .. terms {
         if scoring.terms[i].required
@@ -507,15 +493,16 @@ fn block_max_generation[K, V](
     list.fill(mut lead, terms, false)
     let mut ready: List[bool] = list.new()
     list.fill(mut ready, all, false)
-    // The last key asked about masking, and its answer.
-    let mut mask_key: Bytes = list.new()
+    let mut doc_cache: Map[u32, List[Bytes]] = map.new()
+    // The last docID asked about masking, and its answer.
+    let mut mask_doc = 0u32
     let mut mask_answer: Option[bool] = None
-    // The last key whose positions were read, and them.
-    let mut place_key: Bytes = list.new()
+    // The last docID whose positions were read, and them.
+    let mut place_doc = 0u32
     let mut placed = false
     let mut places = Analysis(passages: list.new(), terms: list.new(), positions: list.new())
     // Every posting at or before `low` is read.
-    let mut low: Option[(Bytes, u64)] = None
+    let mut low: Option[(u32, u64)] = None
     loop {
         let mut w = all
         let mut live = false
@@ -536,10 +523,8 @@ fn block_max_generation[K, V](
         if w == all || !live {
             return Ok(())
         }
-        let end: Bytes = clone(cursors[w].fences[cursors[w].at].last)
+        let end_doc = cursors[w].fences[cursors[w].at].last_doc
         let end_passage = cursors[w].fences[cursors[w].at].passage
-        let end_head = cursors[w].heads[cursors[w].at]
-        // The fences that can hold a posting in (low, end], and their bound.
         let full = list.len(best) == k
         let mut limit: f64 = 0.0
         let mut lacks = false
@@ -550,47 +535,49 @@ fn block_max_generation[K, V](
             ] = current < list.len(cursors[i].fences)
                 && (
                     current == 0
-                        || precedes(
-                            cursors[i].fences[current - 1].last,
+                        || precedes_doc(
+                            cursors[i].fences[current - 1].last_doc,
                             cursors[i].fences[current - 1].passage,
-                            end,
+                            end_doc,
                             end_passage,
                         )
                 )
             if i < terms {
                 lacks = lacks || (scoring.terms[i].required && !inside[i])
-                // A passage's bound counts the fence bound of each term not
-                // leading, and a required term leads before the heap fills.
                 if (full || rarest != terms) && inside[i] {
                     ensure_bound(scoring, scoring.terms[i].weight, mut cursors[i])
                     limit += cursors[i].maximum
                 }
             }
         }
-        let mut ties_lose = false
-        if full {
-            if let Some((after, passage)) = view low {
-                ties_lose = at_or_past(best, after, passage)
-            }
-        }
-        if lacks || (full && cannot_enter(limit, best[0].hit.score, ties_lose)) {
+        let mut resolved_low: Option[(Bytes, u64)] = None
+        let skip_window = lacks
+            || (
+                full
+                    && cannot_enter_at(
+                        limit,
+                        best,
+                        tx,
+                        s,
+                        g,
+                        low,
+                        mut resolved_low,
+                        mut doc_cache,
+                        mut trace,
+                    )?
+            )
+        if skip_window {
             for i in 0u64 .. all {
                 if inside[i] {
-                    if ends_at(cursors[i], end_head, end, end_passage) {
+                    if ends_at(cursors[i], end_doc, end_passage) {
                         next_fence(mut cursors[i])
                     } else if cursors[i].loaded {
-                        let next = first_after(
-                            cursors[i],
-                            cursors[i].pos,
-                            end_head,
-                            end,
-                            end_passage,
-                        )
-                        set_pos(mut cursors[i], next)
+                        cursors[i]
+                            .pos = first_after(cursors[i], cursors[i].pos, end_doc, end_passage)
                     }
                 }
             }
-            low = Some((take end, end_passage))
+            low = Some((end_doc, end_passage))
             continue
         }
         for i in 0u64 .. all {
@@ -622,7 +609,17 @@ fn block_max_generation[K, V](
                         alone += cursors[i].maximum
                     }
                 }
-                if !cannot_enter(alone, best[0].hit.score, ties_lose) {
+                if !cannot_enter_at(
+                    alone,
+                    best,
+                    tx,
+                    s,
+                    g,
+                    low,
+                    mut resolved_low,
+                    mut doc_cache,
+                    mut trace,
+                )? {
                     lead[pick] = true
                     break
                 }
@@ -637,11 +634,11 @@ fn block_max_generation[K, V](
                     scoring.terms[i].term,
                     mut cursors[i],
                     low,
-                    end_head,
-                    end,
+                    end_doc,
                     end_passage,
                     filter,
                     ordinal,
+                    mut doc_cache,
                     mut trace,
                 )?
                 ready[i] = true
@@ -668,9 +665,6 @@ fn block_max_generation[K, V](
             }
             let mut passes = false
             if list.len(best) == k {
-                // The passage's bound: its own contributions where the
-                // leading terms hold it, the others' fence bounds, in query
-                // order.
                 let mut most: f64 = 0.0
                 for i in 0u64 .. terms {
                     if held[i] {
@@ -679,12 +673,21 @@ fn block_max_generation[K, V](
                         most += cursors[i].maximum
                     }
                 }
-                passes = cannot_enter(most, best[0].hit.score, ties_lose)
+                passes = cannot_enter_at(
+                    most,
+                    best,
+                    tx,
+                    s,
+                    g,
+                    low,
+                    mut resolved_low,
+                    mut doc_cache,
+                    mut trace,
+                )?
             }
             if !passes {
-                let key: Bytes = clone(posting_key(cursors[m], cursors[m].pos))
+                let doc = posting_doc(cursors[m], cursors[m].pos)
                 let passage = cursors[m].run.passages[cursors[m].pos]
-                let head = cursors[m].head
                 for i in 0u64 .. terms {
                     if inside[i] && !lead[i] {
                         if !ready[i] {
@@ -695,17 +698,17 @@ fn block_max_generation[K, V](
                                 scoring.terms[i].term,
                                 mut cursors[i],
                                 low,
-                                end_head,
-                                end,
+                                end_doc,
                                 end_passage,
                                 filter,
                                 ordinal,
+                                mut doc_cache,
                                 mut trace,
                             )?
                             ready[i] = true
                         }
-                        catch_up(mut cursors[i], head, key, passage)
-                        held[i] = stands_at(cursors[i], head, key, passage)
+                        catch_up(mut cursors[i], doc, passage)
+                        held[i] = stands_at(cursors[i], doc, passage)
                     }
                 }
                 let mut score: f64 = 0.0
@@ -717,7 +720,9 @@ fn block_max_generation[K, V](
                         matches = false
                     }
                 }
-                if matches && enters(best, k, key, passage, score) {
+                let can_score = matches
+                    && (list.len(best) < k || float.ge(score, best[0].hit.score))
+                if can_score {
                     for j in terms .. all {
                         if matches && inside[j] {
                             if !ready[j] {
@@ -728,71 +733,91 @@ fn block_max_generation[K, V](
                                     scoring.excluded[j - terms],
                                     mut cursors[j],
                                     low,
-                                    end_head,
-                                    end,
+                                    end_doc,
                                     end_passage,
                                     filter,
                                     ordinal,
+                                    mut doc_cache,
                                     mut trace,
                                 )?
                                 ready[j] = true
                             }
-                            catch_up(mut cursors[j], head, key, passage)
-                            matches = !stands_at(cursors[j], head, key, passage)
+                            catch_up(mut cursors[j], doc, passage)
+                            matches = !stands_at(cursors[j], doc, passage)
                         }
                     }
-                    if matches && list.len(scoring.phrases) > 0 {
-                        if !placed || place_key != key {
-                            trace.positions += 1
-                            let Some(
-                                Positions(packed: take packed),
-                            ) = store.fetch(tx, s.derived.positions, (g, clone(key)))? else {
-                                return Error(MigrationFault)
+                    if matches {
+                        let key = resolve_doc(tx, s, g, doc, mut doc_cache, mut trace)?
+                        if enters(best, k, key, passage, score) {
+                            if list.len(scoring.phrases) > 0 {
+                                if !placed || place_doc != doc {
+                                    trace.positions += 1
+                                    let Some(
+                                        Positions(packed: take packed),
+                                    ) = store.fetch(
+                                        tx,
+                                        s.derived.positions,
+                                        (g, clone(key)),
+                                    )? else {
+                                        return Error(MigrationFault)
+                                    }
+                                    places = unpack_positions(packed)?
+                                    place_doc = doc
+                                    placed = true
+                                }
+                                for phrase in scoring.phrases {
+                                    if matches && !phrase_holds(places, phrase, passage)? {
+                                        matches = false
+                                    }
+                                }
                             }
-                            places = unpack_positions(packed)?
-                            place_key = clone(key)
-                            placed = true
-                        }
-                        for phrase in scoring.phrases {
-                            if matches && !phrase_holds(places, phrase, passage)? {
-                                matches = false
-                            }
-                        }
-                    }
-                }
-                if matches && enters(best, k, key, passage, score) {
-                    let mut hidden = false
-                    if mask_answer != None && mask_key == key {
-                        hidden = option.unwrap(mask_answer)
-                    } else {
-                        hidden = masked(tx, s, generations, at, tail, key, mut probes, mut trace)?
-                        mask_key = clone(key)
-                        mask_answer = Some(hidden)
-                    }
-                    if !hidden {
-                        let decoded = std.codec.decode_key(s.derived.primary, key) ?=> Decode
-                        let member = qualify(decoded, passage)?
-                        if (
-                            match member {
-                                Excluded => false,
-                                _ => true
-                            }
-                        ) {
-                            // Later postings of the window are past this one,
-                            // so they lose a tie to the worst hit exactly
-                            // when this one is at or past it.
-                            let tie_key: Bytes = clone(key)
-                            keep_hit(
-                                mut best,
-                                k,
-                                RankedHit(
-                                    raw: take key,
-                                    hit: Hit(key: take decoded, passage: passage, score: score),
-                                    member: take member,
-                                ),
-                            )
-                            if list.len(best) == k {
-                                ties_lose = at_or_past(best, tie_key, passage)
+                            if matches {
+                                let mut hidden = false
+                                if mask_answer != None && mask_doc == doc {
+                                    hidden = option.unwrap(mask_answer)
+                                } else {
+                                    hidden = masked(
+                                        tx,
+                                        s,
+                                        generations,
+                                        at,
+                                        tail,
+                                        key,
+                                        mut probes,
+                                        mut trace,
+                                    )?
+                                    mask_doc = doc
+                                    mask_answer = Some(hidden)
+                                }
+                                if !hidden {
+                                    let decoded = std.codec.decode_key(s.derived.primary, key)
+                                        ?=> Decode
+                                    let member = qualify(decoded, passage)?
+                                    if (
+                                        match member {
+                                            Excluded => false,
+                                            _ => true
+                                        }
+                                    ) {
+                                        let tie_key: Bytes = clone(key)
+                                        keep_hit(
+                                            mut best,
+                                            k,
+                                            RankedHit(
+                                                raw: take key,
+                                                hit: Hit(
+                                                    key: take decoded,
+                                                    passage: passage,
+                                                    score: score,
+                                                ),
+                                                member: take member,
+                                            ),
+                                        )
+                                        if list.len(best) == k {
+                                            resolved_low = Some((take tie_key, passage))
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -800,24 +825,21 @@ fn block_max_generation[K, V](
             }
             for i in 0u64 .. terms {
                 if held[i] {
-                    let next = cursors[i].pos + 1
-                    set_pos(mut cursors[i], next)
+                    cursors[i].pos += 1
                 }
             }
         }
         for i in 0u64 .. all {
             if inside[i] {
-                if ends_at(cursors[i], end_head, end, end_passage) {
+                if ends_at(cursors[i], end_doc, end_passage) {
                     next_fence(mut cursors[i])
                 } else if ready[i] {
-                    let next = cursors[i].stop
-                    set_pos(mut cursors[i], next)
+                    cursors[i].pos = cursors[i].stop
                 } else if cursors[i].loaded {
-                    let next = first_after(cursors[i], cursors[i].pos, end_head, end, end_passage)
-                    set_pos(mut cursors[i], next)
+                    cursors[i].pos = first_after(cursors[i], cursors[i].pos, end_doc, end_passage)
                 }
             }
         }
-        low = Some((take end, end_passage))
+        low = Some((end_doc, end_passage))
     }
 }

@@ -50,6 +50,10 @@ pkg_v1.Package(
                 "hirsel.ai/search@1/tests/block_max_differential",
                 TestRun(root_limit: Some(268435456)),
             ),
+            (
+                "hirsel.ai/search@1/tests/win8_differential_oracle_law",
+                TestRun(root_limit: Some(268435456)),
+            ),
         ],
     )),
 )
