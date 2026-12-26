@@ -1,0 +1,76 @@
+fn reference_fraction(c: u64, ranks: List[u64], weights: List[u64]) -> (Nat, Nat) {
+    let mut n = nat(0, 0)
+    let mut d = nat(1, 0)
+    for i in 0u64 .. list.len(ranks) {
+        if ranks[i] != 0 {
+            let term = denominator(c, ranks[i])
+            n = add(mul(n, term), mul(nat(weights[i], 0), d))
+            d = mul(d, term)
+        }
+    }
+    (take n, take d)
+}
+
+fn reference_order(a: (Nat, Nat), b: (Nat, Nat)) -> Order {
+    compare(mul(a.0, b.1), mul(b.0, a.1))
+}
+
+/// oracle: compare arbitrary-precision sums, including absent legs, ties,
+/// denominators crossing 64 bits and products crossing 256 bits.
+@test
+fn exact_rank_fractions() -> Result[(), ()] {
+    let m = int.U64_MAX
+    let pairs: List[
+        List[u64],
+    ] = [
+        [0, 0],
+        [1, 0],
+        [0, 1],
+        [1, 4],
+        [2, 3],
+        [3, 2],
+        [4, 1],
+        [m, 1],
+        [m - 1, m],
+        [m, m - 1],
+        [m, m],
+    ]
+    let mut scratch = Scratch(left: list.new(), right: list.new())
+    for c in [0u64, 60u64, 4294967294u64, m / 2, m - 1, m] {
+        for weights in pairs {
+            for a in pairs {
+                let left = weighted(c, a[0], a[1], weights[0], weights[1])
+                let expected = reference_fraction(c, a, weights)
+                for b in pairs {
+                    let right = weighted(c, b[0], b[1], weights[0], weights[1])
+                    assert(
+                        compare_ratio(left, right)
+                            == reference_order(expected, reference_fraction(c, b, weights)),
+                    )
+                }
+            }
+        }
+        let ranks: List[
+            List[u64],
+        ] = [
+            [0, 0, 0, 0, 0],
+            [1, 0, 0, 0, 0],
+            [2, 1, 0, 0, 0],
+            [0, 1, 2, 0, 0],
+            [m, 0, 1, 0, 0],
+            [1, m, 2, m, 3],
+            [m, m, m, m, m],
+        ]
+        let ones: List[u64] = [1, 1, 1, 1, 1]
+        for a in ranks {
+            for b in ranks {
+                let expected = reference_order(
+                    reference_fraction(c, a, ones),
+                    reference_fraction(c, b, ones),
+                )
+                assert(compare_fraction(fraction(c, a), fraction(c, b), mut scratch) == expected)
+            }
+        }
+    }
+    Ok(())
+}

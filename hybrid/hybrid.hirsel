@@ -42,7 +42,7 @@ fn add(a: Nat, b: Nat) -> Nat {
         list.len(b)
     }
     let mut sum: Nat = list.with_capacity(width + 1)
-    let mut carry = 0u64
+    let mut carry = false
     for i in 0u64 .. width {
         let x = if i < list.len(a) {
             a[i]
@@ -54,37 +54,31 @@ fn add(a: Nat, b: Nat) -> Nat {
         } else {
             0u64
         }
-        let partial = int.wrapping_add(x, y)
-        let first: u64 = if partial < x {
-            1
-        } else {
-            0
-        }
-        let limb = int.wrapping_add(partial, carry)
-        let second: u64 = if limb < partial {
-            1
-        } else {
-            0
-        }
+        let (limb, next) = int.add_carry(x, y, carry)
         list.push(mut sum, limb)
-        carry = first + second
+        carry = next
     }
-    list.push(mut sum, carry)
-    trim(mut sum)
+    if carry {
+        list.push(mut sum, 1u64)
+    }
     take sum
 }
 
 fn mul(a: Nat, b: Nat) -> Nat {
-    let mut product: Nat = list.new()
+    let mut out: Nat = list.new()
+    multiply(mut out, a, b)
+    take out
+}
+
+fn multiply(mut product: Nat, a: Nat, b: Nat) {
+    list.clear(mut product)
     if list.len(a) == 0 || list.len(b) == 0 {
-        return take product
+        return
     }
     list.fill(mut product, list.len(a) + list.len(b), 0u64)
     for i in 0u64 .. list.len(a) {
         let mut carry = 0u64
         for j in 0u64 .. list.len(b) {
-            // a[i] * b[j] + product[i + j] + carry < 2^128, so the high
-            // word takes both carries without overflowing.
             let (hi, lo) = int.mul_wide(a[i], b[j])
             let with_limb = int.wrapping_add(lo, product[i + j])
             let first: u64 = if with_limb < lo {
@@ -104,7 +98,6 @@ fn mul(a: Nat, b: Nat) -> Nat {
         let _ = list.set(mut product, i + list.len(b), carry)
     }
     trim(mut product)
-    take product
 }
 
 fn compare(a: Nat, b: Nat) -> Order {
@@ -140,42 +133,67 @@ fn denominator(c: u64, rank: u64) -> Nat {
     nat(low, high)
 }
 
-// The fused score Σ 1 / (c + rank) over the lists that hold the row, as
-// numerator and denominator: the denominator is the product of the row's
-// c + rank terms and the numerator the sum of each product leaving one out.
-fn fraction(c: u64, ranks: List[u64]) -> (Nat, Nat) {
-    let mut weights: List[u64] = list.new()
-    list.fill(mut weights, list.len(ranks), 1u64)
-    weighted(c, ranks, weights)
-}
+type Fraction = Compact(u64, u64) | Large(Nat, Nat)
 
-// Σ w / (c + rank) over the ranked lists, as `fraction` lays it out.
-fn weighted(c: u64, ranks: List[u64], weights: List[u64]) -> (Nat, Nat) {
-    let mut numerator = nat(0, 0)
-    let mut whole = nat(1, 0)
+fn fraction(c: u64, ranks: List[u64]) -> Fraction {
+    let mut n = 0u64
+    let mut d = 1u64
     for i in 0u64 .. list.len(ranks) {
         if ranks[i] == 0 {
             continue
         }
-        let term = denominator(c, ranks[i])
-        // n / d + w / t = (n · t + w · d) / (d · t)
-        numerator = add(mul(numerator, term), mul(nat(weights[i], 0), whole))
-        whole = mul(whole, term)
+        let t = int.wrapping_add(c, ranks[i])
+        let (nh, nl) = int.mul_wide(n, t)
+        let (dh, dl) = int.mul_wide(d, t)
+        let (sum, carry) = int.add_carry(nl, d, false)
+        if t < c || nh != 0 || dh != 0 || carry {
+            // Resume at the first term that did not fit, before rounding or wrapping.
+            let mut numerator = nat(n, 0)
+            let mut whole = nat(d, 0)
+            for j in i .. list.len(ranks) {
+                if ranks[j] != 0 {
+                    let term = denominator(c, ranks[j])
+                    numerator = add(mul(numerator, term), whole)
+                    whole = mul(whole, term)
+                }
+            }
+            return Large(take numerator, take whole)
+        }
+        n = sum
+        d = dl
     }
-    (take numerator, take whole)
+    Compact(n, d)
 }
 
-type Scored[K] = (Nat, Nat, Bytes, Hit[K])
-
-// Ranked first is the greater fraction, then the smaller key bytes.
-fn ranked[K](left: Scored[K], right: Scored[K]) -> Order {
-    // left.0 / left.1 against right.0 / right.1, cross-multiplied.
-    match compare(mul(left.0, right.1), mul(right.0, left.1)) {
-        Greater => Less,
-        Less => Greater,
-        Equal => list.compare_bytes(left.2, right.2),
-    }
+type Scratch {
+    left: Nat,
+    right: Nat
 }
+
+fn compare_fraction(a: Fraction, b: Fraction, mut scratch: Scratch) -> Order {
+    match a {
+        Compact(n, d) => match b {
+            Compact(m, e) => return order.compare(int.mul_wide(n, e), int.mul_wide(m, d)),
+            Large(m, e) => {
+                multiply(mut scratch.left, nat(n, 0), e)
+                multiply(mut scratch.right, m, nat(d, 0))
+            },
+        },
+        Large(n, d) => match b {
+            Compact(m, e) => {
+                multiply(mut scratch.left, n, nat(e, 0))
+                multiply(mut scratch.right, nat(m, 0), d)
+            },
+            Large(m, e) => {
+                multiply(mut scratch.left, n, e)
+                multiply(mut scratch.right, m, d)
+            },
+        },
+    }
+    compare(scratch.left, scratch.right)
+}
+
+type Scored[K] = (Fraction, Bytes, Hit[K])
 
 /// Fuses `lists`, each ranked best first, into the `k` rows with the
 /// greatest Σ 1 / (c + rank), best first. A row's rank in a list is its
@@ -190,12 +208,13 @@ pub fn fuse[K](key: std.codec.Key[K], c: u64, take lists: List[List[K]], k: u64)
     let mut keys: List[K] = list.new()
     let mut encodings: List[Bytes] = list.new()
     let mut ranks: List[u64] = list.new()
+    let mut encoded: Bytes = list.new()
     let mut which = 0u64
     for take entries in take lists {
         let mut rank = 0u64
         for take row in take entries {
             rank += 1
-            let mut encoded: Bytes = list.new()
+            list.clear(mut encoded)
             std.codec.encode_key(key, mut encoded, row)
             let known: Option[u64] = option.copied(map.get(slots, encoded))
             let slot = match known {
@@ -204,10 +223,8 @@ pub fn fuse[K](key: std.codec.Key[K], c: u64, take lists: List[List[K]], k: u64)
                     let fresh = list.len(keys)
                     map.insert(mut slots, clone(encoded), fresh)
                     list.push(mut keys, take row)
-                    list.push(mut encodings, clone(encoded))
-                    for _ in 0u64 .. width {
-                        list.push(mut ranks, 0u64)
-                    }
+                    list.push(mut encodings, replace(mut encoded, list.new()))
+                    list.fill(mut ranks, width, 0u64)
                     fresh
                 },
             }
@@ -225,17 +242,24 @@ pub fn fuse[K](key: std.codec.Key[K], c: u64, take lists: List[List[K]], k: u64)
         for i in 0u64 .. width {
             list.push(mut own, ranks[slot * width + i])
         }
-        let (take numerator, take whole) = fraction(c, own)
+        let score = fraction(c, own)
         let encoded = list.set(mut texts, slot, list.new())
-        list.push(
-            mut scored,
-            (take numerator, take whole, take encoded, Hit(key: take row, ranks: take own)),
-        )
+        list.push(mut scored, (take score, take encoded, Hit(key: take row, ranks: take own)))
         slot += 1
     }
-    std.list.sort(mut scored, ranked)
+    let mut scratch = Scratch(left: list.new(), right: list.new())
+    std.list.sort(
+        mut scored,
+        scoped fn(left: Scored[K], right: Scored[K]) -> Order {
+            match compare_fraction(left.0, right.0, mut scratch) {
+                Greater => Less,
+                Less => Greater,
+                Equal => list.compare_bytes(left.1, right.1),
+            }
+        },
+    )
     let mut hits: List[Hit[K]] = list.new()
-    for take (_, _, _, take hit) in take scored {
+    for take (_, _, take hit) in take scored {
         if list.len(hits) == k {
             break
         }
@@ -329,14 +353,128 @@ fn by_score[K](left: (f64, Row[K]), right: (f64, Row[K])) -> Order {
     }
 }
 
-type Exact[K] = (Nat, Nat, Row[K])
+// Each denominator is at most 65 bits. Two factors and the sum of
+// two weighted terms each need at most 130 bits, including the carry.
+type Limbs = Inline[u64, 3]
+
+type Ratio {
+    numerator: Limbs,
+    whole: Limbs
+}
+
+fn factor(c: u64, rank: u64) -> Limbs noalloc {
+    if rank == 0 {
+        return [1, 0, 0]
+    }
+    let (lo, carry) = int.add_carry(c, rank, false)
+    [
+        lo,
+        if carry {
+            1u64
+        } else {
+            0u64
+        },
+        0,
+    ]
+}
+
+// x*y + addend + carry fits exactly in two words.
+fn mac(x: u64, y: u64, addend: u64, carry: u64) -> (u64, u64) noalloc {
+    let (hi, lo) = int.mul_wide(x, y)
+    let part = int.wrapping_add(lo, addend)
+    let word = int.wrapping_add(part, carry)
+    let mut next = hi
+    if part < lo {
+        next = int.wrapping_add(next, 1)
+    }
+    if word < part {
+        next = int.wrapping_add(next, 1)
+    }
+    (word, next)
+}
+
+fn product(a: Limbs, b: Limbs) -> Inline[u64, 6] noalloc {
+    if (a[1] | a[2] | b[1] | b[2]) == 0 {
+        let (hi, lo) = int.mul_wide(a[0], b[0])
+        return [lo, hi, 0, 0, 0, 0]
+    }
+    let mut out: Inline[u64, 6] = [0; 6]
+    for i in 0u64 .. 3 {
+        if a[i] == 0 {
+            continue
+        }
+        let mut carry = 0u64
+        for j in 0u64 .. 3 {
+            let (limb, next) = mac(a[i], b[j], out[i + j], carry)
+            out[i + j] = limb
+            carry = next
+        }
+        out[i + 3] = carry
+    }
+    out
+}
+
+fn weighted(c: u64, l: u64, v: u64, wl: u64, wv: u64) -> Ratio noalloc {
+    let x = factor(c, l)
+    let y = factor(c, v)
+    let d = product(x, y)
+    let a = product(
+        [
+            if l == 0 {
+                0u64
+            } else {
+                wl
+            },
+            0,
+            0,
+        ],
+        y,
+    )
+    let b = product(
+        [
+            if v == 0 {
+                0u64
+            } else {
+                wv
+            },
+            0,
+            0,
+        ],
+        x,
+    )
+    let (lo, carry) = int.add_carry(a[0], b[0], false)
+    let (mid, high) = int.add_carry(a[1], b[1], carry)
+    let (hi, _) = int.add_carry(a[2], b[2], high)
+    Ratio(numerator: [lo, mid, hi], whole: [d[0], d[1], d[2]])
+}
+
+fn compare_ratio(a: Ratio, b: Ratio) -> Order noalloc {
+    let left = product(a.numerator, b.whole)
+    let right = product(b.numerator, a.whole)
+    let mut i = 6u64
+    while i != 0 {
+        i -= 1
+        if left[i] != right[i] {
+            return order.compare(left[i], right[i])
+        }
+    }
+    Equal
+}
+
+type Exact[K] = (Ratio, Row[K])
 
 fn by_fraction[K](left: Exact[K], right: Exact[K]) -> Order {
-    match compare(mul(left.0, right.1), mul(right.0, left.1)) {
+    match compare_ratio(left.0, right.0) {
         Greater => Less,
         Less => Greater,
-        Equal => list.compare_bytes(left.2.raw, right.2.raw),
+        Equal => list.compare_bytes(left.1.raw, right.1.raw),
     }
+}
+
+fn row_group[K](key: std.codec.Key[K], row: K, mut raw: Bytes) -> search.Membership {
+    list.clear(mut raw)
+    std.codec.encode_key(key, mut raw, row)
+    Group(std.hex.encode(raw))
 }
 
 /// The `k` best rows of `s`'s table for `text` and query vector `q`, best
@@ -366,6 +504,7 @@ pub fn query[K, V](
         return Ok(list.new())
     }
     let wide = depth(k)
+    let mut group_key: Bytes = list.new()
     let lexical_hits = search.query_groups(
         tx,
         s,
@@ -374,9 +513,7 @@ pub fn query[K, V](
         params,
         scoped fn(row: K, _passage: u64) -> Result[search.Membership, store.Error] {
             if admitted(filter, ordinal, row) {
-                let mut raw: Bytes = list.new()
-                std.codec.encode_key(key, mut raw, row)
-                Ok(Group(std.hex.encode(raw)))
+                Ok(row_group(key, row, mut group_key))
             } else {
                 Ok(Excluded)
             }
@@ -463,19 +600,13 @@ fn combine[K](
     }
     match fusion {
         Rrf(c, lexical, nearer) => {
-            let mut weights: List[u64] = list.new()
-            list.push(mut weights, lexical)
-            list.push(mut weights, nearer)
             let mut exact: List[Exact[K]] = list.with_capacity(list.len(rows))
             for take row in take rows {
-                let mut ranks: List[u64] = list.new()
-                list.push(mut ranks, row.lexical)
-                list.push(mut ranks, row.vector)
-                let (take numerator, take whole) = weighted(c, ranks, weights)
-                list.push(mut exact, (take numerator, take whole, take row))
+                let score = weighted(c, row.lexical, row.vector, lexical, nearer)
+                list.push(mut exact, (score, take row))
             }
             std.list.sort(mut exact, by_fraction)
-            for take (_, _, take row) in take exact {
+            for take (_, take row) in take exact {
                 if list.len(hits) == k {
                     break
                 }
@@ -594,6 +725,7 @@ pub fn query_visible[K, V](
         ?=> |e| Embedding(e)
     let mut clauses: List[search.Clause] = list.new()
     list.push(mut clauses, Should(string.from(text)))
+    let mut group_key: Bytes = list.new()
     let lexical = search.query_visible(
         tx,
         s,
@@ -602,9 +734,7 @@ pub fn query_visible[K, V](
         list.len(keys),
         params,
         scoped fn(id: K, _passage: u64) -> Result[search.Membership, store.Error] {
-            let mut raw: Bytes = list.new()
-            std.codec.encode_key(key, mut raw, id)
-            Ok(Group(std.hex.encode(raw)))
+            Ok(row_group(key, id, mut group_key))
         },
     )
         ?=> |e| Store(e)
@@ -617,9 +747,9 @@ pub fn query_visible[K, V](
         vector: v,
         score: score,
     ) in take ranked {
-        let mut raw: Bytes = list.new()
-        std.codec.encode_key(key, mut raw, id)
-        let Some(revision) = map.get(revisions, raw) else {
+        list.clear(mut group_key)
+        std.codec.encode_key(key, mut group_key, id)
+        let Some(revision) = map.get(revisions, group_key) else {
             return Error(Source)
         }
         list.push(

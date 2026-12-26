@@ -364,7 +364,7 @@ fn earlier_fence(left: Cursor, right: Cursor) -> bool {
 // the heap's worst score.
 fn cannot_enter_at[K, V](
     sum: f64,
-    best: List[RankedHit[K]],
+    best: HitHeap[K],
     tx: store.Tx,
     s: Text[K, V],
     g: u32,
@@ -373,7 +373,7 @@ fn cannot_enter_at[K, V](
     mut doc_cache: Map[u32, List[Bytes]],
     mut trace: Trace,
 ) -> Result[bool, store.Error] {
-    let floor = best[0].hit.score
+    let floor = best.hits[0].hit.score
     if float.lt(sum, floor) {
         return Ok(true)
     }
@@ -444,14 +444,14 @@ fn masked[K, V](
 }
 
 // Whether (`raw`, `passage`) is at or past the worst retained hit.
-fn at_or_past[K](best: List[RankedHit[K]], raw: Bytes, passage: u64) -> bool {
-    !precedes(raw, passage, best[0].raw, best[0].hit.passage)
+fn at_or_past[K](best: HitHeap[K], raw: Bytes, passage: u64) -> bool {
+    !precedes(raw, passage, best.hits[0].raw, best.hits[0].hit.passage)
 }
 
 // Block-max top-k over generation `at` (Ding and Suel 2011; Lucene's
 // MaxScoreBulkScorer and Tantivy's block_wand read the same bounds).
 fn block_max_generation[K, V](
-    mut best: List[RankedHit[K]],
+    mut best: HitHeap[K],
     k: u64,
     tx: store.Tx,
     s: Text[K, V],
@@ -525,7 +525,7 @@ fn block_max_generation[K, V](
         }
         let end_doc = cursors[w].fences[cursors[w].at].last_doc
         let end_passage = cursors[w].fences[cursors[w].at].passage
-        let full = list.len(best) == k
+        let full = list.len(best.hits) == k
         let mut limit: f64 = 0.0
         let mut lacks = false
         for i in 0u64 .. all {
@@ -664,7 +664,7 @@ fn block_max_generation[K, V](
                     && (i == m || compare_current(cursors[i], cursors[m]) == Equal)
             }
             let mut passes = false
-            if list.len(best) == k {
+            if list.len(best.hits) == k {
                 let mut most: f64 = 0.0
                 for i in 0u64 .. terms {
                     if held[i] {
@@ -721,7 +721,7 @@ fn block_max_generation[K, V](
                     }
                 }
                 let can_score = matches
-                    && (list.len(best) < k || float.ge(score, best[0].hit.score))
+                    && (list.len(best.hits) < k || float.ge(score, best.hits[0].hit.score))
                 if can_score {
                     for j in terms .. all {
                         if matches && inside[j] {
@@ -813,7 +813,7 @@ fn block_max_generation[K, V](
                                                 member: take member,
                                             ),
                                         )
-                                        if list.len(best) == k {
+                                        if list.len(best.hits) == k {
                                             resolved_low = Some((take tie_key, passage))
                                         }
                                     }

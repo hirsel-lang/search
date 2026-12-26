@@ -116,11 +116,9 @@ fn after_prefix(term: String, end: u64) -> Option[String] {
 
 // A hit's identity in a fuzzy query: its key bytes, then its passage as eight
 // big-endian bytes.
-fn identity(raw: Bytes, passage: u64) -> Bytes {
-    let mut out: Bytes = clone(raw)
-    for i in 0u64 .. 8 {
-        list.push(mut out, int.truncate(passage >> (56 - 8 * i)))
-    }
+fn identity(take raw: Bytes, passage: u64) -> Bytes {
+    let mut out = take raw
+    list.put_word_be(mut out, passage)
     take out
 }
 
@@ -287,26 +285,31 @@ pub fn query_fuzzy_visible[K, V](
     }
     // One extra distinct match proves overflow. Finish validating the
     // input in case the transaction has an earlier error to return.
-    let mut expanded: std.set.Set[String] = std.set.new()
+    let mut matches: Map[String, bool] = map.new()
+    let mut expanded = 0u64
     let scope = visible_rows(
         tx,
         s,
         keys,
         Scores,
         scoped fn(word: String) -> bool {
-            if std.set.len(expanded) > max_expansions {
+            if list.len(needles) == 0 || expanded > max_expansions {
                 return false
             }
-            if std.set.contains(expanded, word) {
-                return true
+            if let Some(known) = map.get(matches, word) {
+                return known
             }
             for (prefix, needle) in needles {
                 if std.string.starts_with(word, prefix) {
                     if let Near(_) = fuzzy_match(needle, word, string.byte_len(prefix), max_edits) {
-                        let _ = std.set.insert(mut expanded, clone(word))
+                        map.insert(mut matches, clone(word), true)
+                        expanded += 1
                         return true
                     }
                 }
+            }
+            if max_edits != 0 && map.len(matches) < MAX_FUZZY_EXPANSIONS {
+                map.insert(mut matches, clone(word), false)
             }
             false
         },

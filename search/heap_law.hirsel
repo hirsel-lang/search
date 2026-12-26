@@ -1,0 +1,58 @@
+/// oracle: sort every candidate by descending score, key and passage, then
+/// take the first representative of each group. Individuals never collapse.
+@test
+fn grouped_heap_matches_sorted_candidates() -> Result[(), ()] {
+    for k in [1u64, 2u64, 7u64, 31u64, 128u64] {
+        let mut best: HitHeap[u64] = HitHeap(hits: list.new(), groups: map.new())
+        let mut candidates: List[(u64, u64, u64)] = list.new()
+        for i in 0u64 .. 512 {
+            let key = (i * 73 + i / 47) % 97
+            let passage = (511 - i) % 5
+            let score = (i / 41 + key % 3) % 7
+            list.push(mut candidates, (7 - score, key, passage))
+            let mut raw: Bytes = list.new()
+            list.put_word_be(mut raw, key)
+            let member: Membership = if key % 11 == 0 {
+                Individual
+            } else {
+                Group("\(key % 23)")
+            }
+            keep_hit(
+                mut best,
+                k,
+                RankedHit(
+                    raw: take raw,
+                    hit: Hit(key: key, passage: passage, score: float.from_int(score)),
+                    member: take member,
+                ),
+            )
+            let mut grouped = 0u64
+            for slot in 0u64 .. list.len(best.hits) {
+                if slot > 0 {
+                    assert(ranked(best.hits[slot], best.hits[(slot - 1) / 2]) != Greater)
+                }
+                if let Group(group) = view best.hits[slot].member {
+                    grouped += 1
+                    assert(option.copied(map.get(best.groups, group)) == Some(slot))
+                }
+            }
+            assert(map.len(best.groups) == grouped)
+        }
+        list.sort_ordered(mut candidates)
+        let actual = ranked_hits(take best)
+        let mut seen: std.set.Set[u64] = std.set.new()
+        let mut at = 0u64
+        for (inverse, key, passage) in candidates {
+            if at == k {
+                break
+            }
+            if key % 11 == 0 || std.set.insert(mut seen, key % 23) {
+                assert(actual[at].key == key && actual[at].passage == passage)
+                assert(float.eq(actual[at].score, float.from_int(7 - inverse)))
+                at += 1
+            }
+        }
+        assert(list.len(actual) == at)
+    }
+    Ok(())
+}

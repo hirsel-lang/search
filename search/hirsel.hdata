@@ -36,6 +36,7 @@ pkg_v1.Package(
     tests: Some(Tests(
         sources: [
             ("merge_law.hirsel", "search"),
+            ("heap_law.hirsel", "search"),
             ("filter_law.hirsel", "search"),
             ("tests.hirsel", "tests"),
             ("visible_law.hirsel", "tests"),

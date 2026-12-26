@@ -36,7 +36,7 @@ pkg_v1.Package(
                     url: "https://github.com/hirsel-lang/vector",
                     rev: "623cad4daed1637954075bf0fa168a593a622b7e",
                 ),
-                authority: [Dir, Clock, Random],
+                authority: [Dir, Clock, Random, Tasks],
             ),
         ),
     ],
