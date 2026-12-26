@@ -199,7 +199,7 @@ pub fn replay_pages[K, V](
                 list.push(mut pending, take held)
             }
         }
-        write_rows(mut tx, s.derived, g, pending)?
+        write_rows(mut tx, s.derived, g, take pending)?
         replayed += 1
     }
     Ok((merges, replayed))
@@ -803,13 +803,84 @@ pub fn check_integrity[K, V](tx: store.Tx, s: Text[K, V]) -> Result[(), store.Er
     if written != list.len(live) {
         fail("search integrity: `postings` differs from the postings the fold wrote")
     }
-    if store.totals(tx, s.stats, Corpus)?.sum != tokens
+    if store.totals(tx, s.stats, Corpus(list.new()))?.sum != tokens
         || store.totals(tx, s.stats, Passages(list.new()))?.sum != passages_held {
         fail("search integrity: the corpus sums differ from the live passages")
     }
     for (term, count) in frequency {
         if store.totals(tx, s.stats, Posting(clone(term), list.new(), list.new()))?.sum != count {
             fail("search integrity: a term's statistics differ from its live postings")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn packed_single_matches_joined_passages() -> Result[(), ()] {
+    for positioned in [false, true] {
+        let base = filtered(tokenizer(["the"]), AsciiFold)
+        let analyzer = if positioned {
+            positional(take base)
+        } else {
+            take base
+        }
+        for n in [1u64, 21u64, 22u64, 61u64, 62u64, 128u64, 257u64] {
+            let mut text = "Café the BRIDGE "
+            for i in 0u64 .. n {
+                string.push(mut text, "commonprefixword\(n-i) repeated ")
+            }
+            string.push(mut text, "bridge café the")
+            let parts = analyze(analyzer, text)
+            let joined = passages(analyzer, [(0u64, clone(text)), (0u64, "")])
+            let expected = result.unwrap(analysis_of(Ok(take joined)))
+            let Some(length) = single_passage(parts) else {
+                fail("single-passage row expanded")
+            }
+            assert(length == n * 2 + 4)
+            assert(postings(parts) == n + 3)
+            assert(list.len(parts) == n + 5)
+            let Corpus(packed) = view parts[0].0 else {
+                fail("missing corpus data")
+            }
+            let bloom: u64 = int.widen(packed[1])
+            let mut at = 3 + bloom
+            let size = result.unwrap(take_varint(packed, mut at))
+            let end = at + size
+            assert(list.slice(packed, at, end) == pack_analysis(expected))
+            if positioned {
+                assert(
+                    result.unwrap(tail_positions(packed, end, expected.terms))
+                        == expected.positions,
+                )
+                assert(list.len(packed) - end < list.len(pack_positions(expected)))
+                assert(result
+                    .is_err(tail_positions(
+                    list.slice(packed, 0, list.len(packed) - 1),
+                    end,
+                    expected.terms,
+                )))
+            } else {
+                assert(list.len(packed) == end)
+            }
+            let (
+                take terms,
+                take mention,
+                take positions,
+            ) = result.unwrap(fold_single(take parts, length, positioned))
+            assert(mention == pack_analysis(expected))
+            if positioned {
+                assert(positions == pack_positions(expected))
+            } else {
+                assert(list.is_empty(positions))
+            }
+            let Flat(size, take flat) = take terms else {
+                fail("expected one posting per term")
+            }
+            assert(size == length && list.len(flat) == list.len(expected.terms))
+            for i in 0u64 .. list.len(flat) {
+                assert(flat[i].0 == expected.terms[i].0)
+                assert(expected.terms[i].1 == [(0u64, flat[i].1)])
+            }
         }
     }
     Ok(())

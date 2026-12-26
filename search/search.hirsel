@@ -11,17 +11,23 @@
 // A query is a plain function of a store.Tx.
 /// One part of a row's analysis, built only by `analyze` and `passages`.
 /// `Corpus` stands for the row's tokens, `Passages` for its passages, each an
-/// ordinal and a token count, and `Posting` for one distinct term with the
+/// ordinal and a token count, and `Single` or `Posting` for one term with the
 /// ordinal and term frequency of each passage that holds it and, under a
 /// positional analyzer, the term's positions in each such passage.
 pub opaque type Term: shareable + send =
-    Corpus
+    Corpus(Bytes)
     | Passages(List[(u64, u64)])
+    | Single(String, Frequency)
     | Posting(String, List[(u64, u64)], List[List[u64]])
-    | PackedTail(Bytes)
 
-/// A row's analysis: `(Corpus, tokens)`, `(Passages(..), passages)`, then
-/// `(Posting(term, ..), passages holding term)` for each distinct term. The
+type Frequency: shareable + send {
+    count: u64,
+    first: Option[u64],
+    more: List[u64]
+}
+
+/// A row's analysis: corpus tokens, passage count, then the number of
+/// passages holding each distinct term in first-appearance order. The
 /// statistics aggregate sums each group's values over the rows.
 pub type Terms = List[(Term, u64)]
 
@@ -154,7 +160,7 @@ fn key_hashes(raw: Bytes) -> (u64, u64) {
 // The filter's bit of probe `p` of a key of hashes (`a`, `b`), in a filter
 // of `bits` bits.
 fn probe_bit(a: u64, b: u64, p: u64, bits: u64) -> u64 {
-    int.wrapping_add(a, int.wrapping_mul(p, b)) % bits
+    int.wrapping_add(a, int.wrapping_mul(p, b)) & (bits - 1)
 }
 
 fn filter_of(keys: List[Bytes]) -> Bytes {
@@ -566,7 +572,7 @@ fn sizer(start: u64) -> Sizer {
         has_passages: false,
         has_doc_col: false,
         doc_col: Column(least: 0, most: 0, widths: list.new()),
-        columns: list.new(),
+        columns: list.with_capacity(3),
     )
 }
 
@@ -692,28 +698,24 @@ fn fits(z: Sizer) -> bool {
         && (sized_plain(z) <= PACKED_BYTES || sized(z) <= PACKED_BYTES)
 }
 
-// The ends of the blocks `r` packs into, greedily: a block takes postings
-// while it fits, and always at least one. The first takes at least the first
-// `keep`, the open block as it is stored, so a fold never repacks a closed
-// block.
-fn cut(r: Run, keep: u64) -> List[u64] {
-    let n = run_len(r)
-    let mut ends: List[u64] = list.new()
-    let mut s = 0u64
-    while s < n {
-        let mut z = sizer(s)
-        let mut e = s
-        while e < n {
-            grow(mut z, r, e)
-            if e > s && (s != 0 || e >= keep) && !fits(z) {
-                break
-            }
-            e += 1
+fn next_block(r: Run, s: u64, keep: u64) -> (u64, PostingBlock) {
+    let mut z = sizer(s)
+    let mut e = s
+    while e < run_len(r) {
+        if z.postings == BLOCK_POSTINGS || (z.units == BLOCK_UNITS && opens(r, s, e)) {
+            break
         }
-        list.push(mut ends, e)
-        s = e
+        grow(mut z, r, e)
+        if e > s && e >= keep && !fits(z) {
+            z = sizer(s)
+            for i in s .. e {
+                grow(mut z, r, i)
+            }
+            break
+        }
+        e += 1
     }
-    take ends
+    (e, encode_block(r, s, e, z))
 }
 
 // Appends an exception: posting `index` of its block, as two bytes little
@@ -724,7 +726,17 @@ fn put_exception(mut out: Bytes, index: u64, high: u64) {
     put_varint(mut out, high)
 }
 
+fn put_constant(mut out: Bytes, value: u64) {
+    list.push(mut out, 0u8)
+    put_varint(mut out, value)
+    list.push(mut out, 0u8)
+}
+
 fn pack_column(mut out: Bytes, c: Column, r: Run, s: u64, e: u64, column: u64) {
+    if c.least == c.most {
+        put_constant(mut out, c.least)
+        return
+    }
     let n = e - s
     let (width, _) = column_choice(c.widths, n, c.least)
     let mut exceptions = 0u64
@@ -760,6 +772,10 @@ fn pack_column(mut out: Bytes, c: Column, r: Run, s: u64, e: u64, column: u64) {
 }
 
 fn pack_doc_column(mut out: Bytes, c: Column, r: Run, first_unit: u64, units: u64) {
+    if c.least == c.most {
+        put_constant(mut out, c.least)
+        return
+    }
     let deltas = units - 1
     let (width, _) = column_choice(c.widths, deltas, c.least)
     let mut exceptions = 0u64
@@ -793,11 +809,7 @@ fn pack_doc_column(mut out: Bytes, c: Column, r: Run, first_unit: u64, units: u6
 }
 
 // Packs postings [s, e) of `r` as one inline-sized block (<= PACKED_BYTES).
-fn encode_block(r: Run, s: u64, e: u64) -> PostingBlock {
-    let mut z = sizer(s)
-    for i in s .. e {
-        grow(mut z, r, i)
-    }
+fn encode_block(r: Run, s: u64, e: u64, z: Sizer) -> PostingBlock {
     let n = e - s
     let multi = n > z.units
     let flags: u8 = (
@@ -1254,8 +1266,6 @@ const CORPUS_TAG: u8 = 0u8
 
 const PASSAGES_TAG: u8 = 1u8
 
-const TAIL_TAG: u8 = 2u8
-
 const POSTING_TAG: u8 = 3u8
 
 // The projector folds any tail into a new generation and merges the oldest
@@ -1274,9 +1284,41 @@ const FOLD_STEPS: u64 = 1099511627776u64
 /// The analysis of `text` under `analyzer` as one passage, ordinal 0, in the
 /// form `declare`'s extractor returns.
 pub fn analyze(analyzer: Tokenizer, text: String) -> Terms {
-    let mut texts: List[(u64, String)] = list.new()
-    list.push(mut texts, (0u64, string.from(text)))
-    passages(analyzer, texts)
+    let mut postings: Map[String, Frequency] = map.new()
+    map.reserve(mut postings, order.min(64u64, string.byte_len(text) / 6))
+    let mut tokens = 0u64
+    visit_words(
+        text,
+        scoped fn(take word: String, _start: u64, _end: u64) {
+            if let Some(take term) = term_of(analyzer, take word) {
+                map.update_or_insert(
+                    mut postings,
+                    take term,
+                    Frequency(count: 0, first: None, more: list.new()),
+                    scoped fn(mut found: Frequency) {
+                        if analyzer.positions {
+                            if found.count == 0 {
+                                found.first = Some(tokens)
+                            } else {
+                                list.push(mut found.more, tokens)
+                            }
+                        }
+                        found.count += 1
+                    },
+                )
+                tokens += 1
+            }
+        },
+    )
+    let mut parts: Terms = list.with_capacity(map.len(postings) + 2)
+    list.push(mut parts, (Corpus(list.new()), tokens))
+    list.push(mut parts, (Passages([(0u64, tokens)]), 1u64))
+    for take (take word, take frequency) in take postings {
+        list.push(mut parts, (Single(take word, take frequency), 1u64))
+    }
+    let packed = pack_tail_from_parts(parts)
+    parts[0].0 = Corpus(take packed)
+    take parts
 }
 
 type Occurrences {
@@ -1290,6 +1332,9 @@ type Occurrences {
 /// before it joins that passage. Every passage counts in the corpus, one
 /// with no token included. Terms are in first-appearance order.
 pub fn passages(analyzer: Tokenizer, texts: List[(u64, String)]) -> Terms {
+    if list.len(texts) == 1 && texts[0].0 == 0 {
+        return analyze(analyzer, texts[0].1)
+    }
     // Map iteration preserves first appearance. Extend the last count
     // directly so non-positional analyses never allocate position lists.
     let mut postings: Map[String, Occurrences] = map.new()
@@ -1330,17 +1375,17 @@ pub fn passages(analyzer: Tokenizer, texts: List[(u64, String)]) -> Terms {
             position += 1
         }
     }
-    let mut parts: Terms = list.with_capacity(map.len(postings) + 3)
+    let mut parts: Terms = list.with_capacity(map.len(postings) + 2)
     let n = list.len(spans)
-    list.push(mut parts, (Corpus, tokens))
+    list.push(mut parts, (Corpus(list.new()), tokens))
     list.push(mut parts, (Passages(take spans), n))
     for take (take term, take found) in take postings {
         let Occurrences(counts: take counts, places: take places) = take found
         let count = list.len(counts)
         list.push(mut parts, (Posting(take term, take counts, take places), count))
     }
-    let packed = pack_tail_from_parts(parts, analyzer.positions)
-    list.push(mut parts, (PackedTail(take packed), 0u64))
+    let packed = pack_tail_from_parts(parts)
+    parts[0].0 = Corpus(take packed)
     take parts
 }
 
@@ -1380,15 +1425,15 @@ pub fn counted(
         }
     }
     let held = list.len(spans)
-    let mut parts: Terms = list.with_capacity(list.len(terms) + 3)
-    list.push(mut parts, (Corpus, tokens))
+    let mut parts: Terms = list.with_capacity(list.len(terms) + 2)
+    list.push(mut parts, (Corpus(list.new()), tokens))
     list.push(mut parts, (Passages(take spans), held))
     for take (take term, take occurs) in take terms {
         let count = list.len(occurs)
         list.push(mut parts, (Posting(take term, take occurs, list.new()), count))
     }
-    let packed = pack_tail_from_parts(parts, false)
-    list.push(mut parts, (PackedTail(take packed), 0u64))
+    let packed = pack_tail_from_parts(parts)
+    parts[0].0 = Corpus(take packed)
     Some(take parts)
 }
 
@@ -1455,7 +1500,9 @@ pub fn fields(analyzer: Tokenizer, texts: List[(u64, String, u64)]) -> Option[Te
 pub fn postings(terms: Terms) -> u64 {
     let mut count = 0u64
     for (part, _) in terms {
-        if let Posting(_, occurs, _) = view part {
+        if let Single(_, _) = view part {
+            count += 1
+        } else if let Posting(_, occurs, _) = view part {
             count += list.len(occurs)
         }
     }
@@ -1463,26 +1510,28 @@ pub fn postings(terms: Terms) -> u64 {
 }
 
 // A statistics group's key: tag 0 for the corpus, tag 1 for the passages,
-// tag 2 and the term for a term. The corpus group sums the rows' tokens, the
+// tag 3 and the term for a term. The corpus group sums the rows' tokens, the
 // passages group their passages, and a term's group the passages holding it.
 fn encode_group(t: Term, out: std.codec.KeySink) {
     match t {
-        Corpus => std.key_sink.write_u8(CORPUS_TAG, out),
+        Corpus(_) => std.key_sink.write_u8(CORPUS_TAG, out),
         Passages(_) => std.key_sink.write_u8(PASSAGES_TAG, out),
+        Single(term, _) => {
+            std.key_sink.write_u8(POSTING_TAG, out)
+            std.key_sink.write_string(term, out)
+        },
         Posting(term, _, _) => {
             std.key_sink.write_u8(POSTING_TAG, out)
             std.key_sink.write_string(term, out)
         },
-        PackedTail(_) => std.key_sink.write_u8(TAIL_TAG, out),
     }
 }
 
 fn decode_group(raw: Bytes, mut at: u64) -> Result[Term, std.codec.DecodeError] {
     let start = at
     match std.codec.take_key_u8(raw, mut at)? {
-        0u8 => Ok(Corpus),
+        0u8 => Ok(Corpus(list.new())),
         1u8 => Ok(Passages(list.new())),
-        2u8 => Ok(PackedTail(list.new())),
         3u8 => Ok(Posting(std.codec.take_key_string(raw, mut at)?, list.new(), list.new())),
         _ => Error(Invalid(start)),
     }
@@ -1520,7 +1569,7 @@ fn sub_table[J: key, W: codec](
 
 const TAIL_FALLBACK_TAG: u8 = 0u8
 
-const TAIL_PACKED_TAG: u8 = 1u8
+const TAIL_PACKED_TAG: u8 = 2u8
 
 const TAIL_BLOOM_PROBES: u64 = 4
 
@@ -1570,39 +1619,82 @@ fn tail_bloom_has(b: Bytes, offset: u64, bits: u64, ha: u64, hb: u64) -> bool {
     true
 }
 
-// Packs `parts` (`[Corpus, Passages(spans), Posting(...), ...]`) directly into
-// a compact tail document payload without cloning terms, occurrence lists, or
-// position lists.
-fn pack_tail_from_parts(parts: Terms, positional: bool) -> Bytes {
-    let Passages(spans) = view parts[1].0 else {
-        let mut fb: Bytes = list.with_capacity(1)
-        list.push(mut fb, TAIL_FALLBACK_TAG)
-        return take fb
-    }
-    let total = list.len(parts)
-    let n_terms = if total > 2 {
-        total - 2
+fn pack_occurrences(
+    mut out: Bytes,
+    single_zero: bool,
+    shared: u64,
+    suffix: u64,
+    tail: Bytes,
+    occurs: List[(u64, u64)],
+) {
+    if single_zero {
+        put_compact_term(mut out, shared, suffix, tail, occurs[0].1)
     } else {
-        0u64
+        put_varint(mut out, shared)
+        put_varint(mut out, suffix)
+        list.append(mut out, tail)
+        put_varint(mut out, list.len(occurs))
+        let mut previous = 0u64
+        let mut opening = true
+        for (ordinal, tf) in occurs {
+            put_ordinal(mut out, opening, previous, ordinal)
+            put_varint(mut out, tf - 1)
+            previous = ordinal
+            opening = false
+        }
     }
-    let mut order: List[u64] = list.with_capacity(n_terms)
-    for i in 2u64 .. total {
-        list.push(mut order, i)
+}
+
+fn posting_word(t: Term) -> View[String] in t {
+    match view t {
+        Single(word, _) => word,
+        Posting(word, _, _) => word,
+        _ => fail("expected a posting"),
     }
-    if n_terms > 1 {
-        std.list.sort(
-            mut order,
-            scoped fn(a: u64, b: u64) -> Order {
-                let Posting(ta, _, _) = view parts[a].0 else {
-                    return Equal
-                }
-                let Posting(tb, _, _) = view parts[b].0 else {
-                    return Equal
-                }
-                list.compare_bytes(string.as_bytes(ta), string.as_bytes(tb))
-            },
-        )
+}
+
+fn posting_order(parts: Terms) -> List[(u64, u64)] {
+    let mut order: List[(u64, u64)] = list.with_capacity(list.len(parts) - 2)
+    for i in 2u64 .. list.len(parts) {
+        list.push(mut order, (key_head(string.as_bytes(posting_word(parts[i].0))), i))
     }
+    std.list.sort(
+        mut order,
+        scoped fn(a: (u64, u64), b: (u64, u64)) -> Order {
+            if a.0 != b.0 {
+                return compare_u64(a.0, b.0)
+            }
+            list.compare_bytes(
+                string.as_bytes(posting_word(parts[a.1].0)),
+                string.as_bytes(posting_word(parts[b.1].0)),
+            )
+        },
+    )
+    take order
+}
+
+fn put_places(mut out: Bytes, first: u64, more: List[u64]) {
+    put_varint(mut out, first)
+    let mut before = first
+    for p in more {
+        put_ordinal(mut out, false, before, p)
+        before = p
+    }
+}
+
+fn pack_tail_from_parts(parts: Terms) -> Bytes {
+    let total = list.len(parts)
+    if total < 2 {
+        return [TAIL_FALLBACK_TAG]
+    }
+    let Corpus(_) = view parts[0].0 else {
+        return [TAIL_FALLBACK_TAG]
+    }
+    let Passages(spans) = view parts[1].0 else {
+        return [TAIL_FALLBACK_TAG]
+    }
+    let n_terms = total - 2
+    let order = posting_order(parts)
     let bloom_len: u64 = if n_terms == 0 {
         0u64
     } else if n_terms <= 24 {
@@ -1630,80 +1722,48 @@ fn pack_tail_from_parts(parts: Terms, positional: bool) -> Bytes {
     if bloom_len > 0 {
         list.fill(mut bloom, bloom_len, 0u8)
     }
+    let mut packed_p: Bytes = list.with_capacity(n_terms)
     let mut prev: Bytes = list.with_capacity(32)
-    for idx in order {
-        let Posting(term, occurs, _) = view parts[idx].0 else {
-            continue
-        }
-        let text = string.as_bytes(term)
-        if bloom_len > 0 {
-            let (ha, hb) = key_hashes(text)
-            for p in 0u64 .. TAIL_BLOOM_PROBES {
-                let bit = probe_bit(ha, hb, p, bloom_bits)
-                bloom[bit / 8] = bloom[bit / 8] | int.truncate(1u64 << (bit % 8))
-            }
+    for (_, idx) in order {
+        let part = view parts[idx].0
+        let text = string.as_bytes(posting_word(part))
+        let (ha, hb) = key_hashes(text)
+        for p in 0u64 .. TAIL_BLOOM_PROBES {
+            let bit = probe_bit(ha, hb, p, bloom_bits)
+            bloom[bit / 8] = bloom[bit / 8] | int.truncate(1u64 << (bit % 8))
         }
         let shared = common_prefix(prev, text)
         let suffix = list.len(text) - shared
         let tail = list.slice(text, shared, list.len(text))
-        if single_zero {
-            put_compact_term(mut packed_a, shared, suffix, tail, occurs[0].1)
-        } else {
-            put_varint(mut packed_a, shared)
-            put_varint(mut packed_a, suffix)
-            list.append(mut packed_a, tail)
-            put_varint(mut packed_a, list.len(occurs))
-            let mut previous = 0u64
-            let mut opening = true
-            for (ordinal, tf) in occurs {
-                put_ordinal(mut packed_a, opening, previous, ordinal)
-                put_varint(mut packed_a, tf - 1)
-                previous = ordinal
-                opening = false
-            }
+        match view part {
+            Single(_, f) => {
+                if !single_zero {
+                    return [TAIL_FALLBACK_TAG]
+                }
+                put_compact_term(mut packed_a, shared, suffix, tail, f.count)
+                if let Some(first) = f.first {
+                    put_places(mut packed_p, first, f.more)
+                }
+            },
+            Posting(_, occurs, places) => {
+                pack_occurrences(mut packed_a, single_zero, shared, suffix, tail, occurs)
+                for positions in places {
+                    put_places(
+                        mut packed_p,
+                        positions[0],
+                        list.slice(positions, 1, list.len(positions)),
+                    )
+                }
+            },
+            _ => return [TAIL_FALLBACK_TAG],
         }
         list.truncate(mut prev, shared)
         list.append(mut prev, tail)
     }
-    let has_pos: u8 = if positional && n_terms > 0 {
+    let has_pos: u8 = if list.len(packed_p) > 0 {
         1u8
     } else {
         0u8
-    }
-    let mut packed_p: Bytes = list.new()
-    if has_pos == 1u8 {
-        put_varint(mut packed_p, n_terms)
-        for idx in order {
-            let Posting(term, occurs, places_list) = view parts[idx].0 else {
-                continue
-            }
-            let text = string.as_bytes(term)
-            put_varint(mut packed_p, list.len(text))
-            list.append(mut packed_p, text)
-            put_varint(mut packed_p, list.len(occurs))
-            for o in 0u64 .. list.len(occurs) {
-                let prev_ord = if o == 0 {
-                    0u64
-                } else {
-                    occurs[o - 1].0
-                }
-                put_ordinal(mut packed_p, o == 0, prev_ord, occurs[o].0)
-                let places = view places_list[o]
-                put_varint(mut packed_p, list.len(places) - 1)
-                for p in 0u64 .. list.len(places) {
-                    put_ordinal(
-                        mut packed_p,
-                        p == 0,
-                        if p == 0 {
-                            0u64
-                        } else {
-                            places[p - 1]
-                        },
-                        places[p],
-                    )
-                }
-            }
-        }
     }
     let mut out: Bytes = list.with_capacity(
         3 + bloom_len + varint_size(list.len(packed_a)) + list.len(packed_a) + list.len(packed_p),
@@ -1724,7 +1784,7 @@ fn pack_tail_from_parts(parts: Terms, positional: bool) -> Bytes {
 
 fn encode_tail_pair(pair: (Term, u64), out: std.codec.Sink) -> Result[(), std.codec.EncodeError] {
     match pair.0 {
-        PackedTail(packed) => {
+        Corpus(packed) => {
             std.codec_sink.write_u8(1u8, out)
             std.codec.emit_with(packed, std.codec.of_bytes(), out)
         },
@@ -1733,7 +1793,7 @@ fn encode_tail_pair(pair: (Term, u64), out: std.codec.Sink) -> Result[(), std.co
 }
 
 fn decode_tail_pair(_b: Bytes, mut _at: u64) -> Result[(Term, u64), std.codec.DecodeError] {
-    Ok((Corpus, 0u64))
+    Ok((Corpus(list.new()), 0u64))
 }
 
 fn schema_tail_pair(
@@ -1764,13 +1824,13 @@ fn decode_tail_terms(b: Bytes, mut at: u64) -> Result[Terms, std.codec.DecodeErr
         let tag = std.codec.take_u8(b, mut at)?
         if tag == 1u8 {
             let raw = std.codec.take_bytes(b, mut at)?
-            list.push(mut parts, (PackedTail(take raw), 0u64))
+            list.push(mut parts, (Corpus(take raw), 0u64))
             return Ok(take parts)
         }
     }
     let mut fb: Bytes = list.with_capacity(1)
     list.push(mut fb, TAIL_FALLBACK_TAG)
-    list.push(mut parts, (PackedTail(take fb), 0u64))
+    list.push(mut parts, (Corpus(take fb), 0u64))
     Ok(take parts)
 }
 
@@ -1968,22 +2028,7 @@ fn pack_analysis(a: Analysis) -> Bytes {
         let shared = common_prefix(prev, text)
         let suffix = list.len(text) - shared
         let tail = list.slice(text, shared, list.len(text))
-        if single_zero {
-            put_compact_term(mut out, shared, suffix, tail, occurs[0].1)
-        } else {
-            put_varint(mut out, shared)
-            put_varint(mut out, suffix)
-            list.append(mut out, tail)
-            put_varint(mut out, list.len(occurs))
-            let mut previous = 0u64
-            let mut opening = true
-            for (ordinal, tf) in occurs {
-                put_ordinal(mut out, opening, previous, ordinal)
-                put_varint(mut out, tf - 1)
-                previous = ordinal
-                opening = false
-            }
-        }
+        pack_occurrences(mut out, single_zero, shared, suffix, tail, occurs)
         list.truncate(mut prev, shared)
         list.append(mut prev, tail)
     }
@@ -2126,18 +2171,7 @@ fn pack_positions(a: Analysis) -> Bytes {
             put_ordinal(mut out, o == 0, before, occurs[o].0)
             let places = view a.positions[t][o]
             put_varint(mut out, list.len(places) - 1)
-            for p in 0u64 .. list.len(places) {
-                put_ordinal(
-                    mut out,
-                    p == 0,
-                    if p == 0 {
-                        0u64
-                    } else {
-                        places[p - 1]
-                    },
-                    places[p],
-                )
-            }
+            put_places(mut out, places[0], list.slice(places, 1, list.len(places)))
         }
     }
     take out
@@ -2264,7 +2298,7 @@ fn select_analysis(
             if let Some(_) = view given {
                 return Error(MigrationFault)
             }
-            let Passages(take spans) = replace(mut terms[i].0, Corpus) else {
+            let Passages(take spans) = replace(mut terms[i].0, Corpus(list.new())) else {
                 return Error(MigrationFault)
             }
             given = Some(take spans)
@@ -2282,7 +2316,20 @@ fn select_analysis(
     let mut positions: List[List[List[u64]]] = list.new()
     let mut positional: Option[bool] = None
     for take (take part, _) in take terms {
-        let Posting(take term, take occurs, take places) = take part else {
+        let posting = match take part {
+            Single(take word, take f) => {
+                let mut places: List[List[u64]] = list.new()
+                if let Some(first) = f.first {
+                    let mut at: List[u64] = list.with_capacity(f.count)
+                    list.push(mut at, first)
+                    list.append(mut at, f.more)
+                    list.push(mut places, take at)
+                }
+                Posting(take word, [(0u64, f.count)], take places)
+            },
+            take other => take other,
+        }
+        let Posting(take term, take occurs, take places) = take posting else {
             continue
         }
         let placed = list.len(places) != 0
@@ -2413,11 +2460,8 @@ fn assign_doc_ids[K, V](
     env: Derived[K, V],
     g: u32,
     rows: List[Folded],
-) -> Result[List[u32], store.Error] {
+) -> Result[u32, store.Error] {
     let n = list.len(rows)
-    if n == 0 {
-        return Ok(list.new())
-    }
     let base: u32 = match store.fetch(tx, env.docs, (g, DOC_COUNT_SLOT))? {
         None => 0u32,
         Some(DocCount(count)) => count,
@@ -2444,13 +2488,10 @@ fn assign_doc_ids[K, V](
     } else {
         list.with_capacity(int.widen(DOC_CHUNK))
     }
-    let mut doc_ids: List[u32] = list.with_capacity(n)
     for i in 0u64 .. n {
         if i > 0 && list.compare_bytes(rows[i].raw, rows[i - 1].raw) != Greater {
             return Error(MigrationFault)
         }
-        let doc_id: u32 = int.truncate(base_u64 + i)
-        list.push(mut doc_ids, doc_id)
         list.push(mut chunk, clone(rows[i].raw))
         if list.len(chunk) == int.widen(DOC_CHUNK) {
             store.put(mut tx, env.docs, (g, chunk_idx), DocChunk(pack_doc_chunk(chunk)))?
@@ -2462,7 +2503,7 @@ fn assign_doc_ids[K, V](
         store.put(mut tx, env.docs, (g, chunk_idx), DocChunk(pack_doc_chunk(chunk)))?
     }
     store.put(mut tx, env.docs, (g, DOC_COUNT_SLOT), DocCount(int.truncate(base_u64 + n)))?
-    Ok(take doc_ids)
+    Ok(base)
 }
 
 fn key_bytes[K](primary: std.codec.Key[K], key: K) -> Bytes {
@@ -2490,15 +2531,11 @@ fn put_block[K, V](
     run: Run,
     s: u64,
     e: u64,
+    block: PostingBlock,
 ) -> Result[Fence, store.Error] {
     let last_doc = run.units[run.unit_of[e - 1]]
     let passage = run.passages[e - 1]
-    store.put(
-        mut tx,
-        env.blocks,
-        (g, string.from(term), last_doc, passage),
-        encode_block(run, s, e),
-    )?
+    store.put(mut tx, env.blocks, (g, string.from(term), last_doc, passage), block)?
     Ok(Fence(last_doc: last_doc, passage: passage, blocks: 1, frontier: run_frontier(run, s, e)))
 }
 
@@ -2626,52 +2663,128 @@ fn last_passage(b: Bytes, l: Layout) -> Result[u64, store.Error] {
     Ok(passage)
 }
 
-// A row a page writes into a generation: its key's bytes and, per distinct
-// term in its analysis's order, the (passage, tf, length) of each passage
-// that holds the term, in increasing passage.
+type FoldedTerms =
+    Flat(u64, List[(String, u64)])
+    | Spanning(List[(u64, u64)], List[(String, List[(u64, u64)])])
+
 type Folded {
     raw: Bytes,
-    terms: List[(String, List[(u64, u64, u64)])]
+    terms: FoldedTerms,
+    count: u64
 }
 
-fn folded(take raw: Bytes, analysis: Analysis) -> Result[Folded, store.Error] {
-    let mut terms: List[
-        (String, List[(u64, u64, u64)]),
-    ] = list.with_capacity(list.len(analysis.terms))
-    for (term, occurs) in analysis.terms {
-        let mut entries: List[(u64, u64, u64)] = list.with_capacity(list.len(occurs))
-        for (passage, tf) in occurs {
-            let Some(index) = passage_index(analysis.passages, passage) else {
-                return Error(MigrationFault)
-            }
-            list.push(mut entries, (passage, tf, analysis.passages[index].1))
-        }
-        list.push(mut terms, (string.from(term), take entries))
-    }
-    Ok(Folded(raw: take raw, terms: take terms))
-}
-
-// The postings `row` writes (TEND-3): one per distinct term per passage that
-// holds it, as `postings` counts them.
-fn row_postings(row: Folded) -> u64 {
+fn folded(take raw: Bytes, take analysis: Analysis) -> Folded {
+    let Analysis(passages: take spans, terms: take terms, ..) = take analysis
     let mut n = 0u64
-    for (_, entries) in row.terms {
+    for (_, entries) in terms {
         n += list.len(entries)
     }
-    n
+    Folded(raw: take raw, terms: Spanning(take spans, take terms), count: n)
 }
 
-// Appends the postings of `term` that `units` name, (row, term) indexes into
-// `rows` in increasing docID order, to generation `g`, reading and writing its
-// TermMeta once.
+fn single_passage(parts: Terms) -> Option[u64] {
+    if list.len(parts) < 3 {
+        return None
+    }
+    let Corpus(_) = view parts[0].0 else {
+        return None
+    }
+    let Passages(spans) = view parts[1].0 else {
+        return None
+    }
+    if list.len(spans) != 1 || spans[0].0 != 0 {
+        return None
+    }
+    for i in 2u64 .. list.len(parts) {
+        let Single(_, _) = view parts[i].0 else {
+            return None
+        }
+    }
+    Some(spans[0].1)
+}
+
+fn fold_single(
+    take input: Terms,
+    length: u64,
+    positional: bool,
+) -> Result[(FoldedTerms, Bytes, Bytes), store.Error] {
+    let mut parts = take input
+    let order = posting_order(parts)
+    let n = list.len(order)
+    let mut flat: List[(String, u64)] = list.with_capacity(n)
+    let mut mention: Bytes = list.with_capacity(4 + n * 7)
+    put_varint(mut mention, 1)
+    put_varint(mut mention, 0)
+    put_varint(mut mention, length)
+    put_varint(mut mention, n)
+    let mut positions: Bytes = list.new()
+    if positional {
+        list.reserve(mut positions, 1 + n * 10)
+        put_varint(mut positions, n)
+    }
+    let mut placed: Option[bool] = None
+    for (_, idx) in order {
+        let Single(take word, take f) = replace(mut parts[idx].0, Corpus(list.new())) else {
+            return Error(MigrationFault)
+        }
+        let text = string.as_bytes(word)
+        let at = list.len(flat)
+        let shared = if at == 0 {
+            0u64
+        } else {
+            if flat[at - 1].0 == word {
+                return Error(MigrationFault)
+            }
+            common_prefix(string.as_bytes(flat[at - 1].0), text)
+        }
+        let size = list.len(text)
+        put_compact_term(
+            mut mention,
+            shared,
+            size - shared,
+            list.slice(text, shared, size),
+            f.count,
+        )
+        let has_positions = option.is_some(f.first)
+        if let Some(expected) = placed {
+            if has_positions != expected {
+                return Error(MigrationFault)
+            }
+        }
+        placed = Some(has_positions)
+        if let Some(first) = f.first {
+            let last = if list.len(f.more) == 0 {
+                first
+            } else {
+                f.more[list.len(f.more) - 1]
+            }
+            if last >= length {
+                return Error(MigrationFault)
+            }
+            if positional {
+                put_varint(mut positions, size)
+                list.append(mut positions, text)
+                put_varint(mut positions, 1)
+                put_varint(mut positions, 0)
+                put_varint(mut positions, f.count - 1)
+                put_places(mut positions, first, f.more)
+            }
+        } else if positional {
+            return Error(MigrationFault)
+        }
+        list.push(mut flat, (take word, f.count))
+    }
+    Ok((Flat(length, take flat), take mention, take positions))
+}
+
+type PagePosting = (u32, u64, u64, u64)
+
 fn append_units[K, V](
     mut tx: store.Tx,
     env: Derived[K, V],
     g: u32,
     term: String,
-    rows: List[Folded],
-    doc_ids: List[u32],
-    units: List[(u64, u64)],
+    units: List[PagePosting],
 ) -> Result[(), store.Error] {
     let at = (g, string.from(term))
     let n = list.len(units)
@@ -2683,7 +2796,7 @@ fn append_units[K, V](
     ) = store.fetch(tx, env.meta, at)? {
         closed = was_closed
         let l = layout(stored)?
-        if n > 0 && doc_ids[units[0].0] <= l.last_doc {
+        if n > 0 && units[0].0 <= l.last_doc {
             return Error(MigrationFault)
         }
         if l.units < BLOCK_UNITS && l.postings < BLOCK_POSTINGS {
@@ -2700,24 +2813,17 @@ fn append_units[K, V](
         }
     }
     let keep = run_len(run)
-    for i in 0u64 .. n {
-        let (r, t) = units[i]
-        let doc = doc_ids[r]
-        let size = run_len(run)
-        if size > 0 && doc <= run.units[run.unit_of[size - 1]] {
-            return Error(MigrationFault)
-        }
-        for (passage, tf, length) in rows[r].terms[t].1 {
-            run_push(mut run, doc, passage, tf, length)
-        }
+    list.reserve(mut run.units, n)
+    list.reserve(mut run.unit_of, n)
+    list.reserve(mut run.passages, n)
+    list.reserve(mut run.tfs, n)
+    list.reserve(mut run.lengths, n)
+    for (doc, passage, tf, length) in units {
+        run_push(mut run, doc, passage, tf, length)
     }
-    let ends = cut(run, keep)
-    let count = list.len(ends)
-    let closes = match full {
-        Some(_) => true,
-        None => false,
-    }
-    if count > 1 || closes {
+    let mut s = 0u64
+    let mut pending = next_block(run, s, keep)
+    if pending.0 < run_len(run) || option.is_some(full) {
         let mut fences: List[Fence] = if closed {
             let Some(take held) = store.fetch(tx, env.fences, (g, string.from(term)))? else {
                 return Error(MigrationFault)
@@ -2735,21 +2841,16 @@ fn append_units[K, V](
             )?
             list.push(mut fences, take fence)
         }
-        let mut s = 0u64
-        for i in 0u64 .. count - 1 {
-            list.push(mut fences, put_block(mut tx, env, g, term, run, s, ends[i])?)
-            s = ends[i]
+        while pending.0 < run_len(run) {
+            let e = pending.0
+            list.push(mut fences, put_block(mut tx, env, g, term, run, s, e, pending.1)?)
+            s = e
+            pending = next_block(run, s, keep)
         }
         store.put(mut tx, env.fences, (g, string.from(term)), coarsened(take fences)?)?
         closed = true
     }
-    let s = if count > 1 {
-        ends[count - 2]
-    } else {
-        0u64
-    }
-    let e = run_len(run)
-    let PostingBlock(pfor: take packed) = encode_block(run, s, e)
+    let (e, PostingBlock(pfor: take packed)) = take pending
     store.put(
         mut tx,
         env.meta,
@@ -2765,34 +2866,50 @@ fn write_rows[K, V](
     mut tx: store.Tx,
     env: Derived[K, V],
     g: u32,
-    rows: List[Folded],
+    take rows: List[Folded],
 ) -> Result[(), store.Error] {
     if list.len(rows) == 0 {
         return Ok(())
     }
-    let doc_ids = assign_doc_ids(mut tx, env, g, rows)?
-    let mut order: List[String] = list.new()
-    let mut slots: Map[String, u64] = map.new()
-    let mut units: List[List[(u64, u64)]] = list.new()
-    for r in 0u64 .. list.len(rows) {
-        for t in 0u64 .. list.len(rows[r].terms) {
-            let term = view rows[r].terms[t].0
-            let mut slot = list.len(order)
-            let mut fresh = true
-            if let Some(found) = map.get(slots, term) {
-                slot = found
-                fresh = false
-            }
-            if fresh {
-                map.insert(mut slots, string.from(term), slot)
-                list.push(mut order, string.from(term))
-                list.push(mut units, list.new())
-            }
-            list.push(mut units[slot], (r, t))
+    let mut doc = assign_doc_ids(mut tx, env, g, rows)?
+    let mut grouped: Map[String, List[PagePosting]] = map.new()
+    for take Folded(terms: take held, ..) in take rows {
+        match take held {
+            Flat(length, take flat) => {
+                for take (take term, tf) in take flat {
+                    map.update_or_insert(
+                        mut grouped,
+                        take term,
+                        list.new(),
+                        scoped fn(mut units: List[PagePosting]) {
+                            list.push(mut units, (doc, 0u64, tf, length))
+                        },
+                    )
+                }
+            },
+            Spanning(take spans, take terms) => {
+                for take (take term, take occurs) in take terms {
+                    map.update_or_insert(
+                        mut grouped,
+                        take term,
+                        list.new(),
+                        scoped fn(mut units: List[PagePosting]) -> Result[(), store.Error] {
+                            for (passage, tf) in occurs {
+                                let Some(index) = passage_index(spans, passage) else {
+                                    return Error(MigrationFault)
+                                }
+                                list.push(mut units, (doc, passage, tf, spans[index].1))
+                            }
+                            Ok(())
+                        },
+                    )?
+                }
+            },
         }
+        doc += 1u32
     }
-    for slot in 0u64 .. list.len(order) {
-        append_units(mut tx, env, g, order[slot], rows, doc_ids, units[slot])?
+    for (term, units) in grouped {
+        append_units(mut tx, env, g, term, units)?
     }
     Ok(())
 }
@@ -2816,7 +2933,26 @@ fn fold_change[K, V](
             Ok(None)
         },
         Some(value) => {
-            let analysis = analysis_of((code.callable(env.terms))(delta.key, value))?
+            let parts = (code.callable(env.terms))(delta.key, value) ?=> |c| Full(Allocation(c))
+            if let Some(length) = single_passage(parts) {
+                let count = list.len(parts) - 2
+                let (
+                    take terms,
+                    take mention,
+                    take positions,
+                ) = fold_single(take parts, length, env.positional)?
+                store.put(mut tx, env.mentions, (g, clone(raw)), Present(take mention))?
+                if env.positional {
+                    store.put(
+                        mut tx,
+                        env.positions,
+                        (g, clone(raw)),
+                        Positions(packed: take positions),
+                    )?
+                }
+                return Ok(Some(Folded(raw: take raw, terms: take terms, count: count)))
+            }
+            let analysis = analysis_of(Ok(take parts))?
             store.put(mut tx, env.mentions, (g, clone(raw)), Present(pack_analysis(analysis)))?
             if env.positional && list.len(analysis.terms) > 0 {
                 if list.len(analysis.positions) == 0 {
@@ -2829,7 +2965,7 @@ fn fold_change[K, V](
                     Positions(packed: pack_positions(analysis)),
                 )?
             }
-            Ok(Some(folded(take raw, analysis)?))
+            Ok(Some(folded(take raw, take analysis)))
         },
     }
 }
@@ -2851,12 +2987,12 @@ fn fold_apply[K, V](
         g = delta.generation
         list.push(mut keys, key_bytes(env.primary, delta.key))
         if let Some(take row) = fold_change(mut tx, env, delta)? {
-            written += row_postings(row)
+            written += row.count
             list.push(mut rows, take row)
         }
     }
     write_filter(mut tx, env, g, take keys)?
-    write_rows(mut tx, env, g, rows)
+    write_rows(mut tx, env, g, take rows)
 }
 
 // Writes the key filter of a page's `keys`, every key it mentions in
@@ -2948,18 +3084,18 @@ fn fold_merge[K, V](
             }
             let row = match view mention {
                 Masked => None,
-                Present(packed) => Some(folded(clone(key), unpack_analysis(packed)?)?),
+                Present(packed) => Some(folded(clone(key), unpack_analysis(packed)?)),
             }
             store.put(mut out, env.mentions, (merge.into, clone(key)), mention)?
             if let Some(kept) = view row {
-                if env.positional && list.len(kept.terms) > 0 {
+                if env.positional && kept.count > 0 {
                     copy_positions(mut out, env, merge, key)?
                 }
             }
             match take row {
                 None => Ok(0),
                 Some(take kept) => {
-                    let count = row_postings(kept)
+                    let count = kept.count
                     log.append(present, take kept)
                     Ok(count)
                 },
@@ -3835,7 +3971,7 @@ fn corpus_of(
         return Ok(Some((v.passages, total / count)))
     }
     trace.stats += 1
-    let tokens = store.totals(tx, stats, Corpus)?.sum
+    let tokens = store.totals(tx, stats, Corpus(list.new()))?.sum
     if tokens == 0 {
         return Ok(None)
     }
@@ -4260,6 +4396,35 @@ fn make_tail_query(scoring: Scoring) -> TailQuery {
     TailQuery(terms: take terms, has_required: has_required, is_constrained: constrained(scoring))
 }
 
+fn tail_positions(
+    packed: Bytes,
+    start: u64,
+    terms: List[(String, List[(u64, u64)])],
+) -> Result[List[List[List[u64]]], store.Error] {
+    let mut at = start
+    let mut positions: List[List[List[u64]]] = list.with_capacity(list.len(terms))
+    for (_, occurs) in terms {
+        let mut lists: List[List[u64]] = list.with_capacity(list.len(occurs))
+        for (_, count) in occurs {
+            if count > list.len(packed) - at {
+                return Error(MigrationFault)
+            }
+            let mut places: List[u64] = list.with_capacity(count)
+            let mut last = 0u64
+            for i in 0u64 .. count {
+                last = take_ordinal(packed, mut at, i == 0, last)?
+                list.push(mut places, last)
+            }
+            list.push(mut lists, take places)
+        }
+        list.push(mut positions, take lists)
+    }
+    if at != list.len(packed) {
+        return Error(MigrationFault)
+    }
+    Ok(take positions)
+}
+
 // Scores one pre-analyzed packed tail document. Returns Ok(true) when handled
 // directly (including Bloom-filtered misses), or Ok(false) when the entry
 // requests fallback to `score_row`.
@@ -4274,7 +4439,7 @@ fn score_packed_tail[K](
     qualify: scoped fn(K, u64) -> Result[Membership, store.Error],
 ) -> Result[bool, store.Error] {
     let plen = list.len(packed)
-    if plen == 0 || packed[0] == TAIL_FALLBACK_TAG {
+    if plen == 0 || packed[0] < TAIL_PACKED_TAG {
         return Ok(false)
     }
     if packed[0] != TAIL_PACKED_TAG || plen < 3 {
@@ -4426,16 +4591,7 @@ fn score_packed_tail[K](
         if has_pos != 1u8 {
             return Error(MigrationFault)
         }
-        let Analysis(passages: take a_passages, terms: take a_terms, ..) = take analysis
-        let Analysis(
-            positions: take pos_lists,
-            ..,
-        ) = unpack_positions(clone(list.slice(packed, a_end, plen)))?
-        analysis = Analysis(
-            passages: take a_passages,
-            terms: take a_terms,
-            positions: take pos_lists,
-        )
+        analysis.positions = tail_positions(packed, a_end, analysis.terms)?
     }
     score_analysis(mut best, k, primary, scoring, raw, analysis, qualify)?
     Ok(true)
@@ -4533,7 +4689,7 @@ fn score_tail_rows[K, V](
                             skipped = 0
                             let mut handled = false
                             if list.len(entry_terms) == 1 {
-                                if let PackedTail(packed) = view entry_terms[0].0 {
+                                if let Corpus(packed) = view entry_terms[0].0 {
                                     handled = score_packed_tail(
                                         mut best,
                                         k,

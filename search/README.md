@@ -109,7 +109,13 @@ position.
   passages that hold it, its document frequency. It changes in the same
   transaction as the row. The store records the revision of `terms`, so a
   changed analyzer, row codec or default rebuilds it at the next `Migrate`.
-- `name`, a projector over the table, with six plain Store tables:
+- `name.tail`, a covering index keyed by the row's primary key. Each
+  transaction writes a Bloom filter and a prefix-compressed term dictionary.
+  Positional rows append only position deltas in dictionary order. The
+  dictionary already gives each term's passages and frequencies, so the
+  deltas need no second copy of the terms or counts.
+- `name`, a projector over the table, with seven plain Store tables,
+  including `name.docs`, which maps each generation's dense IDs to keys, and
   `name.terms`, one TermMeta row per generation and term, holding its open
   block; `name.fences`, the fences of the terms with closed blocks;
   `name.blocks`, the closed posting blocks, keyed by generation, term, and
