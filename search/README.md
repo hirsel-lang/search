@@ -353,23 +353,40 @@ key is the string's position.
 
 ## In-memory indexes
 
-`search.memory_index(analyzer, texts)` builds an immutable inverted index with
-one passage per input string. `search.memory_query(index, query, k, params)`
-reuses the package tokenizer, BM25 term weighting and document-address tie
-break, while avoiding a document scan for each query. Input positions are the
-stable `u64` document IDs. The index owns its posting lists and can be shared
-between readers after construction.
+A `MemoryIndex` is an immutable index of documents with one or more text
+fields, for a corpus that is built once and then only read. It needs no store.
 
-For BM25F-style documents, pass `MemoryDocument(fields: [(text, boost), ...])`
-values to `search.memory_index_fields`. A field's integer boost contributes to
-both its term frequency and the passage length. The constructor is immutable
-after it returns, so callers should build a replacement index when their source
-snapshot changes.
+```hirsel
+let Some(take builder) = search.memory_builder(analyzer, search.defaults(), [2.0f32, 1.0f32]) else {
+    fail("a field boost is negative or not finite")
+}
+let mut pages = take builder
+for page in site {
+    search.memory_add(mut pages, [clone(page.title), clone(page.body)])
+}
+let index = search.memory_index(take pages)
+let hits = search.memory_query(index, "block max", 20)
+```
 
-The in-memory path follows Tantivy's one-byte field-length quantization before
-the f32 score calculation. `Hit.score` remains the package's f64 API type, with
-the f32 result widened at the boundary. Store-backed queries retain their
-existing f64 arithmetic and block-max behavior.
+The boosts name the fields: one text per boost, in the same order, and each
+field's score is multiplied by its boost. The BM25 parameters are fixed when
+the index is built. A hit's `document` counts the documents in the order they
+were added, so the caller keeps their titles and paths in a list of its own.
+A changed corpus is a new index.
+
+`memory_query_clauses` takes `Required`, `Optional` and `Excluded` clauses. A
+clause applies to each word of its text, and a document holds a word when any
+of its fields does. A required word that no document holds matches nothing,
+and neither does a query of excluded words alone. A repeated word scores each
+time. The index keeps no positions, so there is no phrase clause.
+
+A document's score is the `f32` sum of BM25 over its words and fields, with
+each field's length rounded to one byte and its statistics taken over that
+field alone, as Tantivy 0.27 scores one segment.
+
+A posting takes eight bytes: its document and its precomputed term-frequency
+factor. A query skips blocks of 128 postings whose best score cannot reach the
+hits it already has.
 
 ## Fuzzy and prefix queries
 
@@ -499,6 +516,11 @@ Each query scores every row in the unprojected tail. Projector steps move those 
   passage, and cut at `k`, with the same keys, passages and score bits. The
   law fails if no query had a tie across the `k` boundary, none met a build,
   or no row had zero terms.
+- `memory_index_matches_plain_bm25` builds in-memory indexes of random
+  two-field corpora of up to 1,500 documents and asks each for random mixes of
+  required, optional, excluded, repeated and absent words. The hits must be
+  the documents the clauses allow, ranked by BM25 computed in the law from
+  word counts, to a relative tolerance of `1e-5`.
 - `porter2_matches_snowball_vocabulary` stems 5,376 words of snowball-data's
   English vocabulary, every eighth word and each word an exception or
   special prefix names, and requires Snowball's own output for each, plus

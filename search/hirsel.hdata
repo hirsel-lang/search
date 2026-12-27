@@ -15,6 +15,7 @@ pkg_v1.Package(
         ("folding.hirsel", "search"),
         ("unicode.hirsel", "search"),
         ("fieldnorm.hirsel", "search"),
+        ("memory.hirsel", "search"),
     ],
     dependencies: [
         (
@@ -53,6 +54,7 @@ pkg_v1.Package(
             ("heap_law.hirsel", "search"),
             ("filter_law.hirsel", "search"),
             ("tests.hirsel", "tests"),
+            ("memory_law.hirsel", "tests"),
             ("visible_law.hirsel", "tests"),
             ("crash_laws.hirsel", "tests"),
             ("example.hirsel", "example"),

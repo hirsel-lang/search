@@ -1,0 +1,202 @@
+const MEMORY_WORDS: u64 = 6
+
+const MEMORY_FIELDS: u64 = 2
+
+// A corpus as word counts: `counts[(doc * MEMORY_FIELDS + field) * MEMORY_WORDS + word]`.
+type MemoryCorpus {
+    documents: u64,
+    counts: List[u64],
+    // Documents that hold word `word` in field `field`, at `field * MEMORY_WORDS + word`.
+    holding: List[u64],
+    index: search.MemoryIndex
+}
+
+fn memory_draw(mut state: u64, below: u64) -> u64 {
+    state = int.wrapping_add(
+        int.wrapping_mul(state, 6364136223846793005u64),
+        1442695040888963407u64,
+    )
+    (state >> 33) % below
+}
+
+// Word 0 is in most documents and each later word in about half as many as
+// the one before; word `MEMORY_WORDS` is in none.
+fn memory_word(mut state: u64) -> u64 {
+    let mut word = 0u64
+    while word + 1 < MEMORY_WORDS && memory_draw(mut state, 2) == 0 {
+        word += 1
+    }
+    word
+}
+
+fn memory_corpus(mut state: u64, documents: u64) -> MemoryCorpus {
+    let mut counts = std.list.filled(documents * MEMORY_FIELDS * MEMORY_WORDS, 0u64)
+    let mut builder = option
+        .unwrap(search.memory_builder(
+        search.tokenizer(list.new()),
+        search.defaults(),
+        [2.0f32, 1.0f32],
+    ))
+    for doc in 0u64 .. documents {
+        let mut texts: List[String] = list.new()
+        for field in 0u64 .. MEMORY_FIELDS {
+            let mut text = string.new()
+            for _ in 0u64 .. memory_draw(mut state, 3 + field * 9) {
+                let word = memory_word(mut state)
+                counts[(doc * MEMORY_FIELDS + field) * MEMORY_WORDS + word] += 1
+                string.push(mut text, "W\(word), ")
+            }
+            list.push(mut texts, take text)
+        }
+        search.memory_add(mut builder, texts)
+    }
+    let mut holding = std.list.filled(MEMORY_FIELDS * MEMORY_WORDS, 0u64)
+    for at in 0u64 .. list.len(counts) {
+        if counts[at] != 0 {
+            holding[at % (MEMORY_FIELDS * MEMORY_WORDS)] += 1
+        }
+    }
+    MemoryCorpus(
+        documents: documents,
+        counts: take counts,
+        holding: take holding,
+        index: search.memory_index(take builder),
+    )
+}
+
+// BM25 from its definition, None where `doc` does not match.
+fn memory_model(
+    c: MemoryCorpus,
+    clauses: List[(u64, u64)],
+    lengths: List[f64],
+    doc: u64,
+) -> Option[f64] {
+    let mut required = false
+    let mut some = false
+    let mut score: f64 = 0.0
+    for (kind, word) in clauses {
+        let mut held = false
+        for field in 0u64 .. MEMORY_FIELDS {
+            if word == MEMORY_WORDS
+                || c.counts[(doc * MEMORY_FIELDS + field) * MEMORY_WORDS + word] == 0 {
+                continue
+            }
+            held = true
+            let df: f64 = float.from_int(c.holding[field * MEMORY_WORDS + word])
+            let n: f64 = float.from_int(c.documents)
+            let tf: f64 = float.from_int(
+                c.counts[(doc * MEMORY_FIELDS + field) * MEMORY_WORDS + word],
+            )
+            let mut length = 0u64
+            for each in 0u64 .. MEMORY_WORDS {
+                length += c.counts[(doc * MEMORY_FIELDS + field) * MEMORY_WORDS + each]
+            }
+            let size: f64 = float.from_int(length)
+            let norm = 1.2 * (0.25 + 0.75 * size / (lengths[field] / n))
+            let boost: f64 = if field == 0 {
+                2.0
+            } else {
+                1.0
+            }
+            score = score
+                + boost * float.ln(1.0 + (n - df + 0.5) / (df + 0.5)) * 2.2 * tf / (tf + norm)
+        }
+        if kind == 0 {
+            required = true
+            if !held {
+                return None
+            }
+        } else if kind == 1 {
+            some = some || held
+        } else if held {
+            return None
+        }
+    }
+    if required || some {
+        Some(score)
+    } else {
+        None
+    }
+}
+
+fn check_memory_query(c: MemoryCorpus, clauses: List[(u64, u64)], k: u64) {
+    let mut asked: List[search.MemoryClause] = list.new()
+    for (kind, word) in clauses {
+        list.push(
+            mut asked,
+            match kind {
+                0 => search.Required("w\(word)"),
+                1 => search.Optional("w\(word)"),
+                _ => search.Excluded("w\(word)"),
+            },
+        )
+    }
+    let hits = search.memory_query_clauses(c.index, asked, k)
+    let mut lengths: List[f64] = std.list.filled(MEMORY_FIELDS, 0.0)
+    for at in 0u64 .. list.len(c.counts) {
+        let count: f64 = float.from_int(c.counts[at])
+        lengths[
+            at / MEMORY_WORDS % MEMORY_FIELDS
+        ] = lengths[at / MEMORY_WORDS % MEMORY_FIELDS] + count
+    }
+    let mut returned = std.list.filled(c.documents, false)
+    for i in 0u64 .. list.len(hits) {
+        returned[hits[i].document] = true
+        let Some(score) = memory_model(c, clauses, lengths, hits[i].document) else {
+            fail("a document that does not match was returned")
+        }
+        let got: f64 = float.widen(hits[i].score)
+        assert(float.lt(float.abs(got - score), 0.00001 * (1.0 + score)))
+        if i != 0 {
+            let before = hits[i - 1]
+            assert(
+                float.gt(before.score, hits[i].score)
+                    || (
+                        float.eq(before.score, hits[i].score) && before.document < hits[i].document
+                    ),
+            )
+        }
+    }
+    let mut matches = 0u64
+    for doc in 0u64 .. c.documents {
+        let Some(score) = memory_model(c, clauses, lengths, doc) else {
+            continue
+        }
+        matches += 1
+        if !returned[doc] && k != 0 {
+            assert(list.len(hits) == k)
+            let last: f64 = float.widen(hits[k - 1].score)
+            assert(float.lt(score, last + 0.00001 * (1.0 + score)))
+        }
+    }
+    assert(list.len(hits) == order.min(k, matches))
+}
+
+/// bug: a query returns a document its clauses rule out, misses one that
+/// ranks, or scores or orders one wrongly, for any mix of required, optional,
+/// excluded, repeated and absent words, across posting block boundaries.
+@test
+fn memory_index_matches_plain_bm25() -> Result[(), ()] {
+    let mut state = 20261227u64
+    for documents in [0u64, 1u64, 3u64, 40u64, 127u64, 128u64, 129u64, 300u64, 520u64, 1500u64] {
+        let c = memory_corpus(mut state, documents)
+        for round in 0u64 .. 24 {
+            let mut clauses: List[(u64, u64)] = list.new()
+            for _ in 0u64 .. 1 + memory_draw(mut state, 5) {
+                let kind = if round % 3 == 0 {
+                    1u64
+                } else {
+                    memory_draw(mut state, 3)
+                }
+                let word = if memory_draw(mut state, 12) == 0 {
+                    MEMORY_WORDS
+                } else {
+                    memory_draw(mut state, MEMORY_WORDS)
+                }
+                list.push(mut clauses, (kind, word))
+            }
+            check_memory_query(c, clauses, [1u64, 5u64, 20u64, documents][round % 4])
+        }
+    }
+    Ok(())
+}
