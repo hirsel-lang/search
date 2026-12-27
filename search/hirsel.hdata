@@ -14,6 +14,7 @@ pkg_v1.Package(
         ("stem.hirsel", "search"),
         ("folding.hirsel", "search"),
         ("unicode.hirsel", "search"),
+        ("fieldnorm.hirsel", "search"),
     ],
     dependencies: [
         (

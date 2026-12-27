@@ -1,5 +1,26 @@
 const LAST_ID: u64 = 18446744073709551615u64
 
+@test
+fn memory_index_matches_f32_bm25() -> Result[(), ()] {
+    let mut texts: List[String] = list.new()
+    list.push(mut texts, string.from("red blue"))
+    list.push(mut texts, string.from("red red red"))
+    list.push(mut texts, string.from("blue green"))
+    let index = search.memory_index(search.tokenizer(list.new()), texts)
+    let hits = search.memory_query(index, string.from("red blue"), 20, search.defaults())
+    if list.len(hits) != 3 || hits[0].key != 0u64 || hits[1].key != 1u64 || hits[2].key != 2u64 {
+        return Error(())
+    }
+    // Independent f32 BM25 oracle, with the same 1-byte lengths and
+    // accumulation order used by Tantivy's Bm25Weight.
+    if float.to_bits32(float.narrow(hits[0].score)) != 0x3f7f9407u32
+        || float.to_bits32(float.narrow(hits[1].score)) != 0x3f322ae4u32
+        || float.to_bits32(float.narrow(hits[2].score)) != 0x3eff9407u32 {
+        return Error(())
+    }
+    Ok(())
+}
+
 // Ranked by the independent Python oracle, with whole-corpus statistics.
 const INITIAL: Inline[
     (u64, f64),
@@ -149,7 +170,7 @@ fn look_query(
                         Anyone => true,
                         Published => match store.fetch(tx, input.0, id) {
                             Ok(Some(row)) => row.published,
-                            _ => false,
+                            Ok(None) | Error(_) => false,
                         },
                         Among(a, b) => id == a || id == b,
                     }
@@ -157,10 +178,10 @@ fn look_query(
             )
         },
     ))
-    match take looked {
-        Seen(take seen) => clone(seen.value),
-        _ => fail("search law: the look did not run"),
+    let Seen(take seen) = take looked else {
+        fail("search law: the look did not run")
     }
+    clone(seen.value)
 }
 
 fn expect_found(take found: Found, count: u64, what: String) -> List[search.Hit[u64]] {
@@ -631,10 +652,10 @@ fn run_query(
             ))
         },
     ))
-    match take ran {
-        Committed(take done) => clone(done.value),
-        _ => fail("search law: the transaction did not commit"),
+    let Committed(take done) = take ran else {
+        fail("search law: the transaction did not commit")
     }
+    clone(done.value)
 }
 
 // The query's space-separated words as clauses: `+word` must hold, `-word`
@@ -954,16 +975,14 @@ fn history(clock: Clock, random: Random, seed: u64, mut tally: Tally) waits {
             tally.straddles += 1
         }
         tally.queries += 1
-        match take found {
-            Error(NotReady(name)) if building && (name == "body" || name == "body.stats") => {
-                tally.not_ready += 1
-            },
-            Ok(take hits) => {
-                if !exact(hits, ranking, k) {
-                    fail("search law: the top k differs from the model's brute-force BM25 ranking")
-                }
-            },
-            _ => fail("search law: the query failed outside a build"),
+        if let Error(NotReady(name)) = view found && building && (name == "body" || name == "body.stats") {
+            tally.not_ready += 1
+        } else if let Ok(hits) = view found {
+            if !exact(hits, ranking, k) {
+                fail("search law: the top k differs from the model's brute-force BM25 ranking")
+            }
+        } else {
+            fail("search law: the query failed outside a build")
         }
     }
     while let Some(_) = result.unwrap(store.index_build_step(mut db, 7)) {}
@@ -1065,17 +1084,14 @@ fn step_body(
         let Ok(debt) = store.tend(mut db, limits) else {
             fail("search differential: a tend quantum failed")
         }
-        match view debt.did {
-            Projected(_, Published(_)) => {
-                tally.published += 1
-            },
-            Projected(_, Paged(n)) if n > 0 && n < rows => {
+        if let Projected(_, Published(_)) = view debt.did {
+            tally.published += 1
+        } else if let Projected(_, Paged(n)) = view debt.did {
+            if n > 0 && n < rows {
                 tally.posting_pages += 1
-            },
-            Projected(_, Merged(_)) => {
-                tally.merged += 1
-            },
-            _ => {},
+            }
+        } else if let Projected(_, Merged(_)) = view debt.did {
+            tally.merged += 1
         }
         if store.idle(debt) {
             return true
@@ -1199,10 +1215,10 @@ fn diff_run(
             ))
         },
     ))
-    match take ran {
-        Committed(take done) => clone(done.value),
-        _ => fail("search differential: the transaction did not commit"),
+    let Committed(take done) = take ran else {
+        fail("search differential: the transaction did not commit")
     }
+    clone(done.value)
 }
 
 fn diff_look(db: store.Db, text: search.Text[u64, Doc], q: String, k: u64, m: u64) -> Found waits {
@@ -1230,10 +1246,10 @@ fn diff_look(db: store.Db, text: search.Text[u64, Doc], q: String, k: u64, m: u6
             )
         },
     ))
-    match take looked {
-        Seen(take seen) => clone(seen.value),
-        _ => fail("search differential: the look did not run"),
+    let Seen(take seen) = take looked else {
+        fail("search differential: the look did not run")
     }
+    clone(seen.value)
 }
 
 // A look on the twin, held to O3's fault budget: the frames its Tx loaded
@@ -2425,15 +2441,14 @@ fn fold_batch(
             fail("search law: a tend quantum failed")
         }
         // A delta pass publishes with Folded, a rebuild with Published.
-        match view debt.did {
-            Projected(name, Folded(_)) if name == "body" => break,
-            Projected(name, Published(_)) if name == "body" => break,
-            Projected(
-                name,
-                Idle,
-            ) if name == "body" => fail("search law: the projector went idle unpublished"),
-            Idle => fail("search law: the store went idle unpublished"),
-            _ => {},
+        if let Projected(name, Folded(_)) = view debt.did {
+            if name == "body" { break }
+        } else if let Projected(name, Published(_)) = view debt.did {
+            if name == "body" { break }
+        } else if let Projected(name, Idle) = view debt.did {
+            if name == "body" { fail("search law: the projector went idle unpublished") }
+        } else if let Idle = view debt.did {
+            fail("search law: the store went idle unpublished")
         }
     }
 }
@@ -2892,24 +2907,12 @@ fn fuzzy_prefix_seeks_match_full_osa_matrix(clock: Clock, random: Random) -> Res
             }
         }
     }
-    assert(
-        match fuzzy_look(db, text, "abc", 1, 2, 0, 1) {
-            Error(TooManyExpansions(1)) => true,
-            _ => false,
-        },
-    )
-    assert(
-        match fuzzy_look(db, text, "abc", 1, 3, 0, 1024) {
-            Error(EditLimit(3)) => true,
-            _ => false,
-        },
-    )
-    assert(
-        match fuzzy_look(db, text, "abc", 1, 2, 0, 1025) {
-            Error(ExpansionLimit(1025)) => true,
-            _ => false,
-        },
-    )
+    let first = fuzzy_look(db, text, "abc", 1, 2, 0, 1)
+    assert(if let Error(TooManyExpansions(1)) = view first { true } else { false })
+    let second = fuzzy_look(db, text, "abc", 1, 3, 0, 1024)
+    assert(if let Error(EditLimit(3)) = view second { true } else { false })
+    let third = fuzzy_look(db, text, "abc", 1, 2, 0, 1025)
+    assert(if let Error(ExpansionLimit(1025)) = view third { true } else { false })
     Ok(())
 }
 
@@ -3225,18 +3228,10 @@ fn query_prefix_matches_spelled_out_completions(
         assert(same_ranking(actual, plain_look(db, text, spelled)))
     }
     assert(result.is_ok(prefix_look(db, text, "bl", 5)))
-    assert(
-        match prefix_look(db, text, "bl", 4) {
-            Error(TooManyExpansions(4)) => true,
-            _ => false,
-        },
-    )
-    assert(
-        match prefix_look(db, text, "bl", 1025) {
-            Error(ExpansionLimit(1025)) => true,
-            _ => false,
-        },
-    )
+    let first = prefix_look(db, text, "bl", 4)
+    assert(if let Error(TooManyExpansions(4)) = view first { true } else { false })
+    let second = prefix_look(db, text, "bl", 1025)
+    assert(if let Error(ExpansionLimit(1025)) = view second { true } else { false })
     Ok(())
 }
 
@@ -3544,15 +3539,14 @@ fn inline_split_crossings(clock: Clock, random: Random) -> Result[(), ()] waits 
             fail("search crossings: a tend quantum failed")
         }
         // A delta pass publishes with Folded, a rebuild with Published.
-        match view debt.did {
-            Projected(name, Folded(_)) if name == "body" => break,
-            Projected(name, Published(_)) if name == "body" => break,
-            Projected(
-                name,
-                Idle,
-            ) if name == "body" => fail("search crossings: the projector went idle unpublished"),
-            Idle => fail("search crossings: the store went idle unpublished"),
-            _ => {},
+        if let Projected(name, Folded(_)) = view debt.did {
+            if name == "body" { break }
+        } else if let Projected(name, Published(_)) = view debt.did {
+            if name == "body" { break }
+        } else if let Projected(name, Idle) = view debt.did {
+            if name == "body" { fail("search crossings: the projector went idle unpublished") }
+        } else if let Idle = view debt.did {
+            fail("search crossings: the store went idle unpublished")
         }
     }
     let first = check_notes(mut db, text, model)

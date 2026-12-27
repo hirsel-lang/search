@@ -259,3 +259,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
    See the License for the specific language governing permissions and
    limitations under the License.
 ```
+
+The one-byte field-length table in `search/fieldnorm.hirsel` follows Tantivy
+0.27.0's fieldnorm codec, which in turn follows Lucene's BM25 fieldnorm
+quantization. Tantivy is distributed under the MIT license.

@@ -59,13 +59,13 @@ fn visible_rows[K, V](
             }
         }
         if gather && first < list.len(distinct) {
-            match store.fetch_many(tx, s.docs, list.slice(distinct, first, list.len(distinct))) {
-                Error(Missed) => return Error(Missed),
+            let fetched = store.fetch_many(tx, s.docs, list.slice(distinct, first, list.len(distinct)))
+            if let Error(Missed) = view fetched {
+                return Error(Missed)
+            }
+            if let Error(_) = view fetched {
                 // Let the ordered pass below decide the first row error.
-                Error(_) => {
-                    gather = false
-                },
-                Ok(_) => {},
+                gather = false
             }
         }
         start = stop

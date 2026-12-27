@@ -38,7 +38,7 @@ fn find_document(clock: Clock, random: Random) -> Result[(), store.Error] waits 
                 scoped fn(id: u64) -> bool {
                     match store.fetch(tx, env.0, id) {
                         Ok(Some(r)) => r.published,
-                        _ => false,
+                        Ok(None) | Error(_) => false,
                     }
                 },
             )

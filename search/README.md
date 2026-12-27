@@ -351,6 +351,26 @@ order. The caller's predicate still verifies each candidate that can rank.
 `search.rank(texts, text, params)` ranks a list of strings without a store. A hit's
 key is the string's position.
 
+## In-memory indexes
+
+`search.memory_index(analyzer, texts)` builds an immutable inverted index with
+one passage per input string. `search.memory_query(index, query, k, params)`
+reuses the package tokenizer, BM25 term weighting and document-address tie
+break, while avoiding a document scan for each query. Input positions are the
+stable `u64` document IDs. The index owns its posting lists and can be shared
+between readers after construction.
+
+For BM25F-style documents, pass `MemoryDocument(fields: [(text, boost), ...])`
+values to `search.memory_index_fields`. A field's integer boost contributes to
+both its term frequency and the passage length. The constructor is immutable
+after it returns, so callers should build a replacement index when their source
+snapshot changes.
+
+The in-memory path follows Tantivy's one-byte field-length quantization before
+the f32 score calculation. `Hit.score` remains the package's f64 API type, with
+the f32 result widened at the boundary. Store-backed queries retain their
+existing f64 arithmetic and block-max behavior.
+
 ## Fuzzy and prefix queries
 
 `search.query_fuzzy(tx, s, text, k, max_edits, prefix_len, max_expansions, params, allows)`
