@@ -2349,7 +2349,11 @@ fn select_analysis(
                 }
                 Posting(take word, [(0u64, f.count)], take places)
             },
-            Posting(take word, take occurs, take places) => Posting(take word, take occurs, take places),
+            Posting(
+                take word,
+                take occurs,
+                take places,
+            ) => Posting(take word, take occurs, take places),
             Corpus(take packed) => Corpus(take packed),
             Passages(take spans) => Passages(take spans),
         }
@@ -3243,13 +3247,13 @@ fn contribution(params: Bm25, norm: f64, weight: f64, tf: u64) -> f64 {
 // Tantivy's score path is f32 throughout. The field length is first rounded
 // through its one-byte Lucene fieldnorm table, then each term is multiplied
 // into the passage accumulator in query order.
-fn memory_contribution(params: Bm25, length: u32, mean: f32, weight: f32, tf: u64) -> f32 {
+fn memory_contribution(params: Bm25, length: u32, mean: f32, idf: f32, tf: u64) -> f32 {
     let k1: f32 = float.narrow(params.k1)
     let b: f32 = float.narrow(params.b)
-    let average = k1 * (1.0f32 - b + b * (float.from_int(length) / mean))
+    let norm = k1 * (1.0f32 - b + b * float.from_int(length) / mean)
     let frequency: f32 = float.from_int(tf)
-    let tf_factor = frequency / (frequency + average)
-    weight * (k1 + 1.0f32) * tf_factor
+    let weight = idf * (k1 + 1.0f32)
+    weight * (frequency / (frequency + norm))
 }
 
 /// Build an immutable in-memory index from one-passage documents.
@@ -3263,10 +3267,7 @@ pub fn memory_index(analyzer: Tokenizer, texts: List[String]) -> MemoryIndex {
 
 /// Build an immutable in-memory BM25F index. Every document is one passage,
 /// and its fields are folded into that passage with their integer boosts.
-pub fn memory_index_fields(
-    analyzer: Tokenizer,
-    documents: List[MemoryDocument],
-) -> MemoryIndex {
+pub fn memory_index_fields(analyzer: Tokenizer, documents: List[MemoryDocument]) -> MemoryIndex {
     let mut docs: List[(u64, u64)] = list.with_capacity(list.len(documents))
     let mut terms: List[MemoryIndexTerm] = list.new()
     let mut slots: Map[String, u64] = map.new()
@@ -3288,10 +3289,7 @@ pub fn memory_index_fields(
                 } else {
                     let found = list.len(terms)
                     map.insert(mut slots, clone(token), found)
-                    list.push(
-                        mut terms,
-                        MemoryIndexTerm(postings: list.new()),
-                    )
+                    list.push(mut terms, MemoryIndexTerm(postings: list.new()))
                     found
                 }
                 if let Some(found) = map.get(local, token) {
@@ -3314,14 +3312,26 @@ pub fn memory_index_fields(
         total += length
         id += 1u64
     }
-    MemoryIndex(analyzer: clone(analyzer), docs: take docs, terms: take terms, slots: take slots, total: total)
+    MemoryIndex(
+        analyzer: clone(analyzer),
+        docs: take docs,
+        terms: take terms,
+        slots: take slots,
+        total: total,
+    )
 }
 
 /// Query an immutable in-memory index. Results are ordered by descending
 /// BM25 score and then by document address. `k == 0` returns no hits.
-pub fn memory_query(
+pub fn memory_query(index: MemoryIndex, text: String, k: u64, params: Bm25) -> List[Hit[u64]] {
+    memory_query_boolean(index, [Should(clone(text))], k, params)
+}
+
+/// Query an immutable in-memory index with `Must`, `Should` and `MustNot`.
+/// Phrase clauses are refused because this index stores no positions.
+pub fn memory_query_boolean(
     index: MemoryIndex,
-    text: String,
+    clauses: List[Clause],
     k: u64,
     params: Bm25,
 ) -> List[Hit[u64]] {
@@ -3329,45 +3339,84 @@ pub fn memory_query(
     if k == 0u64 || list.len(index.docs) == 0u64 || index.total == 0u64 {
         return take hits
     }
-    let mut query_slots: List[u64] = list.new()
+    let mut slots: List[u64] = list.new()
     let mut seen: Map[String, u64] = map.new()
-    for take term in tokenize(index.analyzer, text) {
-        if !map.contains(seen, term) {
+    let mut must: List[bool] = list.new()
+    let mut deny: List[bool] = list.new()
+    let mut has_must = false
+    let mut has_should = false
+    for clause in clauses {
+        let (text, required, excluded) = match clause {
+            Must(value) => (value, true, false),
+            Should(value) => (value, false, false),
+            MustNot(value) => (value, false, true),
+            Phrase(_) => return take hits,
+        }
+        if required {
+            has_must = true
+        } else if !excluded {
+            has_should = true
+        }
+        for take term in tokenize(index.analyzer, text) {
             if let Some(slot) = map.get(index.slots, term) {
-                map.insert(mut seen, take term, slot)
-                list.push(mut query_slots, slot)
+                if let Some(q) = map.get(seen, term) {
+                    must[q] = must[q] || required
+                    deny[q] = deny[q] || excluded
+                } else {
+                    let q = list.len(slots)
+                    map.insert(mut seen, take term, q)
+                    list.push(mut slots, slot)
+                    list.push(mut must, required)
+                    list.push(mut deny, excluded)
+                }
             }
         }
     }
-    if list.len(query_slots) == 0u64 {
+    if list.len(slots) == 0u64 {
         return take hits
     }
     let n = list.len(index.docs)
-    let mean: f64 = float.from_int(index.total) / float.from_int(n)
+    let mean: f32 = float.from_int(index.total) / float.from_int(n)
     let mut scores: List[f32] = list.new()
     list.fill(mut scores, n, 0.0f32)
-    for slot in query_slots {
-        let postings = index.terms[slot].postings
+    for q in 0u64 .. list.len(slots) {
+        let postings = index.terms[slots[q]].postings
         let absent: f32 = float.from_int(n - list.len(postings))
         let found: f32 = float.from_int(list.len(postings))
-        let weight: f32 = float.narrow(float.log1p(float.widen((absent + 0.5f32) / (found + 0.5f32))))
+        let idf: f32 = float.ln_f32(1.0f32 + (absent + 0.5f32) / (found + 0.5f32))
         for (doc, tf) in postings {
-            let length = tantivy_fieldnorm(index.docs[doc].1)
-            scores[doc] += memory_contribution(
-                params,
-                length,
-                float.narrow(mean),
-                weight,
-                tf,
-            )
+            if !deny[q] {
+                let length = tantivy_fieldnorm(index.docs[doc].1)
+                scores[doc] += memory_contribution(params, length, mean, idf, tf)
+            }
         }
     }
     for doc in 0u64 .. n {
+        let mut ok = true
+        let mut any_should = false
+        for q in 0u64 .. list.len(slots) {
+            let mut held = false
+            for (candidate, _) in index.terms[slots[q]].postings {
+                if candidate == doc {
+                    held = true
+                    break
+                }
+            }
+            if must[q] && !held {
+                ok = false
+            }
+            if !must[q] && !deny[q] && held {
+                any_should = true
+            }
+            if deny[q] && held {
+                ok = false
+            }
+        }
+        if !ok || (!has_must && has_should && !any_should) {
+            scores[doc] = 0.0f32
+        }
         if float.gt(scores[doc], 0.0f32) {
-            list.push(
-                mut hits,
-                Hit(key: doc, passage: 0u64, score: float.widen(scores[doc])),
-            )
+            list.push(mut hits, Hit(key: doc, passage: 0u64, score: float.widen(scores[doc])))
         }
     }
     std.list.sort(mut hits, position_order)
@@ -3377,9 +3426,68 @@ pub fn memory_query(
     take hits
 }
 
-// Rank a small corpus through the same immutable index used by callers.
+// Rank a small corpus without materializing an index. A hit's key is its
+// input position, and each text is one passage, ordinal 0.
 pub fn rank(texts: List[String], text: String, params: Bm25) -> List[Hit[u64]] {
-    memory_query(memory_index(tokenizer(list.new()), texts), text, int.U64_MAX, params)
+    let analyzer = tokenizer(list.new())
+    let mut slots: Map[String, u64] = map.new()
+    for take term in tokenize(analyzer, text) {
+        if !map.contains(slots, term) {
+            let slot = map.len(slots)
+            map.insert(mut slots, take term, slot)
+        }
+    }
+    let terms = map.len(slots)
+    let mut hits: List[Hit[u64]] = list.new()
+    if terms == 0u64 || list.len(texts) == 0u64 {
+        return take hits
+    }
+    let mut docs: List[(u64, List[u64])] = list.new()
+    let mut frequencies: List[u64] = list.new()
+    list.fill(mut frequencies, terms, 0u64)
+    let mut total = 0u64
+    for body in texts {
+        let tokens = tokenize(analyzer, body)
+        let length = list.len(tokens)
+        let mut counts: List[u64] = list.new()
+        list.fill(mut counts, terms, 0u64)
+        for token in tokens {
+            if let Some(slot) = map.get(slots, token) {
+                if counts[slot] == 0u64 {
+                    frequencies[slot] += 1u64
+                }
+                counts[slot] += 1u64
+            }
+        }
+        list.push(mut docs, (length, take counts))
+        total += length
+    }
+    if total == 0u64 {
+        return take hits
+    }
+    let n: f64 = float.from_int(list.len(docs))
+    let sum: f64 = float.from_int(total)
+    let mean = sum / n
+    let mut weights: List[f64] = list.with_capacity(terms)
+    for df in frequencies {
+        list.push(mut weights, inverse_frequency(list.len(docs), df))
+    }
+    for id in 0u64 .. list.len(docs) {
+        let (length, counts) = view docs[id]
+        let size: f64 = float.from_int(length)
+        let norm = 1.0 - params.b + params.b * (size / mean)
+        let mut score: f64 = 0.0
+        for slot in 0u64 .. terms {
+            if counts[slot] != 0u64 {
+                score += contribution(params, norm, weights[slot], counts[slot])
+            }
+        }
+        if float.gt(score, 0.0f64) {
+            list.push(mut hits, Hit(key: id, passage: 0, score: score))
+        }
+    }
+    std.list.sort(mut hits, position_order)
+    take hits
 }
 
 /// A plain-text excerpt of a document and where it lies: `text` is the
@@ -4744,29 +4852,31 @@ fn score_tail_rows[K, V](
     while idx < m {
         let lo_key = std.codec.decode_key(s.derived.primary, rows[idx].1) ?=> Decode
         let hi_key = std.codec.decode_key(s.derived.primary, last_raw) ?=> Decode
-        let entries = store.entries(
+        let mut cursor = match store.entries(
             tx,
             s.tail,
             Included(take lo_key),
             Included(take hi_key),
-        )
-        let Ok(cursor) = entries else {
-            for i in idx .. m {
-                score_row(
-                    mut best,
-                    k,
-                    s,
-                    scoring,
-                    rows[i].0,
-                    rows[i].2,
-                    filter,
-                    ordinal,
-                    qualify,
-                )?
-            }
-            return Ok(())
+        ) {
+            Ok(take cur) => take cur,
+            Error(NotReady(_)) => {
+                for i in idx .. m {
+                    score_row(
+                        mut best,
+                        k,
+                        s,
+                        scoring,
+                        rows[i].0,
+                        rows[i].2,
+                        filter,
+                        ordinal,
+                        qualify,
+                    )?
+                }
+                return Ok(())
+            },
+            Error(take err) => return Error(take err),
         }
-        let mut cursor = cursor
         let mut skipped = 0u64
         while idx < m {
             match store.next_entry(mut cursor)? {

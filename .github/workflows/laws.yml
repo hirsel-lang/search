@@ -37,6 +37,7 @@ jobs:
         hirsel.ai/search@1/tests/fuzzy_prefix_seeks_match_full_osa_matrix
         hirsel.ai/search@1/tests/index_power_cut
         hirsel.ai/search@1/tests/inline_split_crossings
+        hirsel.ai/search@1/tests/memory_index_boolean_clauses_match_sets
         hirsel.ai/search@1/tests/packed_scores_rank_parity
         hirsel.ai/search@1/tests/porter2_matches_snowball_vocabulary
         hirsel.ai/search@1/tests/posting_block_varint_refuses_tenth_octet_overflow

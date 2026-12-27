@@ -59,7 +59,11 @@ fn visible_rows[K, V](
             }
         }
         if gather && first < list.len(distinct) {
-            let fetched = store.fetch_many(tx, s.docs, list.slice(distinct, first, list.len(distinct)))
+            let fetched = store.fetch_many(
+                tx,
+                s.docs,
+                list.slice(distinct, first, list.len(distinct)),
+            )
             if let Error(Missed) = view fetched {
                 return Error(Missed)
             }
