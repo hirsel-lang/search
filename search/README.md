@@ -301,9 +301,14 @@ share the answer; `search.query_groups` and `search.query_rarest` ask
 contribute nothing, and repeated query terms score once.
 
 `search.query_filtered(tx, s, text, k, params, filter, ordinal, allows)` ranks
-only the rows a `search.Filter` holds: `Every` row, or `Only(bits)`, the rows
-whose `ordinal(key)` is a set bit, as `hirsel.ai/vector@1`'s prefilter. An ordinal at or
-past the bitset's length is not in the filter. Statistics stay those of the
+only the rows a `search.Filter` holds. Use `Every` for all rows, `Only(bits)`
+for dense ordinals in a `std.bitset`, or `Sparse(rows)` for a compressed set
+of u32 ordinals. With `hirsel.ai/collections` bound as `collections`, pass
+`Sparse(collections.roaring.intersect(tenant, category))` to require both
+sets. Combine ordinals assigned by the same `ordinal(key)` function. They
+need not follow posting order. The index resolves generation-local document
+IDs to primary keys before calling it. Ordinals outside the bitset length or
+above the maximum u32 for `Sparse` are excluded. Statistics stay those of the
 whole corpus. A row outside the filter is never scored or passed to `allows`,
 though a posting block's keys and passages are read whole.
 

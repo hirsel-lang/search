@@ -3452,9 +3452,8 @@ fn scalars_to(text: String, mut byte_at: u64, mut scalar_at: u64, to: u64) -> u6
 /// A qualifying row can rank by itself or represent a group with one retained hit.
 pub type Membership = Excluded | Individual | Group(String)
 
-/// A prefilter, as hirsel.ai/vector@1's: Every row, or Only the rows whose ordinal is
-/// a set bit.
-pub type Filter = Every | Only(std.bitset.BitSet)
+/// Tests the caller's row ordinal, independently of generation-local document IDs.
+pub type Filter = Every | Only(std.bitset.BitSet) | Sparse(collections.roaring.Roaring)
 
 fn admits[K](filter: Filter, ordinal: scoped fn(K) -> u64, key: K) -> bool {
     match filter {
@@ -3462,6 +3461,10 @@ fn admits[K](filter: Filter, ordinal: scoped fn(K) -> u64, key: K) -> bool {
         Only(bits) => {
             let at = ordinal(key)
             at < std.bitset.len(bits) && std.bitset.get(bits, at)
+        },
+        Sparse(rows) => {
+            let at = ordinal(key)
+            at <= 0xffffffff && collections.roaring.contains(rows, int.truncate(at))
         },
     }
 }
@@ -3821,7 +3824,7 @@ pub fn query[K, V](
 }
 
 /// `query` over only the rows `filter` holds. A row's ordinal is `ordinal(key)`,
-/// and an ordinal at or past the bitset's length is not in the filter. A row
+/// outside a bitset's length or the sparse u32 domain it is excluded. A row
 /// outside the filter is never scored or asked about, and a fence of posting
 /// blocks with no row in it is passed without scoring a posting.
 pub fn query_filtered[K, V](

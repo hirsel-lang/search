@@ -21,3 +21,13 @@ yet. KEYS is 0 for `search`, `vector` and `hybrid`.
 Stdout has the best 10 keys of every query, which depend only on ROWS. The line on stderr has the times.
 There, `write_ns` leaves out making the rows, and `recall_percent` compares `vector`, which reads 8 of 64
 clusters, with the exact ranking. The keys printed for `vector` are the exact ones.
+
+Use `filters ROWS KEYS STRIDE` in a new directory to compare dense and
+compressed ordinal filters. For example, `search-bench filters 10000 120 1024`
+uses an ordinal of 1024 times the row key. Each of 100 queries draws 120 keys
+and forms two masks of 80, with 40 in common. The timer includes intersecting
+the two prebuilt masks and running the filtered BM25 query. The dense path
+probes the right bitset for each sorted left ordinal and sets matching bits
+in a new result. The compressed path intersects two Roaring sets. Both forms
+alternate first position and must return the same ordered keys, passages
+and scores. Use stride 1 for a compact domain.

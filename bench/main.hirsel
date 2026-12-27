@@ -404,6 +404,121 @@ fn time(
     )
 }
 
+fn filtered_hits(
+    db: store.Db,
+    h: Handles,
+    text: String,
+    filter: search.Filter,
+    stride: u64,
+) -> List[search.Hit[u64]] waits {
+    let looked = result
+        .unwrap(store.look_scoped(
+        result.unwrap(store.reader(db)),
+        store.snapshot(db),
+        None,
+        scoped fn(tx: store.Tx) -> List[search.Hit[u64]] {
+            result
+                .unwrap(search.query_filtered(
+                tx,
+                h.text,
+                text,
+                BEST,
+                search.defaults(),
+                filter,
+                scoped fn(key: u64) -> u64 {
+                    key * stride
+                },
+                scoped fn(_key: u64) -> bool {
+                    true
+                },
+            ))
+        },
+    ))
+    let Seen(store.Seen(value: take hits, ..)) = take looked else {
+        fail("filtered query")
+    }
+    take hits
+}
+
+fn pair_time(
+    db: store.Db,
+    h: Handles,
+    clock: Clock,
+    rows: u64,
+    keys: u64,
+    stride: u64,
+    mut answers: String,
+) -> (u64, String) waits {
+    assert(rows > 0 && keys >= 3 && keys <= rows && stride > 0 && rows <= 4294967296u64 / stride)
+    let mut dense: List[u64] = []
+    let mut sparse: List[u64] = []
+    let mut elapsed = 0u64
+    for i in 0u64 .. QUERIES {
+        let q = query_at(i, rows, keys)
+        let mut b = std.bitset.new(rows * stride)
+        let mut xs: List[u32] = []
+        let mut ys: List[u32] = []
+        for j in 0u64 .. keys {
+            let at = q.keys[j] * stride
+            if j % 3 != 0 {
+                list.push(mut xs, int.narrow(at))
+            }
+            if j % 3 != 1 {
+                std.bitset.set(mut b, at)
+                list.push(mut ys, int.narrow(at))
+            }
+        }
+        list.sort_ordered(mut xs)
+        list.sort_ordered(mut ys)
+        let left = result.unwrap(collections.roaring.from_sorted(xs))
+        let right = result.unwrap(collections.roaring.from_sorted(ys))
+        let mut first: List[search.Hit[u64]] = []
+        for turn in 0u64 .. 2 {
+            let compressed = (i + turn) % 2 == 1
+            let begin = host.mono_ns(clock)
+            let filter: search.Filter = if compressed {
+                Sparse(collections.roaring.intersect(left, right))
+            } else {
+                let mut selected = std.bitset.new(rows * stride)
+                for x in xs {
+                    let at: u64 = int.widen(x)
+                    if std.bitset.get(b, at) {
+                        std.bitset.set(mut selected, at)
+                    }
+                }
+                Only(take selected)
+            }
+            let hits = filtered_hits(db, h, q.text, filter, stride)
+            let took = host.mono_ns(clock) - begin
+            elapsed += took
+            if compressed {
+                list.push(mut sparse, took)
+            } else {
+                list.push(mut dense, took)
+            }
+            if turn == 0 {
+                first = take hits
+            } else {
+                assert(list.len(hits) == list.len(first))
+                for j in 0u64 .. list.len(hits) {
+                    assert(
+                        hits[j].key == first[j].key
+                            && hits[j].passage == first[j].passage
+                            && float.eq(hits[j].score, first[j].score),
+                    )
+                    string.push(mut answers, "\(hits[j].key) ")
+                }
+                string.push(mut answers, "\n")
+            }
+        }
+    }
+    list.sort_ordered(mut dense)
+    list.sort_ordered(mut sparse)
+    (
+        elapsed, "\"bitset\":{\"p50_ns\":\(rank(dense,50)),\"p95_ns\":\(rank(dense,95))},\"roaring\":{\"p50_ns\":\(rank(sparse,50)),\"p95_ns\":\(rank(sparse,95))}",
+    )
+}
+
 pub fn main(
     argv: Args,
     clock: Clock,
@@ -415,7 +530,7 @@ pub fn main(
 ) -> Result[(), WriteError] waits {
     let op = option.unwrap(args.get(argv, 0))
     let rows = result.unwrap(int.parse_uint(option.unwrap(args.get(argv, 1)), 10))
-    if op == "load" {
+    if op == "load" || op == "filters" {
         result.unwrap(host.mkdir(root, "store"))
     }
     let dir = result.unwrap(std.dir.narrow(root, "store"))
@@ -424,7 +539,14 @@ pub fn main(
     let mut answers = string.new()
     let mut elapsed = 0u64
     let mut figures = string.new()
-    if op == "load" {
+    if op == "filters" {
+        let keys = result.unwrap(int.parse_uint(option.unwrap(args.get(argv, 2)), 10))
+        let stride = result.unwrap(int.parse_uint(option.unwrap(args.get(argv, 3)), 10))
+        let _ = load(mut db, h, clock, rows)
+        let (total, line) = pair_time(db, h, clock, rows, keys, stride, mut answers)
+        elapsed = total
+        figures = take line
+    } else if op == "load" {
         figures = load(mut db, h, clock, rows)
         for (
             kind,

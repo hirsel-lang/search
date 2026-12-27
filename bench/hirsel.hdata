@@ -6,6 +6,19 @@ pkg_v1.Package(
     charge: ChargeV1,
     sources: [("main.hirsel", "main")],
     dependencies: [
+        (
+            "collections",
+            Published(
+                package: "hirsel.ai/collections",
+                major: 1,
+                root: "sha256:e25609f024c990b3ffda0e8bf9a0ac7ccc37bef92283e0595149b53c87c6d150",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/collections",
+                    rev: "15e377314f55c36240226bb4c455eb67c8e36fb3",
+                ),
+                authority: [],
+            ),
+        ),
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("store", Toolchain(package: "store", major: 1, authority: [])),
         (

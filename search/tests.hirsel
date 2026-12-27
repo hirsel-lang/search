@@ -2594,6 +2594,46 @@ fn sparse_filter_ranks_filtered_rows(clock: Clock, random: Random) -> Result[(),
             list.push(mut restricted, (key, passage, score))
         }
     }
+    let mut ordinals: List[u32] = []
+    for key in chosen {
+        list.push(mut ordinals, int.narrow(0xffff0000u64 + 2051 - key))
+    }
+    list.sort_ordered(mut ordinals)
+    let mut mask = collections.roaring.from_range(0xffff0000, 0xffffffff)
+    collections.roaring.intersect_with(
+        mut mask,
+        result.unwrap(collections.roaring.from_sorted(ordinals)),
+    )
+    let compressed = result
+        .unwrap(store.look_scoped(
+        result.unwrap(store.reader(db)),
+        store.snapshot(db),
+        None,
+        scoped fn(tx: store.Tx) -> Result[List[search.Hit[u64]], store.Error] {
+            search.query_filtered(
+                tx,
+                text,
+                "zeta",
+                20,
+                search.defaults(),
+                Sparse(clone(mask)),
+                scoped fn(key: u64) -> u64 {
+                    if key == 6 {
+                        0x1ffff0000u64 + 2051 - 5
+                    } else {
+                        0xffff0000u64 + 2051 - key
+                    }
+                },
+                scoped fn(_id: u64) -> bool {
+                    true
+                },
+            )
+        },
+    ))
+    let Seen(store.Seen(value: take filtered, ..)) = take compressed else {
+        fail("compressed search did not run")
+    }
+    assert(exact(result.unwrap(take filtered), restricted, 20))
     let held: std.bitset.BitSet = clone(bits)
     let ran = result
         .unwrap(store.run(

@@ -266,7 +266,7 @@ fn load[K, V](
     let admit = scoped fn(doc_id: u32) -> Result[bool, store.Error] {
         match filter {
             Every => Ok(true),
-            Only(_) => {
+            Only(_) | Sparse(_) => {
                 let raw = resolve_doc(tx, s, g, doc_id, mut doc_cache, mut trace)?
                 let decoded = std.codec.decode_key(s.derived.primary, raw) ?=> Decode
                 Ok(admits(filter, ordinal, decoded))
