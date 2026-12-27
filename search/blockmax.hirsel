@@ -497,10 +497,12 @@ fn block_max_generation[K, V](
     // The last docID asked about masking, and its answer.
     let mut mask_doc = 0u32
     let mut mask_answer: Option[bool] = None
+    let (words, phrases) = phrase_words(scoring.phrases)
     // The last docID whose positions were read, and them.
     let mut place_doc = 0u32
     let mut placed = false
-    let mut places = Analysis(passages: list.new(), terms: list.new(), positions: list.new())
+    let mut places = Placed(packed: list.new(), words: list.new())
+    let mut reads: List[Places] = list.new()
     // Every posting at or before `low` is read.
     let mut low: Option[(u32, u64)] = None
     loop {
@@ -761,12 +763,13 @@ fn block_max_generation[K, V](
                                     )? else {
                                         return Error(MigrationFault)
                                     }
-                                    places = unpack_positions(packed)?
+                                    place_words(mut places, take packed, words)?
                                     place_doc = doc
                                     placed = true
                                 }
-                                for phrase in scoring.phrases {
-                                    if matches && !phrase_holds(places, phrase, passage)? {
+                                for phrase in phrases {
+                                    if matches
+                                        && !placed_holds(places, phrase, passage, mut reads)? {
                                         matches = false
                                     }
                                 }

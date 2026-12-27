@@ -2,6 +2,8 @@
 // search-bench search|vector|hybrid ROWS 0
 // search-bench search-visible|vector-visible|hybrid-visible ROWS KEYS
 //
+// search-bench phrases ROWS WORDS
+//
 // `load` writes ROWS generated rows to a Store in `store`, then times QUERIES queries of every
 // kind, one at a time (a tenth as many over 10,000 keys). The others open that Store and time its first query. Stdout is the
 // answers, and stderr has the times as one line of JSON.
@@ -204,6 +206,184 @@ fn load(mut db: store.Db, h: Handles, clock: Clock, rows: u64) -> String waits {
     let _ = result.unwrap(store.checkpoint(mut db))
     let tended = host.mono_ns(clock) - written
     "\"write_ns\":\(written - began - making),\"index_ns\":\(tended),\"index_steps\":\(quanta)"
+}
+
+type Note: codec + send {
+    body: String,
+}
+
+type Notes: shareable + send {
+    rows: store.Table[u64, Note],
+    text: search.Text[u64, Note],
+}
+
+fn note_terms(_id: u64, note: Note) -> Result[search.Terms, Capacity] {
+    Ok(search.analyze(search.positional(search.tokenizer(list.new())), note.body))
+}
+
+fn open_notes(tasks: Tasks, dir: Dir, clock: Clock, random: Random) -> (store.Db, Notes) waits {
+    let opening = store.writer_opening(Directory, 1073741824, store.default_settings())
+    let mut db = result.unwrap(store.open(tasks, dir, clock, random, opening))
+    let mut d = result.unwrap(store.declare(db, Migrate))
+    let mut decl: store.TableDecl[u64, Note] = result.unwrap(store.declare_table(mut d, "notes"))
+    let text = result
+        .unwrap(search.declare(
+        mut d,
+        mut decl,
+        "text",
+        search.positional(search.tokenizer(list.new())),
+        code.describe(note_terms),
+    ))
+    let rows = result.unwrap(store.finish(mut d, take decl))
+    let _ = result.unwrap(store.seal(mut db, take d))
+    (take db, Notes(rows: take rows, text: take text))
+}
+
+fn load_notes(mut db: store.Db, h: Notes, rows: u64, words: u64) waits {
+    let mut from = 0u64
+    while from < rows {
+        let until = order.min(from + BATCH, rows)
+        let done = result
+            .unwrap(store.run_scoped(
+            mut db,
+            None,
+            scoped fn(mut tx) -> Result[(), ()] {
+                for row in from .. until {
+                    result.unwrap(store.put(mut tx, h.rows, row, Note(body: text_of(row, words))))
+                }
+                Ok(())
+            },
+        ))
+        let Committed(store.Done(ticket: take ticket, ..)) = take done else {
+            fail("rows did not commit")
+        }
+        result.unwrap(store.durable(mut db, ticket))
+        from = until
+    }
+    let limits = store.Limits(rows: 256, byte_limit: 4194304, postings: 16384)
+    while !store.idle(result.unwrap(store.tend(mut db, limits))) {}
+    let _ = result.unwrap(store.checkpoint(mut db))
+}
+
+// Two or three words of one row: next to each other, or a quarter of the row apart.
+fn words_of(i: u64, rows: u64, words: u64, step: u64) -> List[String] {
+    let mut x = seeded(i, 5)
+    let count = 2 + i % 2
+    let text = text_of((next(mut x) * 32768 + next(mut x)) % rows, words)
+    let from = next(mut x) % (words - (count - 1) * step)
+    let mut out: List[String] = list.new()
+    for j in 0u64 .. count {
+        let at = (from + j * step) * 4
+        list.push(mut out, string.from(string.slice(text, at, at + 3)))
+    }
+    take out
+}
+
+fn phrase_time(
+    db: store.Db,
+    h: Notes,
+    clock: Clock,
+    op: String,
+    rows: u64,
+    words: u64,
+    mut answers: String,
+) -> (u64, String) waits {
+    string.push(mut answers, "\(op) \(words)\n")
+    let mut times: List[u64] = list.with_capacity(QUERIES)
+    let mut total = 0u64
+    // The first round reads the pages.
+    for turn in 0u64 .. 2 {
+        for i in 0u64 .. QUERIES {
+            let step = if op == "phrase-apart" {
+                words / 4
+            } else {
+                1
+            }
+            let mut clauses: List[search.Clause] = list.new()
+            let mut phrase = string.new()
+            for word in words_of(i, rows, words, step) {
+                if op == "must" {
+                    list.push(mut clauses, search.Must(clone(word)))
+                } else {
+                    string.push(mut phrase, word)
+                    string.push(mut phrase, " ")
+                }
+            }
+            if op != "must" {
+                list.push(mut clauses, search.Phrase(take phrase))
+            }
+            let from = host.mono_ns(clock)
+            let looked = result
+                .unwrap(store.look_scoped(
+                result.unwrap(store.reader(db)),
+                store.snapshot(db),
+                None,
+                scoped fn(tx: store.Tx) -> List[search.Hit[u64]] {
+                    result
+                        .unwrap(search.query_boolean(
+                        tx,
+                        h.text,
+                        clauses,
+                        BEST,
+                        search.defaults(),
+                        Every,
+                        scoped fn(key: u64) -> u64 {
+                            key
+                        },
+                        scoped fn(_key: u64) -> bool {
+                            true
+                        },
+                    ))
+                },
+            ))
+            let took = host.mono_ns(clock) - from
+            let Seen(store.Seen(value: take hits, ..)) = take looked else {
+                fail("a query ran out of steps")
+            }
+            if turn == 1 {
+                list.push(mut times, took)
+                total += took
+                for hit in hits {
+                    string.push(mut answers, "\(hit.key):\(hit.score) ")
+                }
+                string.push(mut answers, "\n")
+            }
+        }
+    }
+    list.sort_ordered(mut times)
+    (
+        total, "\"\(op).\(words)\":{\"total_ns\":\(total),\"p50_ns\":\(rank(times, 50)),\"p95_ns\":\(rank(times, 95))}",
+    )
+}
+
+fn phrases(
+    tasks: Tasks,
+    root: Dir,
+    clock: Clock,
+    random: Random,
+    rows: u64,
+    words: u64,
+    mut answers: String,
+) -> (u64, String) waits {
+    let fresh = result.is_ok(host.mkdir(root, "notes"))
+    let dir = result.unwrap(std.dir.narrow(root, "notes"))
+    let (take opened, h) = open_notes(tasks, dir, clock, random)
+    let mut db = take opened
+    if fresh {
+        load_notes(mut db, h, rows, words)
+    }
+    let mut elapsed = 0u64
+    let mut figures = string.new()
+    for op in ["must", "phrase", "phrase-apart"] {
+        let (total, line) = phrase_time(db, h, clock, op, rows, words, mut answers)
+        elapsed += total
+        if string.byte_len(figures) > 0 {
+            string.push(mut figures, ",")
+        }
+        string.push(mut figures, line)
+    }
+    result.unwrap(store.close(take db))
+    (elapsed, take figures)
 }
 
 fn read(_id: u64, page: Page) -> (u64, Option[vector.Stored]) {
@@ -530,6 +710,15 @@ pub fn main(
 ) -> Result[(), WriteError] waits {
     let op = option.unwrap(args.get(argv, 0))
     let rows = result.unwrap(int.parse_uint(option.unwrap(args.get(argv, 1)), 10))
+    if op == "phrases" {
+        let words = result.unwrap(int.parse_uint(option.unwrap(args.get(argv, 2)), 10))
+        let mut answers = string.new()
+        let (elapsed, figures) = phrases(tasks, root, clock, random, rows, words, mut answers)
+        stdout.write(out, answers)?
+        return stderr.write(
+            err, "hirsel-perf {\"helpers\":[],\"cache_hit\":false,\"prior_ops\":0,\"elapsed_ns\":\(elapsed),\(figures)}\n",
+        )
+    }
     if op == "load" || op == "filters" {
         result.unwrap(host.mkdir(root, "store"))
     }

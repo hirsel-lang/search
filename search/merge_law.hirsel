@@ -886,6 +886,148 @@ fn packed_single_matches_joined_passages() -> Result[(), ()] {
     Ok(())
 }
 
+// The positions `pack_positions` packed as an analysis without passages,
+// each term's passages paired with their position counts, refusing bytes it
+// cannot have written.
+fn unpack_positions(b: Bytes) -> Result[Analysis, store.Error] {
+    let mut at = 0u64
+    let terms = take_varint(b, mut at)?
+    if terms > list.len(b) {
+        return Error(MigrationFault)
+    }
+    let mut held: List[(String, List[(u64, u64)])] = list.with_capacity(terms)
+    let mut positions: List[List[List[u64]]] = list.with_capacity(terms)
+    for _ in 0u64 .. terms {
+        let size = take_varint(b, mut at)?
+        if size > list.len(b) - at {
+            return Error(MigrationFault)
+        }
+        let Ok(term) = string.from_utf8(clone(list.slice(b, at, at + size))) else {
+            return Error(MigrationFault)
+        }
+        at += size
+        let n = take_varint(b, mut at)?
+        if n == 0 || n > list.len(b) {
+            return Error(MigrationFault)
+        }
+        let mut occurs: List[(u64, u64)] = list.with_capacity(n)
+        let mut lists: List[List[u64]] = list.with_capacity(n)
+        let mut previous = 0u64
+        for i in 0u64 .. n {
+            let ordinal = take_ordinal(b, mut at, i == 0, previous)?
+            let Some(count) = int.checked_add(take_varint(b, mut at)?, 1u64) else {
+                return Error(MigrationFault)
+            }
+            if count > list.len(b) {
+                return Error(MigrationFault)
+            }
+            let mut places: List[u64] = list.with_capacity(count)
+            let mut last = 0u64
+            for p in 0u64 .. count {
+                last = take_ordinal(b, mut at, p == 0, last)?
+                list.push(mut places, last)
+            }
+            list.push(mut occurs, (ordinal, count))
+            list.push(mut lists, take places)
+            previous = ordinal
+        }
+        list.push(mut held, (take term, take occurs))
+        list.push(mut positions, take lists)
+    }
+    if at != list.len(b) {
+        return Error(MigrationFault)
+    }
+    Ok(Analysis(passages: list.new(), terms: take held, positions: take positions))
+}
+
+// Whether `placed_holds` answers as `phrase_holds` does for each phrase at
+// passages 0 to 9 of the row packed as `b`, None when `place_words` refuses it.
+fn placed_agrees(b: Bytes, built: Analysis, phrases: List[List[String]]) -> Option[bool] {
+    let (words, indexed) = phrase_words(phrases)
+    let mut placed = Placed(packed: list.new(), words: list.new())
+    let mut reads: List[Places] = list.new()
+    if result.is_err(place_words(mut placed, clone(b), words)) {
+        return None
+    }
+    for p in 0u64 .. list.len(phrases) {
+        for ordinal in 0u64 .. 10 {
+            let packed = result.unwrap(placed_holds(placed, indexed[p], ordinal, mut reads))
+            if packed != result.unwrap(phrase_holds(built, phrases[p], ordinal)) {
+                return Some(false)
+            }
+        }
+    }
+    Some(true)
+}
+
+/// Phrases read from packed positions hold where the decoded lists hold them,
+/// over rows of several passages, repeated words and positions past one byte,
+/// and no truncated, extended or altered row the decoder refuses is accepted.
+@test
+fn packed_phrases_match_decoded_positions() -> Result[(), ()] {
+    let vocabulary = ["a", "b", "é", "ab"]
+    let mut phrases: List[List[String]] = list.new()
+    for x in vocabulary {
+        for y in vocabulary {
+            list.push(mut phrases, [clone(x), clone(y)])
+            for z in vocabulary {
+                list.push(mut phrases, [clone(x), clone(y), clone(z)])
+            }
+        }
+    }
+    let analyzer = positional(tokenizer(list.new()))
+    let mut x = 7u64
+    let mut refused = 0u64
+    for row in 0u64 .. 24 {
+        let mut texts: List[(u64, String)] = list.new()
+        for passage in 0u64 .. 1 + row % 4 {
+            let mut text = string.new()
+            for i in 0u64 .. 3 + row % 5 {
+                x = (int.wrapping_mul(x, 1103515245u64) + 12345u64) & 0x7fffffffu64
+                if i == 2 && row % 6 == 5 {
+                    for _ in 0u64 .. 150 {
+                        string.push(mut text, "far ")
+                    }
+                }
+                string.push(mut text, vocabulary[(x >> 16) % 4])
+                string.push(mut text, " ")
+            }
+            list.push(mut texts, (passage * passage, take text))
+        }
+        let packed = pack_positions(result.unwrap(analysis_of(Ok(passages(analyzer, texts)))))
+        let built = result.unwrap(unpack_positions(packed))
+        assert(placed_agrees(packed, built, phrases) == Some(true))
+        let mut broken: List[Bytes] = list.new()
+        for at in 0u64 .. list.len(packed) {
+            list.push(mut broken, clone(list.slice(packed, 0, at)))
+            for byte in [0u8, 1u8, 0x7fu8, 0x80u8, 0xffu8] {
+                let mut altered: Bytes = clone(packed)
+                altered[at] = byte
+                list.push(mut broken, take altered)
+            }
+            // A varint of 2^64 - 1, then one past 64 bits.
+            for last in [1u8, 2u8] {
+                let mut altered: Bytes = clone(list.slice(packed, 0, at))
+                list.fill(mut altered, 9, 0xffu8)
+                list.push(mut altered, last)
+                list.append(mut altered, list.slice(packed, at + 1, list.len(packed)))
+                list.push(mut broken, take altered)
+            }
+        }
+        let mut longer: Bytes = clone(packed)
+        list.push(mut longer, 0u8)
+        list.push(mut broken, take longer)
+        for b in broken {
+            if result.is_err(unpack_positions(b)) {
+                refused += 1
+                assert(placed_agrees(b, built, phrases) == None)
+            }
+        }
+    }
+    assert(refused > 0)
+    Ok(())
+}
+
 // The terms and prefix `t` gives a prefix query's `text`.
 pub fn prefix_form(t: Tokenizer, text: String) -> (List[String], Option[String]) {
     prefix_terms(t, text)

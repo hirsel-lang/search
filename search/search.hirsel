@@ -2177,58 +2177,164 @@ fn pack_positions(a: Analysis) -> Bytes {
     take out
 }
 
-// The positions `pack_positions` packed as an analysis without passages,
-// each term's passages paired with their position counts, refusing bytes it
+// A row's packed positions and, for each word some phrase of a query has,
+// where its passage count is in them, None for a word the row lacks.
+type Placed {
+    packed: Bytes,
+    words: List[Option[u64]]
+}
+
+// The different words of `phrases`, and each phrase as indices into them.
+fn phrase_words(phrases: List[List[String]]) -> (List[String], List[List[u64]]) {
+    let mut words: List[String] = list.new()
+    let mut indexed: List[List[u64]] = list.with_capacity(list.len(phrases))
+    for phrase in phrases {
+        let mut slots: List[u64] = list.with_capacity(list.len(phrase))
+        for word in phrase {
+            let mut slot = 0u64
+            while slot < list.len(words) && words[slot] != word {
+                slot += 1
+            }
+            if slot == list.len(words) {
+                list.push(mut words, clone(word))
+            }
+            list.push(mut slots, slot)
+        }
+        list.push(mut indexed, take slots)
+    }
+    (take words, take indexed)
+}
+
+// Points `placed` at the row `pack_positions` packed as `b` and finds
+// `words` in it. Reads the whole row and refuses bytes `pack_positions`
 // cannot have written.
-fn unpack_positions(b: Bytes) -> Result[Analysis, store.Error] {
+fn place_words(mut placed: Placed, take b: Bytes, words: List[String]) -> Result[(), store.Error] {
+    list.clear(mut placed.words)
+    list.fill(mut placed.words, list.len(words), None)
     let mut at = 0u64
     let terms = take_varint(b, mut at)?
     if terms > list.len(b) {
         return Error(MigrationFault)
     }
-    let mut held: List[(String, List[(u64, u64)])] = list.with_capacity(terms)
-    let mut positions: List[List[List[u64]]] = list.with_capacity(terms)
     for _ in 0u64 .. terms {
         let size = take_varint(b, mut at)?
         if size > list.len(b) - at {
             return Error(MigrationFault)
         }
-        let Ok(term) = string.from_utf8(clone(list.slice(b, at, at + size))) else {
+        let term = list.slice(b, at, at + size)
+        at += size
+        let mut known = false
+        for w in 0u64 .. list.len(words) {
+            let word = string.as_bytes(words[w])
+            if list.len(word) == size && list.compare_bytes(word, term) == Equal {
+                if placed.words[w] != None {
+                    return Error(MigrationFault)
+                }
+                placed.words[w] = Some(at)
+                known = true
+            }
+        }
+        if !known && result.is_err(string.validate_utf8(term)) {
             return Error(MigrationFault)
         }
-        at += size
         let n = take_varint(b, mut at)?
         if n == 0 || n > list.len(b) {
             return Error(MigrationFault)
         }
-        let mut occurs: List[(u64, u64)] = list.with_capacity(n)
-        let mut lists: List[List[u64]] = list.with_capacity(n)
         let mut previous = 0u64
         for i in 0u64 .. n {
-            let ordinal = take_ordinal(b, mut at, i == 0, previous)?
-            let Some(count) = int.checked_add(take_varint(b, mut at)?, 1u64) else {
+            previous = take_ordinal(b, mut at, i == 0, previous)?
+            let more = take_varint(b, mut at)?
+            if more >= list.len(b) {
                 return Error(MigrationFault)
             }
-            if count > list.len(b) {
-                return Error(MigrationFault)
+            let mut last = take_varint(b, mut at)?
+            for _ in 0u64 .. more {
+                last = take_ordinal(b, mut at, false, last)?
             }
-            let mut places: List[u64] = list.with_capacity(count)
-            let mut last = 0u64
-            for p in 0u64 .. count {
-                last = take_ordinal(b, mut at, p == 0, last)?
-                list.push(mut places, last)
-            }
-            list.push(mut occurs, (ordinal, count))
-            list.push(mut lists, take places)
-            previous = ordinal
         }
-        list.push(mut held, (take term, take occurs))
-        list.push(mut positions, take lists)
     }
     if at != list.len(b) {
         return Error(MigrationFault)
     }
-    Ok(Analysis(passages: list.new(), terms: take held, positions: take positions))
+    placed.packed = take b
+    Ok(())
+}
+
+// A read of one word's positions in one passage: the position it stands at,
+// how many follow and where they are.
+type Places {
+    place: u64,
+    more: u64,
+    at: u64
+}
+
+// The positions in passage `ordinal` of the word whose passage count is at
+// `at`, None when that passage lacks it.
+fn places_in(b: Bytes, take at: u64, ordinal: u64) -> Result[Option[Places], store.Error] {
+    let n = take_varint(b, mut at)?
+    let mut passage = 0u64
+    for i in 0u64 .. n {
+        passage = take_ordinal(b, mut at, i == 0, passage)?
+        if passage > ordinal {
+            return Ok(None)
+        }
+        let more = take_varint(b, mut at)?
+        let mut place = take_varint(b, mut at)?
+        if passage == ordinal {
+            return Ok(Some(Places(place: place, more: more, at: at)))
+        }
+        for _ in 0u64 .. more {
+            place = take_ordinal(b, mut at, false, place)?
+        }
+    }
+    Ok(None)
+}
+
+// Whether passage `ordinal` of `placed` holds the words `phrase` indexes at
+// consecutive positions. `reads` is scratch.
+fn placed_holds(
+    placed: Placed,
+    phrase: List[u64],
+    ordinal: u64,
+    mut reads: List[Places],
+) -> Result[bool, store.Error] {
+    let b = view placed.packed
+    list.clear(mut reads)
+    for slot in phrase {
+        let Some(at) = placed.words[slot] else {
+            return Ok(false)
+        }
+        let Some(take read) = places_in(b, at, ordinal)? else {
+            return Ok(false)
+        }
+        list.push(mut reads, take read)
+    }
+    // The first position the phrase can still start at; a word that stands
+    // past its place moves it on.
+    let mut start = reads[0].place
+    let mut i = 0u64
+    while i < list.len(reads) {
+        let Some(wanted) = int.checked_add(start, i) else {
+            return Ok(false)
+        }
+        while reads[i].place < wanted {
+            if reads[i].more == 0 {
+                return Ok(false)
+            }
+            let mut at = reads[i].at
+            reads[i].place = take_ordinal(b, mut at, false, reads[i].place)?
+            reads[i].at = at
+            reads[i].more -= 1
+        }
+        if reads[i].place > wanted {
+            start = reads[i].place - i
+            i = 0
+        } else {
+            i += 1
+        }
+    }
+    Ok(true)
 }
 
 // Whether `places` holds `p`; `places` increases.

@@ -496,7 +496,8 @@ one once a required term's postings end. Its rarest required term leads,
 and the others are read only at the passages that term holds. `MustNot` terms
 bound the windows, and their blocks are read only at a passage that would
 enter. A phrase reads a candidate's positions row only when the candidate
-would enter, after its terms and exclusions hold; a query without a phrase
+would enter, after its terms and exclusions hold. It checks the whole packed
+row once and then decodes only the phrase's words. A query without a phrase
 reads no positions.
 
 Each query scores every row in the unprojected tail. Projector steps move those rows into generations that the query can prune.
@@ -591,6 +592,11 @@ Each query scores every row in the unprojected tail. Projector steps move those 
   positions row, if no phrase query verified a generation's candidate, or if
   under 1,000 (candidate, newer generation) pairs were masked or over 2% of
   them fetched a mention the generation lacks.
+- `packed_phrases_match_decoded_positions` checks every phrase of two or three
+  words of a small vocabulary against rows of one to four passages, on the
+  packed positions and on the lists decoded from them. Each row is also
+  truncated, extended and altered at every byte, and whatever the decoder
+  refuses must be refused.
 - `index_power_cut` stops a simulated disk before each write or barrier of a
   fold, merge and checkpoint in turn, cuts its power, and reopens the store.
   Term, phrase and Boolean queries must then rank exactly the committed rows
