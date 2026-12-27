@@ -382,7 +382,9 @@ time. The index keeps no positions, so there is no phrase clause.
 
 A document's score is the `f32` sum of BM25 over its words and fields, with
 each field's length rounded to one byte and its statistics taken over that
-field alone, as Tantivy 0.27 scores one segment.
+field alone. For the same terms, the hits, their order and the bits of every
+score are those of Tantivy 0.27 with one segment: a sum of three or more
+`f32`s depends on their order, so a query adds them in the order Tantivy does.
 
 A posting takes eight bytes: its document and its precomputed term-frequency
 factor. A query skips blocks of 128 postings whose best score cannot reach the
@@ -518,7 +520,8 @@ Each query scores every row in the unprojected tail. Projector steps move those 
   or no row had zero terms.
 - `memory_index_matches_plain_bm25` builds in-memory indexes of random
   two-field corpora of up to 1,500 documents and asks each for random mixes of
-  required, optional, excluded, repeated and absent words. The hits must be
+  required, optional, excluded, repeated and absent words, some of which differ
+  only past their eighth byte or outside ASCII. The hits must be
   the documents the clauses allow, ranked by BM25 computed in the law from
   word counts, to a relative tolerance of `1e-5`.
 - `porter2_matches_snowball_vocabulary` stems 5,376 words of snowball-data's

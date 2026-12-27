@@ -21,12 +21,11 @@ type MemoryEntry {
 
 /// Collects documents for a `MemoryIndex`.
 pub opaque type MemoryBuilder: send {
-    analyzer: Tokenizer,
     params: Bm25,
     boosts: List[f32],
-    terms: Map[String, u64],
+    vocabulary: MemoryVocabulary,
     // For each posting list, one more than its latest entry's index.
-    latest: List[u64],
+    latest: List[u32],
     entries: List[MemoryEntry],
     // For each document's fields in turn: the end of its entries and its
     // length's fieldnorm.
@@ -39,7 +38,6 @@ pub opaque type MemoryBuilder: send {
 /// An immutable full-text index held in memory. Term `t` of field `f` has
 /// posting list `t * fields + f`.
 pub opaque type MemoryIndex: shareable + send {
-    analyzer: Tokenizer,
     documents: u64,
     // k1 + 1.
     rate: f32,
@@ -47,8 +45,9 @@ pub opaque type MemoryIndex: shareable + send {
     // The saturation of the longest field's most frequent term, for each
     // field.
     ceilings: List[f32],
-    terms: Map[String, u64],
+    vocabulary: MemoryVocabulary,
     starts: List[u64],
+    // The documents of each list, then a run of MEMORY_END.
     docs: List[u32],
     // tf / (tf + norm) of each posting, which times a term's weight is its
     // score.
@@ -56,13 +55,20 @@ pub opaque type MemoryIndex: shareable + send {
     // The greatest saturation of each block of a list: its full blocks, then
     // the partial or empty one that ends it. A list's blocks start at
     // `starts[slot] / MEMORY_BLOCK + slot`.
-    peaks: List[f32]
+    peaks: List[f32],
+    // The last document of each run of `MEMORY_RUN` in each block, MEMORY_END
+    // for a run that is not full.
+    lasts: List[u32]
 }
 
 const MEMORY_BLOCK: u64 = 128
 
-// Past every document.
-const MEMORY_END: u32 = 0xffffffffu32
+const MEMORY_RUN: u64 = 16
+
+const MEMORY_RUNS: u64 = 8
+
+// Past every document. Documents compare as signed numbers.
+const MEMORY_END: u32 = 0x7fffffffu32
 
 // Documents a buffered union reads ahead, which decides the order in which
 // three or more required words are summed.
@@ -86,10 +92,9 @@ pub fn memory_builder(
         }
     }
     Some(MemoryBuilder(
-        analyzer: clone(analyzer),
         params: params,
         boosts: clone(boosts),
-        terms: map.new(),
+        vocabulary: memory_vocabulary(analyzer),
         latest: list.new(),
         entries: list.new(),
         ends: list.new(),
@@ -104,27 +109,26 @@ pub fn memory_add(mut builder: MemoryBuilder, texts: List[String]) {
     if list.len(texts) != fields {
         fail("a document needs one text for each field of its index")
     }
+    let mut rest: List[u64] = list.new()
     for field in 0u64 .. fields {
-        let first = list.len(builder.entries)
+        let first: u32 = int.narrow(list.len(builder.entries))
         let mut length = 0u64
-        for take term in tokenize(builder.analyzer, texts[field]) {
-            length += 1
-            let term_id = match map.get(builder.terms, term) {
-                Some(found) => found,
-                None => {
-                    let fresh = map.len(builder.terms)
-                    map.insert(mut builder.terms, take term, fresh)
-                    list.fill(mut builder.latest, fields, 0u64)
-                    fresh
-                },
+        let mut at = 0u64
+        while let Some(head) = next_chunks(texts[field], mut at, mut rest) {
+            let Known(term) = number_word(mut builder.vocabulary, head, rest) else {
+                continue
             }
-            let slot = term_id * fields + field
-            let at = builder.latest[slot]
-            if at > first {
-                builder.entries[at - 1].frequency += 1u32
+            length += 1
+            let slot = term * fields + field
+            if slot >= list.len(builder.latest) {
+                list.fill(mut builder.latest, fields, 0u32)
+            }
+            let latest = builder.latest[slot]
+            if latest > first {
+                builder.entries[int.widen(latest) - 1].frequency += 1u32
             } else {
                 list.push(mut builder.entries, MemoryEntry(slot: int.narrow(slot), frequency: 1u32))
-                builder.latest[slot] = list.len(builder.entries)
+                builder.latest[slot] = int.narrow(list.len(builder.entries))
             }
         }
         list.push(mut builder.ends, list.len(builder.entries))
@@ -161,48 +165,69 @@ pub fn memory_index(take builder: MemoryBuilder) -> MemoryIndex {
         starts[slot + 1] += starts[slot]
     }
     let mut next = clone(starts)
-    let mut docs: List[u32] = std.list.filled(postings, 0u32)
-    let mut saturations: List[f32] = std.list.filled(postings, 0.0f32)
-    let mut peaks: List[f32] = std.list.filled(postings / MEMORY_BLOCK + slots, 0.0f32)
+    let mut docs: List[u32] = std.list.filled(postings + MEMORY_RUN, MEMORY_END)
+    let mut saturations: List[f32] = std.list.filled(postings + MEMORY_RUN, 0.0f32)
+    // The postings whose frequency a full block's peak reads as unbounded.
+    let mut frequent: List[(u64, u64, f32)] = list.new()
     let mut entry = 0u64
     for text in 0u64 .. list.len(builder.ends) {
         let doc: u32 = int.narrow(text / fields)
         let norm = norms[text % fields * 256 + int.widen(builder.norms[text])]
         while entry < builder.ends[text] {
-            let slot: u64 = int.widen(builder.entries[entry].slot)
-            let frequency = builder.entries[entry].frequency
+            let found = builder.entries[entry]
+            let slot: u64 = int.widen(found.slot)
             let at = next[slot]
-            let score = saturation(frequency, norm)
-            docs[at] = doc
-            saturations[at] = score
             next[slot] = at + 1
-            let start = starts[slot]
-            let block = (at - start) / MEMORY_BLOCK
-            let full = start + (block + 1) * MEMORY_BLOCK <= starts[slot + 1]
-            let peak = if full && frequency >= 255u32 {
-                saturation(MEMORY_END, norm)
-            } else {
-                score
-            }
-            let place = start / MEMORY_BLOCK + slot + block
-            if float.gt(peak, peaks[place]) {
-                peaks[place] = peak
+            docs[at] = doc
+            saturations[at] = saturation(found.frequency, norm)
+            if found.frequency >= 255u32 {
+                list.push(mut frequent, (slot, at, saturation(0xffffffffu32, norm)))
             }
             entry += 1
         }
     }
+    let count = postings / MEMORY_BLOCK + slots
+    let mut peaks: List[f32] = std.list.filled(count, 0.0f32)
+    let mut lasts: List[u32] = std.list.filled(count * MEMORY_RUNS, MEMORY_END)
+    for slot in 0u64 .. slots {
+        let end = starts[slot + 1]
+        let mut run = (starts[slot] / MEMORY_BLOCK + slot) * MEMORY_RUNS
+        let mut at = starts[slot]
+        while at < end {
+            let edge = order.min(at + MEMORY_RUN, end)
+            let mut peak = peaks[run / MEMORY_RUNS]
+            for i in at .. edge {
+                if float.gt(saturations[i], peak) {
+                    peak = saturations[i]
+                }
+            }
+            peaks[run / MEMORY_RUNS] = peak
+            if edge - at == MEMORY_RUN {
+                lasts[run] = docs[edge - 1]
+            }
+            run += 1
+            at = edge
+        }
+    }
+    for (slot, at, peak) in frequent {
+        let place = starts[slot] / MEMORY_BLOCK + slot + (at - starts[slot]) / MEMORY_BLOCK
+        if block_last(lasts, place) != MEMORY_END && float.gt(peak, peaks[place]) {
+            peaks[place] = peak
+        }
+    }
     let mut out = take builder
+    let unread = memory_vocabulary(out.vocabulary.analyzer)
     MemoryIndex(
-        analyzer: clone(out.analyzer),
         documents: documents,
         rate: 1.0f32 + k1,
         boosts: clone(out.boosts),
         ceilings: take ceilings,
-        terms: replace(mut out.terms, map.new()),
+        vocabulary: replace(mut out.vocabulary, take unread),
         starts: take starts,
         docs: take docs,
         saturations: take saturations,
         peaks: take peaks,
+        lasts: take lasts,
     )
 }
 
@@ -211,97 +236,82 @@ fn saturation(frequency: u32, norm: f32) -> f32 noalloc {
     tf / (tf + norm)
 }
 
-// One posting list being read. `at` is its next posting and `block` the block
-// its bound is read from, which runs ahead of `at` until the next seek. A
-// union sums the scores of a document in the order its cursors have reached,
-// so that order, and every decision that moves a cursor, follows Tantivy's
-// block-max WAND step for step.
+// One posting list being read. `at` is its next posting, of document `doc`.
+// `block` is the block whose first posting, last document and greatest score
+// it holds, which runs ahead of `at` until the next seek.
 type MemoryCursor {
-    start: u64,
-    end: u64,
-    at: u64,
-    block: u64,
-    peaks: u64,
     doc: u32,
+    last: u32,
+    bound: f32,
+    // The most the list scores.
+    ceiling: f32,
     weight: f32,
-    ceiling: f32
+    at: u64,
+    end: u64,
+    first: u64,
+    block: u64,
+    count: u64
 }
 
-fn cursor_doc(index: MemoryIndex, c: MemoryCursor, at: u64) -> u32 noalloc {
-    if at < c.end {
-        index.docs[at]
-    } else {
-        MEMORY_END
-    }
+fn block_last(lasts: List[u32], block: u64) -> u32 noalloc {
+    lasts[(block << 3) + 7]
 }
 
-fn cursor_score(index: MemoryIndex, c: MemoryCursor) -> f32 noalloc {
-    c.weight * index.saturations[c.at]
+fn enter_block(index: MemoryIndex, mut c: MemoryCursor) noalloc {
+    c.last = block_last(index.lasts, c.block)
+    c.bound = c.weight * index.peaks[c.block]
 }
 
-fn cursor_ceiling(c: MemoryCursor) -> f32 noalloc {
-    c.weight * c.ceiling
-}
-
-// The last document of the cursor's block; none bounds its partial block.
-fn block_last(index: MemoryIndex, c: MemoryCursor) -> u32 noalloc {
-    let edge = c.start + (c.block + 1) * MEMORY_BLOCK
-    if edge <= c.end {
-        index.docs[edge - 1]
-    } else {
-        MEMORY_END
-    }
-}
-
-// The most the cursor's block scores. A partial block's own peak is known
-// only once a seek has entered it.
-fn block_ceiling(index: MemoryIndex, c: MemoryCursor) -> f32 noalloc {
-    if c.block == (c.end - c.start) / MEMORY_BLOCK && (c.at - c.start) / MEMORY_BLOCK != c.block {
-        cursor_ceiling(c)
-    } else {
-        c.weight * index.peaks[c.peaks + c.block]
-    }
-}
-
+// Moves on to the block that could hold `target`.
 fn seek_block(index: MemoryIndex, mut c: MemoryCursor, target: u32) noalloc {
-    while block_last(index, c) < target {
-        c.block += 1
+    let from = c.block
+    let mut block = from + 1
+    while block_last(index.lasts, block) < target {
+        block += 1
     }
+    c.block = block
+    c.first += (block - from) << 7
+    enter_block(index, mut c)
 }
 
-fn seek_cursor(index: MemoryIndex, mut c: MemoryCursor, target: u32) noalloc {
-    if c.doc >= target {
-        return
+// Moves on to the first document from `target` on, which is past `doc`.
+fn seek_cursor(index: MemoryIndex, mut c: MemoryCursor, target: u32) -> u32 noalloc {
+    if c.last < target {
+        seek_block(index, mut c, target)
     }
-    if (c.at + 1 - c.start) % MEMORY_BLOCK != 0 {
-        let doc = cursor_doc(index, c, c.at + 1)
-        if doc >= target {
-            c.at += 1
-            c.doc = doc
-            return
+    let next = c.at + 1
+    if next > c.first {
+        if next < c.end {
+            let doc = index.docs[next]
+            if doc >= target {
+                c.at = next
+                c.doc = doc
+                return doc
+            }
         }
+    } else if c.last == MEMORY_END {
+        enter_block(index, mut c)
     }
-    seek_block(index, mut c, target)
-    let mut low = c.start + c.block * MEMORY_BLOCK
-    let mut high = order.min(low + MEMORY_BLOCK, c.end)
-    while low < high {
-        let middle = low + (high - low) / 2
-        if index.docs[middle] < target {
-            low = middle + 1
-        } else {
-            high = middle
-        }
+    let wanted: i32 = int.truncate(target)
+    let ends: Simd[u32, 8] = list.lanes(index.lasts, c.block << 3)
+    let lasts: Simd[i32, 8] = simd.cast(ends)
+    let runs: u64 = int.widen(simd.bitmask(simd.lt(lasts, simd.splat(wanted))))
+    let run = c.first + (int.widen(int.trailing_zeros(~runs)) << 4)
+    let near: Simd[u32, 8] = list.lanes(index.docs, run)
+    let far: Simd[u32, 8] = list.lanes(index.docs, run + 8)
+    let first: Simd[i32, 8] = simd.cast(near)
+    let second: Simd[i32, 8] = simd.cast(far)
+    let low: u64 = int.widen(simd.bitmask(simd.lt(first, simd.splat(wanted))))
+    let high: u64 = int.widen(simd.bitmask(simd.lt(second, simd.splat(wanted))))
+    let at = run + int.widen(int.trailing_zeros(~(low | (high << 8))))
+    let mut doc = MEMORY_END
+    c.at = c.end
+    if at < c.end {
+        c.at = at
+        doc = index.docs[at]
     }
-    c.at = low
-    c.doc = cursor_doc(index, c, low)
-}
-
-fn advance_cursor(index: MemoryIndex, mut c: MemoryCursor) noalloc {
-    c.at += 1
-    if (c.at - c.start) % MEMORY_BLOCK == 0 {
-        c.block += 1
-    }
-    c.doc = cursor_doc(index, c, c.at)
+    c.doc = doc
+    doc
 }
 
 // The best `k` hits, as a heap whose root is the worst. A hit is its score's
@@ -350,130 +360,309 @@ fn keep_best(mut best: MemoryBest, doc: u32, score: f32) {
     best.hits[parent] = hit
 }
 
-// Moves cursor `at` up past the cursors on earlier documents.
-fn settle_cursor(mut cursors: List[MemoryCursor], at: u64) noalloc {
-    let doc = cursors[at].doc
-    let mut i = at + 1
-    while i < list.len(cursors) && cursors[i].doc < doc {
-        list.swap(mut cursors, i, i - 1)
-        i += 1
+// Offers the documents of `c`'s postings `from .. to`, with the scores `side`
+// gives them, which are at most `most`.
+fn best_of_run(
+    index: MemoryIndex,
+    c: MemoryCursor,
+    from: u64,
+    to: u64,
+    mut side: MemoryCursor,
+    most: f32,
+    mut best: MemoryBest,
+) {
+    let mut threshold = best_threshold(best)
+    let weights: Simd[f32, 8] = simd.splat(c.weight)
+    let mosts: Simd[f32, 8] = simd.splat(most)
+    let mut at = from
+    while at < to {
+        let run: Simd[f32, 8] = list.lanes(index.saturations, at)
+        let over = simd.gt(simd.add(simd.mul(run, weights), mosts), simd.splat(threshold))
+        let mut some: u64 = int.widen(simd.bitmask(over))
+        while some != 0 {
+            let i = at + int.widen(int.trailing_zeros(some))
+            some &= some - 1
+            if i >= to {
+                return
+            }
+            let doc = index.docs[i]
+            let mut score = c.weight * index.saturations[i]
+            if side.doc < doc {
+                let _ = seek_cursor(index, mut side, doc)
+            }
+            if side.doc == doc {
+                score = score + side.weight * index.saturations[side.at]
+            }
+            if float.gt(score, threshold) {
+                keep_best(mut best, doc, score)
+                threshold = best_threshold(best)
+            }
+        }
+        at += 8
     }
 }
 
-fn sort_cursors(mut cursors: List[MemoryCursor]) noalloc {
-    for i in 1u64 .. list.len(cursors) {
-        let mut at = i
-        while at != 0 && cursors[at - 1].doc > cursors[at].doc {
-            list.swap(mut cursors, at - 1, at)
-            at -= 1
+// Makes `block` the one that holds the cursor's next posting.
+fn settle_block(index: MemoryIndex, mut c: MemoryCursor) noalloc {
+    while c.first > c.at {
+        c.first -= MEMORY_BLOCK
+        c.block -= 1
+    }
+    enter_block(index, mut c)
+}
+
+// Offers every document of the one list `c` reads.
+fn best_of_list(index: MemoryIndex, mut c: MemoryCursor, mut best: MemoryBest) {
+    let mut none = c
+    none.doc = MEMORY_END
+    settle_block(index, mut c)
+    while c.at < c.end {
+        let from = c.at
+        let bound = c.bound
+        c.first += MEMORY_BLOCK
+        c.block += 1
+        c.at = order.min(c.first, c.end)
+        if float.gt(bound, best_threshold(best)) {
+            best_of_run(index, c, from, c.at, mut none, 0.0f32, mut best)
+        }
+        if c.at < c.end {
+            enter_block(index, mut c)
         }
     }
 }
 
-// Block-max WAND over the union of `cursors`.
+// Moves on to the first document past `end`, and to its block.
+fn pass_window(index: MemoryIndex, mut c: MemoryCursor, end: u32) noalloc {
+    if c.doc <= end {
+        let _ = seek_cursor(index, mut c, order.min(end + 1u32, MEMORY_END))
+    } else if c.last <= end {
+        seek_block(index, mut c, c.doc)
+    }
+}
+
+// Offers every document of the lists `a` and `b` read. Two scores add up
+// alike in either order, so this goes from one block's end to the next rather
+// than by Tantivy's steps.
+fn best_of_pair(
+    index: MemoryIndex,
+    mut a: MemoryCursor,
+    mut b: MemoryCursor,
+    mut best: MemoryBest,
+) {
+    settle_block(index, mut a)
+    settle_block(index, mut b)
+    while a.doc != MEMORY_END && b.doc != MEMORY_END {
+        let mut c = a
+        let mut d = b
+        let end = order.min(a.last, b.last)
+        pass_window(index, mut a, end)
+        pass_window(index, mut b, end)
+        let mut threshold = best_threshold(best)
+        if float.le(c.bound + d.bound, threshold) {
+            continue
+        }
+        if float.le(c.bound, threshold) {
+            best_of_run(index, d, d.at, b.at, mut c, c.bound, mut best)
+        } else if float.le(d.bound, threshold) {
+            best_of_run(index, c, c.at, a.at, mut d, d.bound, mut best)
+        } else {
+            let mut i = c.at
+            let mut j = d.at
+            while i < a.at || j < b.at {
+                let mut left = MEMORY_END
+                if i < a.at {
+                    left = index.docs[i]
+                }
+                let mut right = MEMORY_END
+                if j < b.at {
+                    right = index.docs[j]
+                }
+                let mut score = 0.0f32
+                if left <= right {
+                    score = c.weight * index.saturations[i]
+                    i += 1
+                }
+                if right <= left {
+                    score = score + d.weight * index.saturations[j]
+                    j += 1
+                }
+                if float.gt(score, threshold) {
+                    keep_best(mut best, order.min(left, right), score)
+                    threshold = best_threshold(best)
+                }
+            }
+        }
+    }
+    if a.doc != MEMORY_END {
+        best_of_list(index, mut a, mut best)
+    } else if b.doc != MEMORY_END {
+        best_of_list(index, mut b, mut best)
+    }
+}
+
+// Block-max WAND over the union of `cursors`. A document's scores are summed
+// in the order the cursors have come to stand in, which its rounding shows, so
+// every step that moves one follows Tantivy's. A key is a cursor's document
+// over its place in the list.
 fn best_of_union(index: MemoryIndex, mut cursors: List[MemoryCursor], mut best: MemoryBest) {
     let mut threshold = best_threshold(best)
-    sort_cursors(mut cursors)
+    let mut keys: List[u64] = list.with_capacity(list.len(cursors))
+    for place in 0u64 .. list.len(cursors) {
+        list.push(mut keys, (int.widen(cursors[place].doc) << 32) | place)
+    }
+    // The keys that may stand before one of an earlier document.
+    let mut from = 0u64
+    let mut to = list.len(keys)
     loop {
+        while to > from {
+            to -= 1
+            let key = keys[to]
+            let floor = key >> 32 << 32
+            let mut i = to
+            while i + 1 < list.len(keys) && keys[i + 1] < floor {
+                keys[i] = keys[i + 1]
+                i += 1
+            }
+            keys[i] = key
+        }
+        if list.len(keys) <= 2 {
+            break
+        }
         let mut bound = 0.0f32
+        let mut reach = 0.0f32
+        let mut low = MEMORY_END
         let mut before = 0u64
-        while before < list.len(cursors) {
-            bound = bound + cursor_ceiling(cursors[before])
+        while before < list.len(keys) {
+            let place = keys[before] & 0xffffffffu64
+            bound = bound + cursors[place].ceiling
+            reach = reach + cursors[place].bound
+            low = order.min(low, cursors[place].last)
             if float.gt(bound, threshold) {
                 break
             }
             before += 1
         }
-        if before == list.len(cursors) || cursors[before].doc == MEMORY_END {
+        if before == list.len(keys) {
             return
         }
-        let pivot = cursors[before].doc
+        let pivot: u32 = int.truncate(keys[before] >> 32)
+        if pivot == MEMORY_END {
+            return
+        }
         let mut on = before + 1
-        while on < list.len(cursors) && cursors[on].doc == pivot {
+        if low < pivot {
+            // Some block ends before the pivot, so `reach` starts over.
+            reach = 0.0f32
+            on = 0
+        }
+        while on < list.len(keys) && (on <= before || keys[on] >> 32 == int.widen(pivot)) {
+            let place = keys[on] & 0xffffffffu64
+            if cursors[place].last < pivot {
+                seek_block(index, mut cursors[place], pivot)
+                // The peak of a list's partial block is known only once a
+                // seek has entered it.
+                if cursors[place].last == MEMORY_END {
+                    cursors[place].bound = cursors[place].ceiling
+                }
+            }
+            reach = reach + cursors[place].bound
             on += 1
         }
-        let mut reach = 0.0f32
-        for i in 0u64 .. on {
-            seek_block(index, mut cursors[i], pivot)
-            reach = reach + block_ceiling(index, cursors[i])
-        }
         if float.le(reach, threshold) {
-            pass_blocks(index, mut cursors, on)
+            // No document in these blocks can enter: moves the cursor of
+            // greatest ceiling past the first block to end, or to the next
+            // cursor's document when that is nearer.
+            let mut greatest = -1.0f32
+            let mut target = MEMORY_END
+            let mut i = on
+            while i != 0 {
+                i -= 1
+                let place = keys[i] & 0xffffffffu64
+                target = order.min(target, cursors[place].last)
+                if float.gt(cursors[place].ceiling, greatest) {
+                    greatest = cursors[place].ceiling
+                    from = i
+                }
+            }
+            if target != MEMORY_END {
+                target += 1u32
+            }
+            if on < list.len(keys) {
+                target = order.min(target, int.truncate(keys[on] >> 32))
+            }
+            let place = keys[from] & 0xffffffffu64
+            if cursors[place].doc < target {
+                let doc = seek_cursor(index, mut cursors[place], target)
+                keys[from] = (int.widen(doc) << 32) | place
+            }
+            to = from + 1
             continue
         }
-        if !align_cursors(index, mut cursors, pivot, before) {
+        // Moves the cursors before the pivot to it, last first, until one has
+        // no such document.
+        let mut doc = pivot
+        from = before
+        while from != 0 && doc == pivot {
+            from -= 1
+            if keys[from] >> 32 != int.widen(pivot) {
+                let place = keys[from] & 0xffffffffu64
+                doc = seek_cursor(index, mut cursors[place], pivot)
+                keys[from] = (int.widen(doc) << 32) | place
+            }
+        }
+        if doc != pivot {
+            if doc == MEMORY_END {
+                let _ = std.list.swap_remove(mut keys, from)
+            }
+            to = order.min(from + 1, list.len(keys))
             continue
         }
         let mut score = 0.0f32
+        let mut ended = false
         for i in 0u64 .. on {
-            score = score + cursor_score(index, cursors[i])
+            let place = keys[i] & 0xffffffffu64
+            let at = cursors[place].at + 1
+            score = score + cursors[place].weight * index.saturations[at - 1]
+            cursors[place].at = at
+            let mut next = MEMORY_END
+            if at < cursors[place].end {
+                next = index.docs[at]
+            } else {
+                ended = true
+            }
+            if at == cursors[place].first + MEMORY_BLOCK {
+                cursors[place].first = at
+                cursors[place].block += 1
+                enter_block(index, mut cursors[place])
+            }
+            cursors[place].doc = next
+            keys[i] = (int.widen(next) << 32) | place
         }
         if float.gt(score, threshold) {
             keep_best(mut best, pivot, score)
             threshold = best_threshold(best)
         }
-        for i in 0u64 .. on {
-            advance_cursor(index, mut cursors[i])
-        }
-        let mut i = 0u64
-        while i < list.len(cursors) {
-            if cursors[i].doc == MEMORY_END {
-                let _ = std.list.swap_remove(mut cursors, i)
-            } else {
-                i += 1
+        from = 0
+        to = on
+        if ended {
+            let mut i = 0u64
+            while i < list.len(keys) {
+                if keys[i] >> 32 == int.widen(MEMORY_END) {
+                    let _ = std.list.swap_remove(mut keys, i)
+                } else {
+                    i += 1
+                }
             }
-        }
-        sort_cursors(mut cursors)
-    }
-}
-
-// No document in the blocks of the first `on` cursors can enter: moves the
-// one of greatest ceiling past the first block to end, or to the next
-// cursor's document when that is nearer.
-fn pass_blocks(index: MemoryIndex, mut cursors: List[MemoryCursor], on: u64) noalloc {
-    let mut chosen = on - 1
-    let mut greatest = cursor_ceiling(cursors[chosen])
-    let mut target = block_last(index, cursors[chosen])
-    let mut i = on - 1
-    while i != 0 {
-        i -= 1
-        target = order.min(target, block_last(index, cursors[i]))
-        if float.gt(cursor_ceiling(cursors[i]), greatest) {
-            greatest = cursor_ceiling(cursors[i])
-            chosen = i
+            to = list.len(keys)
         }
     }
-    if target != MEMORY_END {
-        target += 1u32
+    if list.len(keys) == 2 {
+        let mut a = cursors[keys[0] & 0xffffffffu64]
+        let mut b = cursors[keys[1] & 0xffffffffu64]
+        best_of_pair(index, mut a, mut b, mut best)
+    } else if list.len(keys) == 1 {
+        best_of_list(index, mut cursors[keys[0] & 0xffffffffu64], mut best)
     }
-    if on < list.len(cursors) {
-        target = order.min(target, cursors[on].doc)
-    }
-    seek_cursor(index, mut cursors[chosen], target)
-    settle_cursor(mut cursors, chosen)
-}
-
-// Moves the first `before` cursors to `pivot`, last first. False when one has
-// no such document: it is then back in order, or gone when it has none left.
-fn align_cursors(
-    index: MemoryIndex,
-    mut cursors: List[MemoryCursor],
-    pivot: u32,
-    before: u64,
-) -> bool noalloc {
-    let mut i = before
-    while i != 0 {
-        i -= 1
-        seek_cursor(index, mut cursors[i], pivot)
-        if cursors[i].doc != pivot {
-            if cursors[i].doc == MEMORY_END {
-                let _ = std.list.swap_remove(mut cursors, i)
-            }
-            settle_cursor(mut cursors, i)
-            return false
-        }
-    }
-    true
 }
 
 // The cursors of one word's fields, one of which a document must be on.
@@ -500,8 +689,11 @@ fn first_doc(cursors: List[MemoryCursor]) -> u32 noalloc {
 fn seek_all(index: MemoryIndex, mut cursors: List[MemoryCursor], target: u32) -> u32 noalloc {
     let mut doc = MEMORY_END
     for i in 0u64 .. list.len(cursors) {
-        seek_cursor(index, mut cursors[i], target)
-        doc = order.min(doc, cursors[i].doc)
+        let mut next = cursors[i].doc
+        if next < target {
+            next = seek_cursor(index, mut cursors[i], target)
+        }
+        doc = order.min(doc, next)
     }
     doc
 }
@@ -519,7 +711,7 @@ fn score_on(index: MemoryIndex, cursors: List[MemoryCursor], doc: u32) -> f32 no
     let mut score = 0.0f32
     for c in cursors {
         if c.doc == doc {
-            score = score + cursor_score(index, c)
+            score = score + c.weight * index.saturations[c.at]
         }
     }
     score
@@ -554,13 +746,50 @@ fn align_groups(index: MemoryIndex, mut groups: List[MemoryGroup], from: u32) ->
 fn group_cost(index: MemoryIndex, group: MemoryGroup) -> u64 noalloc {
     let mut cost = 0u64
     for c in group.cursors {
-        if list.len(group.cursors) == 1
-            || index.docs[c.end - 1] - group.window >= MEMORY_WINDOW
-                && index.docs[c.end - 1] >= group.window {
-            cost += c.end - c.start
+        if list.len(group.cursors) == 1 || index.docs[c.end - 1] >= group.window + MEMORY_WINDOW {
+            cost += c.count
         }
     }
     cost
+}
+
+// The most the cursors score on a document from `from` up to `reach`, which
+// is lowered to the last document that holds for.
+fn bound_from(
+    index: MemoryIndex,
+    mut cursors: List[MemoryCursor],
+    from: u32,
+    mut reach: u32,
+) -> f32 noalloc {
+    let mut bound = 0.0f32
+    for i in 0u64 .. list.len(cursors) {
+        if cursors[i].doc == MEMORY_END {
+            continue
+        }
+        if cursors[i].last < from {
+            seek_block(index, mut cursors[i], from)
+        }
+        bound = bound + cursors[i].bound
+        reach = order.min(reach, cursors[i].last)
+    }
+    bound
+}
+
+// The groups' scores added up as Tantivy adds them: one after another when
+// each is one list, else the first two and then the sum of the others.
+fn sum_groups(parts: List[f32], single: bool) -> f32 noalloc {
+    let mut sum = parts[0]
+    if single || list.len(parts) < 3 {
+        for i in 1u64 .. list.len(parts) {
+            sum = sum + parts[i]
+        }
+        return sum
+    }
+    let mut others = 0.0f32
+    for i in 2u64 .. list.len(parts) {
+        others = others + parts[i]
+    }
+    sum + parts[1] + others
 }
 
 // The documents every group holds and no `excluded` cursor does, scored over
@@ -591,21 +820,35 @@ fn best_of_groups(
             at -= 1
         }
     }
+    let mut parts: List[f32] = std.list.filled(list.len(groups), 0.0f32)
+    // The most a document up to `reach` scores.
+    let mut bound = 0.0f32
+    let mut reach = 0u32
+    let mut fresh = true
     while doc != MEMORY_END {
-        if list.len(excluded) == 0 || seek_all(index, mut excluded, doc) != doc {
-            let mut score = score_on(index, groups[0].cursors, doc)
-            if single {
-                for i in 1u64 .. list.len(groups) {
-                    score = score + score_on(index, groups[i].cursors, doc)
-                }
-            } else if list.len(groups) > 1 {
-                score = score + score_on(index, groups[1].cursors, doc)
-                let mut others = 0.0f32
-                for i in 2u64 .. list.len(groups) {
-                    others = others + score_on(index, groups[i].cursors, doc)
-                }
-                score = score + others
+        if fresh || doc > reach {
+            fresh = false
+            reach = MEMORY_END
+            for i in 0u64 .. list.len(groups) {
+                parts[i] = bound_from(index, mut groups[i].cursors, doc, mut reach)
             }
+            bound = sum_groups(parts, single)
+            if list.len(optional) != 0 {
+                bound = bound + bound_from(index, mut optional, doc, mut reach)
+            }
+        }
+        if float.le(bound, threshold) {
+            if reach == MEMORY_END {
+                return
+            }
+            doc = align_groups(index, mut groups, reach + 1u32)
+            continue
+        }
+        if list.len(excluded) == 0 || seek_all(index, mut excluded, doc) != doc {
+            for i in 0u64 .. list.len(groups) {
+                parts[i] = score_on(index, groups[i].cursors, doc)
+            }
+            let mut score = sum_groups(parts, single)
             if list.len(optional) != 0 && seek_all(index, mut optional, doc) == doc {
                 score = score + score_on(index, optional, doc)
             }
@@ -618,11 +861,8 @@ fn best_of_groups(
     }
 }
 
-// Appends a cursor for each field that holds `term`, in field order.
-fn push_cursors(index: MemoryIndex, term: String, mut cursors: List[MemoryCursor]) {
-    let Some(id) = map.get(index.terms, term) else {
-        return
-    }
+// Appends a cursor for each field that holds term `id`, in field order.
+fn push_cursors(index: MemoryIndex, id: u64, mut cursors: List[MemoryCursor]) {
     let fields = list.len(index.boosts)
     for field in 0u64 .. fields {
         let slot = id * fields + field
@@ -634,17 +874,21 @@ fn push_cursors(index: MemoryIndex, term: String, mut cursors: List[MemoryCursor
         let found: f32 = float.from_int(end - start)
         let absent: f32 = float.from_int(index.documents - (end - start))
         let idf = float.ln_f32(1.0f32 + (absent + 0.5f32) / (found + 0.5f32))
+        let weight = idf * index.rate * index.boosts[field]
+        let blocks = start / MEMORY_BLOCK + slot
         list.push(
             mut cursors,
             MemoryCursor(
-                start: start,
-                end: end,
-                at: start,
-                block: 0,
-                peaks: start / MEMORY_BLOCK + slot,
                 doc: index.docs[start],
-                weight: idf * index.rate * index.boosts[field],
-                ceiling: index.ceilings[field],
+                last: block_last(index.lasts, blocks),
+                bound: weight * index.peaks[blocks],
+                ceiling: weight * index.ceilings[field],
+                weight: weight,
+                at: start,
+                end: end,
+                first: start,
+                block: blocks,
+                count: end - start,
             ),
         )
     }
@@ -669,28 +913,28 @@ pub fn memory_query_clauses(
     let mut groups: List[MemoryGroup] = list.new()
     let mut optional: List[MemoryCursor] = list.new()
     let mut excluded: List[MemoryCursor] = list.new()
+    let mut rest: List[u64] = list.new()
     for clause in clauses {
-        match clause {
-            Required(text) => {
-                for take term in tokenize(index.analyzer, text) {
+        let text = match view clause {
+            Required(text) => text,
+            Optional(text) => text,
+            Excluded(text) => text,
+        }
+        let mut at = 0u64
+        while let Some(head) = next_chunks(text, mut at, mut rest) {
+            let term = find_word(index.vocabulary, head, rest)
+            match (view clause, term) {
+                (_, Dropped) => {},
+                (Required(_), Absent) => return take out,
+                (_, Absent) => {},
+                (Required(_), Known(id)) => {
                     let mut cursors: List[MemoryCursor] = list.new()
-                    push_cursors(index, term, mut cursors)
-                    if list.len(cursors) == 0 {
-                        return take out
-                    }
+                    push_cursors(index, id, mut cursors)
                     list.push(mut groups, memory_group(take cursors))
-                }
-            },
-            Optional(text) => {
-                for take term in tokenize(index.analyzer, text) {
-                    push_cursors(index, term, mut optional)
-                }
-            },
-            Excluded(text) => {
-                for take term in tokenize(index.analyzer, text) {
-                    push_cursors(index, term, mut excluded)
-                }
-            },
+                },
+                (Optional(_), Known(id)) => push_cursors(index, id, mut optional),
+                (Excluded(_), Known(id)) => push_cursors(index, id, mut excluded),
+            }
         }
     }
     if k == 0 {

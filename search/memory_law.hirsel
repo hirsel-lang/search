@@ -29,6 +29,32 @@ fn memory_word(mut state: u64) -> u64 {
     word
 }
 
+// Words that differ only past their eighth byte, by their length, or in a
+// letter outside ASCII.
+fn memory_spelling(word: u64) -> String {
+    match word {
+        0 => clone("w"),
+        1 => clone("wordword"),
+        2 => clone("wordwords"),
+        3 => clone("wordwordwordword2"),
+        4 => clone("wordwört"),
+        5 => clone("éw"),
+        _ => clone("wordwordwordword3"),
+    }
+}
+
+// The same word as a text may spell it.
+fn memory_text(word: u64) -> String {
+    match word {
+        0 => clone("W"),
+        1 => clone("WordWord"),
+        3 => clone("wordwordWORDword2"),
+        4 => clone("WORDWÖRT"),
+        5 => clone("Éw"),
+        _ => memory_spelling(word),
+    }
+}
+
 fn memory_corpus(mut state: u64, documents: u64) -> MemoryCorpus {
     let mut counts = std.list.filled(documents * MEMORY_FIELDS * MEMORY_WORDS, 0u64)
     let mut builder = option
@@ -44,7 +70,9 @@ fn memory_corpus(mut state: u64, documents: u64) -> MemoryCorpus {
             for _ in 0u64 .. memory_draw(mut state, 3 + field * 9) {
                 let word = memory_word(mut state)
                 counts[(doc * MEMORY_FIELDS + field) * MEMORY_WORDS + word] += 1
-                string.push(mut text, "W\(word), ")
+                let spelled = memory_text(word)
+                let gap = ["-", ", ", " — ", "\n        "][memory_draw(mut state, 4)]
+                string.push(mut text, "\(spelled)\(gap)")
             }
             list.push(mut texts, take text)
         }
@@ -122,12 +150,13 @@ fn memory_model(
 fn check_memory_query(c: MemoryCorpus, clauses: List[(u64, u64)], k: u64) {
     let mut asked: List[search.MemoryClause] = list.new()
     for (kind, word) in clauses {
+        let text = memory_spelling(word)
         list.push(
             mut asked,
             match kind {
-                0 => search.Required("w\(word)"),
-                1 => search.Optional("w\(word)"),
-                _ => search.Excluded("w\(word)"),
+                0 => search.Required(take text),
+                1 => search.Optional(take text),
+                _ => search.Excluded(take text),
             },
         )
     }

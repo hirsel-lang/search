@@ -1,0 +1,325 @@
+// The words of a text and the table that numbers their terms, read eight bytes
+// at a time. A word is its folded bytes in little-endian chunks, the last one
+// padded with zeros, which no word holds: `head` is its first chunk and `rest`
+// the others, so most words are one integer.
+
+type MemorySlot: shareable + send {
+    head: u64,
+    // One more than the place in `rests` of the count of the word's other
+    // chunks, which precedes them; 0 for a word of one chunk.
+    rest: u32,
+    // 0 for a free slot.
+    value: u32
+}
+
+// An open-addressing table from words to numbers above 0, at most half full.
+type MemoryTable: shareable + send {
+    slots: List[MemorySlot],
+    used: u64,
+    rests: List[u64]
+}
+
+fn memory_table() -> MemoryTable {
+    MemoryTable(
+        slots: std.list.filled(64, MemorySlot(head: 0, rest: 0u32, value: 0u32)),
+        used: 0,
+        rests: list.new(),
+    )
+}
+
+fn mix_chunk(hash: u64, chunk: u64) -> u64 noalloc {
+    let x = hash ^ chunk
+    let mixed = int.wrapping_mul(x ^ (x >> 32), 0x9e3779b97f4a7c15u64)
+    mixed ^ (mixed >> 32)
+}
+
+// The word's slot, or the free one it would take.
+fn table_place(table: MemoryTable, head: u64, rest: List[u64]) -> u64 noalloc {
+    let mut hash = mix_chunk(0, head)
+    for chunk in rest {
+        hash = mix_chunk(hash, chunk)
+    }
+    let mask = list.len(table.slots) - 1
+    let mut place = hash & mask
+    loop {
+        let slot = table.slots[place]
+        if slot.value == 0u32 || slot.head == head && same_rest(table, slot, rest) {
+            return place
+        }
+        place = (place + 1) & mask
+    }
+}
+
+fn same_rest(table: MemoryTable, slot: MemorySlot, rest: List[u64]) -> bool noalloc {
+    if slot.rest == 0u32 {
+        return list.len(rest) == 0
+    }
+    let count: u64 = int.widen(slot.rest)
+    if table.rests[count - 1] != list.len(rest) {
+        return false
+    }
+    for i in 0u64 .. list.len(rest) {
+        if table.rests[count + i] != rest[i] {
+            return false
+        }
+    }
+    true
+}
+
+// Fills the free slot `place` with a word the table does not hold.
+fn table_insert(mut table: MemoryTable, place: u64, head: u64, rest: List[u64], value: u32) {
+    let mut at = 0u32
+    if list.len(rest) != 0 {
+        list.push(mut table.rests, list.len(rest))
+        at = int.narrow(list.len(table.rests))
+        for chunk in rest {
+            list.push(mut table.rests, chunk)
+        }
+    }
+    table.slots[place] = MemorySlot(head: head, rest: at, value: value)
+    table.used += 1
+    if table.used * 2 > list.len(table.slots) {
+        let free = MemorySlot(head: 0, rest: 0u32, value: 0u32)
+        let wider = std.list.filled(list.len(table.slots) * 2, free)
+        let slots = replace(mut table.slots, take wider)
+        let mut others: List[u64] = list.new()
+        for slot in slots {
+            if slot.value != 0u32 {
+                slot_rest(table, slot, mut others)
+                let to = table_place(table, slot.head, others)
+                table.slots[to] = slot
+            }
+        }
+    }
+}
+
+fn slot_rest(table: MemoryTable, slot: MemorySlot, mut rest: List[u64]) {
+    list.truncate(mut rest, 0)
+    if slot.rest != 0u32 {
+        let first: u64 = int.widen(slot.rest)
+        for i in first .. first + table.rests[first - 1] {
+            list.push(mut rest, table.rests[i])
+        }
+    }
+}
+
+// Term numbers by word. The analyzer reads each distinct word once.
+type MemoryVocabulary: shareable + send {
+    analyzer: Tokenizer,
+    // Each folded word met, to 1 when the analyzer drops it, else to its
+    // term's number plus 2.
+    words: MemoryTable,
+    // Each term to its number plus 2, when the analyzer has filters. Without
+    // one a word is its own term.
+    terms: MemoryTable,
+    count: u64
+}
+
+type MemoryTerm = Known(u64) | Absent | Dropped
+
+fn memory_term(value: u32) -> MemoryTerm noalloc {
+    match value {
+        0 => Absent,
+        1 => Dropped,
+        _ => Known(int.widen(value) - 2),
+    }
+}
+
+fn memory_vocabulary(analyzer: Tokenizer) -> MemoryVocabulary {
+    MemoryVocabulary(
+        analyzer: clone(analyzer),
+        words: memory_table(),
+        terms: memory_table(),
+        count: 0,
+    )
+}
+
+// The word's term, numbered if new.
+fn number_word(mut vocabulary: MemoryVocabulary, head: u64, rest: List[u64]) -> MemoryTerm {
+    let place = table_place(vocabulary.words, head, rest)
+    let value = vocabulary.words.slots[place].value
+    if value != 0u32 {
+        return memory_term(value)
+    }
+    let Some(take term) = term_of(vocabulary.analyzer, chunk_text(head, rest)) else {
+        // A dropped word may be of any length, so only a short one is kept.
+        if list.len(rest) < 8 {
+            table_insert(mut vocabulary.words, place, head, rest, 1u32)
+        }
+        return Dropped
+    }
+    let fresh: u32 = int.narrow(vocabulary.count + 2)
+    let mut number = fresh
+    if list.len(vocabulary.analyzer.filters) != 0 {
+        let mut others: List[u64] = list.new()
+        let first = text_chunks(term, mut others)
+        let at = table_place(vocabulary.terms, first, others)
+        let known = vocabulary.terms.slots[at].value
+        if known == 0u32 {
+            table_insert(mut vocabulary.terms, at, first, others, fresh)
+        } else {
+            number = known
+        }
+    }
+    table_insert(mut vocabulary.words, place, head, rest, number)
+    if number == fresh {
+        vocabulary.count += 1
+    }
+    memory_term(number)
+}
+
+fn find_word(vocabulary: MemoryVocabulary, head: u64, rest: List[u64]) -> MemoryTerm {
+    let value = vocabulary.words.slots[table_place(vocabulary.words, head, rest)].value
+    if value != 0u32 {
+        return memory_term(value)
+    }
+    let Some(take term) = term_of(vocabulary.analyzer, chunk_text(head, rest)) else {
+        return Dropped
+    }
+    if list.len(vocabulary.analyzer.filters) == 0 {
+        return Absent
+    }
+    let mut others: List[u64] = list.new()
+    let first = text_chunks(term, mut others)
+    memory_term(vocabulary.terms.slots[table_place(vocabulary.terms, first, others)].value)
+}
+
+fn chunk_text(head: u64, rest: List[u64]) -> String {
+    let mut out: Bytes = list.new()
+    push_chunk(mut out, head)
+    for chunk in rest {
+        push_chunk(mut out, chunk)
+    }
+    result.unwrap(string.from_utf8(take out))
+}
+
+fn push_chunk(mut out: Bytes, chunk: u64) {
+    let mut left = chunk
+    while left != 0 {
+        list.push(mut out, int.truncate(left))
+        left = left >> 8
+    }
+}
+
+// The first chunk of `text`, its others pushed on the empty `rest`.
+fn text_chunks(text: String, mut rest: List[u64]) -> u64 {
+    let b = string.as_bytes(text)
+    for i in 1u64 .. (list.len(b) + 7) / 8 {
+        list.push(mut rest, chunk_at(b, i * 8))
+    }
+    chunk_at(b, 0)
+}
+
+// The eight bytes of `b` from `at`, zeros past its end.
+fn chunk_at(b: Bytes, at: u64) -> u64 noalloc {
+    if at + 8 <= list.len(b) {
+        return list.word_le(b, at)
+    }
+    let mut chunk = 0u64
+    let mut i = list.len(b)
+    while i > at {
+        i -= 1
+        chunk = (chunk << 8) | int.widen(b[i])
+    }
+    chunk
+}
+
+const MEMORY_HIGHS: u64 = 0x8080808080808080u64
+
+const MEMORY_LOWS: u64 = 0x7f7f7f7f7f7f7f7fu64
+
+// The high bit of each byte of `chunk` that is not an ASCII letter or digit.
+fn word_stops(chunk: u64) -> u64 noalloc {
+    let plain = chunk & MEMORY_LOWS
+    let folded = plain | 0x2020202020202020u64
+    let letters = int.wrapping_add(folded, 0x1f1f1f1f1f1f1f1fu64)
+        & ~int.wrapping_add(folded, 0x0505050505050505u64)
+    let digits = int.wrapping_add(plain, 0x5050505050505050u64)
+        & ~int.wrapping_add(plain, 0x4646464646464646u64)
+    (~(letters | digits) | chunk) & MEMORY_HIGHS
+}
+
+// Whether the word that ends before `at` in `b` surely ends there: an ASCII
+// letter or digit joins the next one across a mark, and `_` or any scalar
+// outside ASCII may join it.
+fn plain_end(b: Bytes, at: u64) -> bool noalloc {
+    if at >= list.len(b) {
+        return true
+    }
+    let c = b[at]
+    if c == 32u8 {
+        return true
+    }
+    if c >= 128u8 || c == 95u8 {
+        return false
+    }
+    if c != 39u8 && c != 44u8 && c != 46u8 && c != 58u8 && c != 59u8 || at + 1 == list.len(b) {
+        return true
+    }
+    let after = b[at + 1]
+    after < 128u8 && word_stops(int.widen(after)) & 128 != 0
+}
+
+// The first chunk of the next word of `text` from `at` on, which moves to the
+// word's end; its other chunks replace `rest`. `at` is the start of the text
+// or the end of a word.
+fn next_chunks(text: String, mut at: u64, mut rest: List[u64]) -> Option[u64] {
+    list.truncate(mut rest, 0)
+    let b = string.as_bytes(text)
+    let mut end = at
+    let mut chunk = chunk_at(b, end)
+    let mut stops = word_stops(chunk)
+    while stops & 128 != 0 {
+        if end >= list.len(b) {
+            return None
+        }
+        if b[end] >= 128u8 || b[end] == 95u8 {
+            return other_chunks(text, mut at, mut rest)
+        }
+        end += 1
+        at = end
+        chunk = chunk_at(b, end)
+        stops = word_stops(chunk)
+    }
+    let folded = chunk | 0x2020202020202020u64
+    if stops != 0 {
+        end += int.widen(int.trailing_zeros(stops)) >> 3
+        if !plain_end(b, end) {
+            return other_chunks(text, mut at, mut rest)
+        }
+        at = end
+        return Some(folded & chunk_mask(stops))
+    }
+    loop {
+        end += 8
+        chunk = chunk_at(b, end)
+        stops = word_stops(chunk)
+        if stops & 128 == 0 {
+            list.push(mut rest, (chunk | 0x2020202020202020u64) & chunk_mask(stops))
+        }
+        if stops != 0 {
+            end += int.widen(int.trailing_zeros(stops)) >> 3
+            if !plain_end(b, end) {
+                list.truncate(mut rest, 0)
+                return other_chunks(text, mut at, mut rest)
+            }
+            at = end
+            return Some(folded)
+        }
+    }
+}
+
+// The bytes of a chunk below its first stop.
+fn chunk_mask(stops: u64) -> u64 noalloc {
+    let first = stops & int.wrapping_sub(0u64, stops)
+    int.wrapping_sub(first >> 7, 1u64)
+}
+
+fn other_chunks(text: String, mut at: u64, mut rest: List[u64]) -> Option[u64] {
+    let mut word = string.new()
+    if let Some(_) = next_word(text, mut at, mut word) {
+        Some(text_chunks(word, mut rest))
+    } else {
+        None
+    }
+}
