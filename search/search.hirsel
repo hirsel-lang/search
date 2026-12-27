@@ -3440,12 +3440,16 @@ pub fn memory_query_boolean(
             continue
         }
         if float.gt(scores[doc], 0.0f32) {
-            list.push(mut hits, Hit(key: doc, passage: 0u64, score: float.widen(scores[doc])))
+            let hit = Hit(key: doc, passage: 0u64, score: float.widen(scores[doc]))
+            if k < n {
+                memory_keep(mut hits, take hit, k)
+            } else {
+                list.push(mut hits, take hit)
+            }
         }
     }
-    std.list.sort(mut hits, position_order)
-    if list.len(hits) > k {
-        list.truncate(mut hits, k)
+    if k >= n {
+        std.list.sort(mut hits, position_order)
     }
     take hits
 }
@@ -3734,6 +3738,30 @@ fn position_order(left: Hit[u64], right: Hit[u64]) -> Order {
         Greater
     } else {
         Equal
+    }
+}
+
+fn memory_precedes(left: Hit[u64], right: Hit[u64]) -> bool {
+    float.gt(left.score, right.score)
+        || (float.eq(left.score, right.score) && left.key < right.key)
+}
+
+fn memory_keep(mut hits: List[Hit[u64]], take hit: Hit[u64], k: u64) {
+    let n = list.len(hits)
+    if n == 0u64 {
+        list.push(mut hits, take hit)
+        return
+    }
+    if n >= k && !memory_precedes(hit, hits[n - 1u64]) {
+        return
+    }
+    let mut at = 0u64
+    while at < n && !memory_precedes(hit, hits[at]) {
+        at += 1u64
+    }
+    list.insert(mut hits, at, take hit)
+    if list.len(hits) > k {
+        list.truncate(mut hits, k)
     }
 }
 
