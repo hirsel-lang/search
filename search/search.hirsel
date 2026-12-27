@@ -1262,6 +1262,7 @@ pub type MemoryDocument {
 }
 
 type MemoryIndexTerm: shareable + send {
+    term: String,
     postings: List[(u64, u64)]
 }
 
@@ -1273,7 +1274,8 @@ pub opaque type MemoryIndex: shareable + send {
     docs: List[(u64, u64)],
     terms: List[MemoryIndexTerm],
     slots: Map[String, u64],
-    total: u64
+    total: u64,
+    postings_digest: String
 }
 
 /// A ranked passage: the row's key, the passage's ordinal in the row, and its
@@ -3247,10 +3249,8 @@ fn contribution(params: Bm25, norm: f64, weight: f64, tf: u64) -> f64 {
 // Tantivy's score path is f32 throughout. The field length is first rounded
 // through its one-byte Lucene fieldnorm table, then each term is multiplied
 // into the passage accumulator in query order.
-fn memory_contribution(params: Bm25, length: u32, mean: f32, idf: f32, tf: u64) -> f32 {
+fn memory_contribution(params: Bm25, norm: f32, idf: f32, tf: u64) -> f32 {
     let k1: f32 = float.narrow(params.k1)
-    let b: f32 = float.narrow(params.b)
-    let norm = k1 * (1.0f32 - b + b * float.from_int(length) / mean)
     let frequency: f32 = float.from_int(tf)
     let weight = idf * (k1 + 1.0f32)
     weight * (frequency / (frequency + norm))
@@ -3289,7 +3289,7 @@ pub fn memory_index_fields(analyzer: Tokenizer, documents: List[MemoryDocument])
                 } else {
                     let found = list.len(terms)
                     map.insert(mut slots, clone(token), found)
-                    list.push(mut terms, MemoryIndexTerm(postings: list.new()))
+                    list.push(mut terms, MemoryIndexTerm(term: clone(token), postings: list.new()))
                     found
                 }
                 if let Some(found) = map.get(local, token) {
@@ -3312,13 +3312,35 @@ pub fn memory_index_fields(analyzer: Tokenizer, documents: List[MemoryDocument])
         total += length
         id += 1u64
     }
+    let mut posting_bytes: Bytes = list.new()
+    for term in terms {
+        list.append(mut posting_bytes, string.as_bytes(term.term))
+        list.push(mut posting_bytes, 0u8)
+        for (doc, tf) in term.postings {
+            let doc_lo: u32 = int.truncate(doc)
+            let doc_hi: u32 = int.truncate(doc >> 32u64)
+            let tf_lo: u32 = int.truncate(tf)
+            let tf_hi: u32 = int.truncate(tf >> 32u64)
+            list.put_word_le(mut posting_bytes, doc_lo)
+            list.put_word_le(mut posting_bytes, doc_hi)
+            list.put_word_le(mut posting_bytes, tf_lo)
+            list.put_word_le(mut posting_bytes, tf_hi)
+        }
+        list.push(mut posting_bytes, 255u8)
+    }
     MemoryIndex(
         analyzer: clone(analyzer),
         docs: take docs,
         terms: take terms,
         slots: take slots,
         total: total,
+        postings_digest: std.digest.sha256_hex(posting_bytes),
     )
+}
+
+/// Digest of the immutable posting stream in term and document order.
+pub fn memory_postings_digest(index: MemoryIndex) -> String {
+    clone(index.postings_digest)
 }
 
 /// Query an immutable in-memory index. Results are ordered by descending
@@ -3377,43 +3399,45 @@ pub fn memory_query_boolean(
     }
     let n = list.len(index.docs)
     let mean: f32 = float.from_int(index.total) / float.from_int(n)
+    let k1: f32 = float.narrow(params.k1)
+    let b: f32 = float.narrow(params.b)
+    let mut norms: List[f32] = list.new()
+    list.fill(mut norms, 256u64, 0.0f32)
+    for norm_id in 0u64 .. 256u64 {
+        norms[norm_id] = k1 * (1.0f32 - b + b * float.from_int(tantivy_fieldnorm(norm_id)) / mean)
+    }
     let mut scores: List[f32] = list.new()
+    let mut matched: List[bool] = list.new()
+    let mut denied: List[bool] = list.new()
+    let mut required_hits: List[u64] = list.new()
     list.fill(mut scores, n, 0.0f32)
+    list.fill(mut matched, n, false)
+    list.fill(mut denied, n, false)
+    list.fill(mut required_hits, n, 0u64)
+    let mut must_total = 0u64
     for q in 0u64 .. list.len(slots) {
+        if must[q] {
+            must_total += 1u64
+        }
         let postings = index.terms[slots[q]].postings
         let absent: f32 = float.from_int(n - list.len(postings))
         let found: f32 = float.from_int(list.len(postings))
         let idf: f32 = float.ln_f32(1.0f32 + (absent + 0.5f32) / (found + 0.5f32))
         for (doc, tf) in postings {
-            if !deny[q] {
-                let length = tantivy_fieldnorm(index.docs[doc].1)
-                scores[doc] += memory_contribution(params, length, mean, idf, tf)
+            matched[doc] = true
+            if must[q] {
+                required_hits[doc] += 1u64
+            }
+            if deny[q] {
+                denied[doc] = true
+            } else {
+                scores[doc] += memory_contribution(params, norms[index.docs[doc].1], idf, tf)
             }
         }
     }
     for doc in 0u64 .. n {
-        let mut ok = true
-        let mut any_should = false
-        for q in 0u64 .. list.len(slots) {
-            let mut held = false
-            for (candidate, _) in index.terms[slots[q]].postings {
-                if candidate == doc {
-                    held = true
-                    break
-                }
-            }
-            if must[q] && !held {
-                ok = false
-            }
-            if !must[q] && !deny[q] && held {
-                any_should = true
-            }
-            if deny[q] && held {
-                ok = false
-            }
-        }
-        if !ok || (!has_must && has_should && !any_should) {
-            scores[doc] = 0.0f32
+        if !matched[doc] || denied[doc] || (has_must && required_hits[doc] != must_total) {
+            continue
         }
         if float.gt(scores[doc], 0.0f32) {
             list.push(mut hits, Hit(key: doc, passage: 0u64, score: float.widen(scores[doc])))
