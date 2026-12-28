@@ -109,6 +109,9 @@ position.
   passages that hold it, its document frequency. It changes in the same
   transaction as the row. The store records the revision of `terms`, so a
   changed analyzer, row codec or default rebuilds it at the next `Migrate`.
+  Open the store with `store.bind_declaration` for this: a plain
+  `store.declare` over a Directory opened from a checkpoint refuses the
+  rebuild with `MigrationFault`.
 - `name.tail`, a covering index keyed by the row's primary key. Each
   transaction writes a Bloom filter and a prefix-compressed term dictionary.
   Positional rows append only position deltas in dictionary order. The

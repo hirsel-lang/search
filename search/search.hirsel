@@ -23,7 +23,7 @@ pub opaque type Term: shareable + send =
 type Frequency: shareable + send {
     count: u64,
     first: Option[u64],
-    more: List[u64]
+    more: Option[List[u64]]
 }
 
 /// A row's analysis: corpus tokens, passage count, then the number of
@@ -136,7 +136,7 @@ const FILTER_KEY_BITS: u64 = 10
 const FILTER_PROBES: u64 = 7
 
 // SplitMix64's finalizer (Steele, Lea and Flood 2014).
-fn mix64(x: u64) -> u64 {
+fn mix64(x: u64) -> u64 noalloc {
     let mut z = x
     z = int.wrapping_mul(z ^ (z >> 30), 0xbf58476d1ce4e5b9u64)
     z = int.wrapping_mul(z ^ (z >> 27), 0x94d049bb133111ebu64)
@@ -147,7 +147,7 @@ fn mix64(x: u64) -> u64 {
 // and sha*), so a key filter hashes keys with FNV-1a 64 finished by
 // SplitMix64's mixer. The second hash is odd, so its probes never repeat
 // within a power-of-two filter.
-fn key_hashes(raw: Bytes) -> (u64, u64) {
+fn key_hashes(raw: Bytes) -> (u64, u64) noalloc {
     let mut h = 0xcbf29ce484222325u64
     for i in 0u64 .. list.len(raw) {
         let byte: u64 = int.widen(raw[i])
@@ -159,7 +159,7 @@ fn key_hashes(raw: Bytes) -> (u64, u64) {
 
 // The filter's bit of probe `p` of a key of hashes (`a`, `b`), in a filter
 // of `bits` bits.
-fn probe_bit(a: u64, b: u64, p: u64, bits: u64) -> u64 {
+fn probe_bit(a: u64, b: u64, p: u64, bits: u64) -> u64 noalloc {
     int.wrapping_add(a, int.wrapping_mul(p, b)) & (bits - 1)
 }
 
@@ -356,18 +356,23 @@ fn get_bits(b: Bytes, at: u64, bit: u64, width: u64) -> u64 {
 // A key's first eight bytes as a big-endian word, zero-padded. Heads order
 // as their keys do wherever they differ, so a query compares most keys as
 // one integer and reads the bytes only when two heads are equal.
-fn key_head(raw: Bytes) -> u64 {
+fn key_head(raw: Bytes) -> u64 noalloc {
     if list.len(raw) >= 8 {
         let head: u64 = list.word_be(raw, 0)
         return head
     }
+    let n = list.len(raw)
+    if n >= 4 {
+        let first: u32 = list.word_be(raw, 0)
+        let last: u32 = list.word_be(raw, n - 4)
+        let high: u64 = int.widen(first)
+        let low: u64 = int.widen(last)
+        return (high << 32) | (low << (64 - n * 8) & 0xffffffffu64)
+    }
     let mut head = 0u64
-    for i in 0u64 .. 8 {
-        head = head << 8
-        if i < list.len(raw) {
-            let byte: u64 = int.widen(raw[i])
-            head = head | byte
-        }
+    for i in 0u64 .. n {
+        let byte: u64 = int.widen(raw[i])
+        head = head | (byte << (56 - i * 8))
     }
     head
 }
@@ -469,7 +474,7 @@ fn column_value(r: Run, s: u64, i: u64, column: u64) -> u64 {
 }
 
 // Compares eight bytes at a time, then finds the first differing byte.
-fn common_prefix(a: Bytes, b: Bytes) -> u64 {
+fn common_prefix(a: Bytes, b: Bytes) -> u64 noalloc {
     let n = if list.len(a) < list.len(b) {
         list.len(a)
     } else {
@@ -1285,29 +1290,41 @@ const FOLD_STEPS: u64 = 1099511627776u64
 /// form `declare`'s extractor returns.
 pub fn analyze(analyzer: Tokenizer, text: String) -> Terms {
     let mut postings: Map[String, Frequency] = map.new()
-    map.reserve(mut postings, order.min(64u64, string.byte_len(text) / 6))
+    map.reserve(mut postings, order.min(512u64, string.byte_len(text) / 6))
     let mut tokens = 0u64
-    visit_words(
+    visit_folded(
         text,
-        scoped fn(take word: String, _start: u64, _end: u64) {
-            if let Some(take term) = term_of(analyzer, take word) {
-                map.update_or_insert(
-                    mut postings,
-                    take term,
-                    Frequency(count: 0, first: None, more: list.new()),
-                    scoped fn(mut found: Frequency) {
-                        if analyzer.positions {
-                            if found.count == 0 {
-                                found.first = Some(tokens)
-                            } else {
-                                list.push(mut found.more, tokens)
-                            }
-                        }
-                        found.count += 1
-                    },
-                )
-                tokens += 1
+        scoped fn(mut word: String, _start: u64, _end: u64) {
+            if !keep_term(analyzer, mut word) {
+                return
             }
+            let again = map.update(
+                mut postings,
+                word,
+                scoped fn(mut found: Frequency) {
+                    if analyzer.positions {
+                        if let Some(mut more) = found.more {
+                            list.push(mut more, tokens)
+                        } else {
+                            found.more = Some([tokens])
+                        }
+                    }
+                    found.count += 1
+                },
+            )
+            if option.is_none(again) {
+                let first = if analyzer.positions {
+                    Some(tokens)
+                } else {
+                    None
+                }
+                map.insert(
+                    mut postings,
+                    string.from(word),
+                    Frequency(count: 1, first: first, more: None),
+                )
+            }
+            tokens += 1
         },
     )
     let mut parts: Terms = list.with_capacity(map.len(postings) + 2)
@@ -1645,7 +1662,7 @@ fn pack_occurrences(
     }
 }
 
-fn posting_word(t: Term) -> View[String] in t {
+fn posting_word(t: Term) -> View[String] in t noalloc {
     match view t {
         Single(word, _) => word,
         Posting(word, _, _) => word,
@@ -1653,24 +1670,56 @@ fn posting_word(t: Term) -> View[String] in t {
     }
 }
 
-fn posting_order(parts: Terms) -> List[(u64, u64)] {
-    let mut order: List[(u64, u64)] = list.with_capacity(list.len(parts) - 2)
-    for i in 2u64 .. list.len(parts) {
-        list.push(mut order, (key_head(string.as_bytes(posting_word(parts[i].0))), i))
+// The places of the terms in `parts`, in the byte order of their words.
+fn posting_order(parts: Terms) -> List[u64] {
+    let n = list.len(parts)
+    // Each word's first bits above its place sort as one integer.
+    let places: u64 = 64 - int.widen(int.leading_zeros(n))
+    let low = (1u64 << places) - 1
+    let mut order: List[u64] = list.with_capacity(n - 2)
+    for i in 2u64 .. n {
+        list.push(mut order, (key_head(string.as_bytes(posting_word(parts[i].0))) & ~low) | i)
     }
-    std.list.sort(
-        mut order,
-        scoped fn(a: (u64, u64), b: (u64, u64)) -> Order {
-            if a.0 != b.0 {
-                return compare_u64(a.0, b.0)
+    list.sort_ordered(mut order)
+    let mut from = 0u64
+    for i in 0u64 .. list.len(order) {
+        // Words alike in those bits compare whole.
+        if i + 1 == list.len(order) || (order[i] ^ order[i + 1]) > low {
+            if i > from {
+                sort_alike(parts, mut order, low, from, i + 1)
             }
+            from = i + 1
+        }
+    }
+    for i in 0u64 .. list.len(order) {
+        order[i] = order[i] & low
+    }
+    take order
+}
+
+fn sort_alike(parts: Terms, mut order: List[u64], low: u64, from: u64, to: u64) {
+    let mut alike: List[u64] = list.new()
+    list.append(mut alike, list.slice(order, from, to))
+    std.list.sort(
+        mut alike,
+        scoped fn(a: u64, b: u64) -> Order {
             list.compare_bytes(
-                string.as_bytes(posting_word(parts[a.1].0)),
-                string.as_bytes(posting_word(parts[b.1].0)),
+                string.as_bytes(posting_word(parts[a & low].0)),
+                string.as_bytes(posting_word(parts[b & low].0)),
             )
         },
     )
-    take order
+    for i in from .. to {
+        order[i] = alike[i - from]
+    }
+}
+
+fn put_frequency_places(mut out: Bytes, first: u64, f: Frequency) {
+    if let Some(more) = view f.more {
+        put_places(mut out, first, more)
+    } else {
+        put_varint(mut out, first)
+    }
 }
 
 fn put_places(mut out: Bytes, first: u64, more: List[u64]) {
@@ -1723,8 +1772,8 @@ fn pack_tail_from_parts(parts: Terms) -> Bytes {
         list.fill(mut bloom, bloom_len, 0u8)
     }
     let mut packed_p: Bytes = list.with_capacity(n_terms)
-    let mut prev: Bytes = list.with_capacity(32)
-    for (_, idx) in order {
+    let mut prior = 0u64
+    for idx in order {
         let part = view parts[idx].0
         let text = string.as_bytes(posting_word(part))
         let (ha, hb) = key_hashes(text)
@@ -1732,7 +1781,12 @@ fn pack_tail_from_parts(parts: Terms) -> Bytes {
             let bit = probe_bit(ha, hb, p, bloom_bits)
             bloom[bit / 8] = bloom[bit / 8] | int.truncate(1u64 << (bit % 8))
         }
-        let shared = common_prefix(prev, text)
+        let shared = if prior == 0 {
+            0
+        } else {
+            common_prefix(string.as_bytes(posting_word(parts[prior].0)), text)
+        }
+        prior = idx
         let suffix = list.len(text) - shared
         let tail = list.slice(text, shared, list.len(text))
         match view part {
@@ -1742,7 +1796,7 @@ fn pack_tail_from_parts(parts: Terms) -> Bytes {
                 }
                 put_compact_term(mut packed_a, shared, suffix, tail, f.count)
                 if let Some(first) = f.first {
-                    put_places(mut packed_p, first, f.more)
+                    put_frequency_places(mut packed_p, first, f)
                 }
             },
             Posting(_, occurs, places) => {
@@ -1757,8 +1811,6 @@ fn pack_tail_from_parts(parts: Terms) -> Bytes {
             },
             Corpus(_) | Passages(_) => return [TAIL_FALLBACK_TAG],
         }
-        list.truncate(mut prev, shared)
-        list.append(mut prev, tail)
     }
     let has_pos: u8 = if list.len(packed_p) > 0 {
         1u8
@@ -2388,6 +2440,28 @@ fn analysis_of(take parts: Result[Terms, Capacity]) -> Result[Analysis, store.Er
     )
 }
 
+// Whether `spans` has the first passage and it can hold the term `f` counts.
+fn holds_single(spans: List[(u64, u64)], f: Frequency) -> bool {
+    let Some(index) = passage_index(spans, 0) else {
+        return false
+    }
+    let Some(first) = f.first else {
+        return f.count != 0
+    }
+    let mut last = first
+    let mut count = 1u64
+    if let Some(more) = view f.more {
+        for p in more {
+            if p <= last {
+                return false
+            }
+            last = p
+        }
+        count += list.len(more)
+    }
+    f.count == count && last < spans[index].1
+}
+
 fn select_analysis(
     take parts: Result[Terms, Capacity],
     matches: scoped fn(String) -> bool,
@@ -2424,14 +2498,23 @@ fn select_analysis(
     for take (take part, _) in take terms {
         let posting = match take part {
             Single(take word, take f) => {
-                let mut places: List[List[u64]] = list.new()
-                if let Some(first) = f.first {
-                    let mut at: List[u64] = list.with_capacity(f.count)
-                    list.push(mut at, first)
-                    list.append(mut at, f.more)
-                    list.push(mut places, take at)
+                let placed = option.is_some(f.first)
+                if option.unwrap_or(positional, placed) != placed || !holds_single(spans, f) {
+                    return Error(MigrationFault)
                 }
-                Posting(take word, [(0u64, f.count)], take places)
+                positional = Some(placed)
+                if matches(word) {
+                    list.push(mut held, (take word, [(0u64, f.count)]))
+                    if let Some(first) = f.first {
+                        let mut at: List[u64] = list.with_capacity(f.count)
+                        list.push(mut at, first)
+                        if let Some(more) = view f.more {
+                            list.append(mut at, more)
+                        }
+                        list.push(mut positions, [take at])
+                    }
+                }
+                continue
             },
             Posting(
                 take word,
@@ -2835,7 +2918,7 @@ fn fold_single(
         put_varint(mut positions, n)
     }
     let mut placed: Option[bool] = None
-    for (_, idx) in order {
+    for idx in order {
         let Single(take word, take f) = replace(mut parts[idx].0, Corpus(list.new())) else {
             return Error(MigrationFault)
         }
@@ -2865,10 +2948,9 @@ fn fold_single(
         }
         placed = Some(has_positions)
         if let Some(first) = f.first {
-            let last = if list.len(f.more) == 0 {
-                first
-            } else {
-                f.more[list.len(f.more) - 1]
+            let mut last = first
+            if let Some(more) = view f.more {
+                last = more[list.len(more) - 1]
             }
             if last >= length {
                 return Error(MigrationFault)
@@ -2879,7 +2961,7 @@ fn fold_single(
                 put_varint(mut positions, 1)
                 put_varint(mut positions, 0)
                 put_varint(mut positions, f.count - 1)
-                put_places(mut positions, first, f.more)
+                put_frequency_places(mut positions, first, f)
             }
         } else if positional {
             return Error(MigrationFault)

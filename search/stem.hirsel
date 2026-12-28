@@ -94,28 +94,34 @@ fn replace_tail(mut w: String, start: u64, with: String) {
 
 fn step_1a(mut w: String, first: u64) {
     let n = string.byte_len(w)
-    if string.ends_with(w, "'s'") {
-        string.truncate(mut w, n - 3)
-    } else if string.ends_with(w, "'s") {
-        string.truncate(mut w, n - 2)
-    } else if string.ends_with(w, "'") {
-        string.truncate(mut w, n - 1)
+    match string.as_bytes(w)[n - 1] {
+        b'\'' if string.ends_with(w, "'s'") => string.truncate(mut w, n - 3),
+        b'\'' => string.truncate(mut w, n - 1),
+        b's' if string.ends_with(w, "'s") => string.truncate(mut w, n - 2),
+        _ => {},
     }
     let m = string.byte_len(w)
-    if string.ends_with(w, "sses") {
-        string.truncate(mut w, m - 2)
-    } else if string.ends_with(w, "ied") || string.ends_with(w, "ies") {
+    if m < 3 {
+        return
+    }
+    let b = string.as_bytes(w)
+    let last = b[m - 1]
+    if last != b's' && last != b'd' {
+        return
+    }
+    let before = b[m - 2]
+    if before == b'e' && b[m - 3] == b'i' {
         let cut = if has_two(w, m - 3) {
             2u64
         } else {
             1u64
         }
         string.truncate(mut w, m - cut)
-    } else if m >= 3
-        && first < m - 2
-        && string.ends_with(w, "s")
-        && !string.ends_with(w, "us")
-        && !string.ends_with(w, "ss") {
+    } else if last == b'd' {
+        return
+    } else if string.ends_with(w, "sses") {
+        string.truncate(mut w, m - 2)
+    } else if first < m - 2 && before != b'u' && before != b's' {
         string.truncate(mut w, m - 1)
     }
 }

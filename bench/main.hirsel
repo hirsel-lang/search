@@ -118,26 +118,24 @@ fn ordinal(id: u64) -> u64 {
     id
 }
 
-fn schema(mut d: store.Declare) -> Handles {
-    let mut decl: store.TableDecl[u64, Page] = result.unwrap(store.declare_table(mut d, "pages"))
-    let text = result
-        .unwrap(search.declare(
+fn schema(mut d: store.Declare) -> Result[Handles, store.Error] {
+    let mut decl: store.TableDecl[u64, Page] = store.declare_table(mut d, "pages")?
+    let text = search.declare(
         mut d,
         mut decl,
         "text",
         search.tokenizer(list.new()),
         code.describe(terms),
-    ))
-    let flat = result
-        .unwrap(vector.declare(
+    )?
+    let flat = vector.declare(
         mut d,
         mut decl,
         "flat",
         Dot,
         code.describe(code_in),
         code.describe(ordinal),
-    ))
-    let pages = result.unwrap(store.finish(mut d, take decl))
+    )?
+    let pages = store.finish(mut d, take decl)?
     let shape = vector.Shape(dims: DIMS, clusters: int.truncate(CENTERS), steps: 1099511627776)
     let ivf = result
         .unwrap(vector.declare_ivf(
@@ -149,15 +147,13 @@ fn schema(mut d: store.Declare) -> Handles {
         code.describe(ordinal),
         shape,
     ))
-    Handles(pages: take pages, text: take text, flat: take flat, ivf: take ivf)
+    Ok(Handles(pages: take pages, text: take text, flat: take flat, ivf: take ivf))
 }
 
 fn open(tasks: Tasks, dir: Dir, clock: Clock, random: Random) -> (store.Db, Handles) waits {
     let opening = store.writer_opening(Directory, 1073741824, store.default_settings())
     let mut db = result.unwrap(store.open(tasks, dir, clock, random, opening))
-    let mut d = result.unwrap(store.declare(db, Migrate))
-    let h = schema(mut d)
-    let _ = result.unwrap(store.seal(mut db, take d))
+    let h = result.unwrap(store.bind_declaration(mut db, Migrate, schema))
     (take db, take h)
 }
 
@@ -221,22 +217,24 @@ fn note_terms(_id: u64, note: Note) -> Result[search.Terms, Capacity] {
     Ok(search.analyze(search.positional(search.tokenizer(list.new())), note.body))
 }
 
-fn open_notes(tasks: Tasks, dir: Dir, clock: Clock, random: Random) -> (store.Db, Notes) waits {
-    let opening = store.writer_opening(Directory, 1073741824, store.default_settings())
-    let mut db = result.unwrap(store.open(tasks, dir, clock, random, opening))
-    let mut d = result.unwrap(store.declare(db, Migrate))
-    let mut decl: store.TableDecl[u64, Note] = result.unwrap(store.declare_table(mut d, "notes"))
-    let text = result
-        .unwrap(search.declare(
+fn note_schema(mut d: store.Declare) -> Result[Notes, store.Error] {
+    let mut decl: store.TableDecl[u64, Note] = store.declare_table(mut d, "notes")?
+    let text = search.declare(
         mut d,
         mut decl,
         "text",
         search.positional(search.tokenizer(list.new())),
         code.describe(note_terms),
-    ))
-    let rows = result.unwrap(store.finish(mut d, take decl))
-    let _ = result.unwrap(store.seal(mut db, take d))
-    (take db, Notes(rows: take rows, text: take text))
+    )?
+    let rows = store.finish(mut d, take decl)?
+    Ok(Notes(rows: take rows, text: take text))
+}
+
+fn open_notes(tasks: Tasks, dir: Dir, clock: Clock, random: Random) -> (store.Db, Notes) waits {
+    let opening = store.writer_opening(Directory, 1073741824, store.default_settings())
+    let mut db = result.unwrap(store.open(tasks, dir, clock, random, opening))
+    let h = result.unwrap(store.bind_declaration(mut db, Migrate, note_schema))
+    (take db, take h)
 }
 
 fn load_notes(mut db: store.Db, h: Notes, rows: u64, words: u64) waits {

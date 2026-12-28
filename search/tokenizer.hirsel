@@ -74,11 +74,14 @@ pub fn filtered(take t: Tokenizer, filter: TokenFilter) -> Tokenizer {
 
 pub fn tokenize(t: Tokenizer, text: String) -> List[String] {
     let mut kept: List[String] = list.new()
-    for take word in words(text) {
-        if let Some(take term) = term_of(t, take word) {
-            list.push(mut kept, take term)
-        }
-    }
+    visit_folded(
+        text,
+        scoped fn(mut word: String, _start: u64, _end: u64) {
+            if keep_term(t, mut word) {
+                list.push(mut kept, string.from(word))
+            }
+        },
+    )
     take kept
 }
 
@@ -117,27 +120,28 @@ fn prefix_terms(t: Tokenizer, text: String) -> (List[String], Option[String]) {
 // A case-folded word's term under `t`, or None when `t` drops it: a stop
 // word, or a word whose filtered form is empty or over the length bound.
 fn term_of(t: Tokenizer, take word: String) -> Option[String] {
-    if result.is_ok(std.list.binary_search(t.stop, word)) {
-        return None
-    }
-    let term = filter_word(t.filters, take word)
-    if string.byte_len(term) == 0 || string.byte_len(term) > t.max_term_bytes {
-        None
-    } else {
+    let mut term = take word
+    if keep_term(t, mut term) {
         Some(take term)
+    } else {
+        None
     }
 }
 
-fn filter_word(filters: List[TokenFilter], take word: String) -> String {
-    let mut term = take word
-    for filter in filters {
-        let next = match filter {
-            AsciiFold => ascii_fold(term),
-            Porter2 => porter2(replace(mut term, string.new())),
-        }
-        term = take next
+// Turns a case-folded word into its term under `t`, or gives false when `t`
+// drops it.
+fn keep_term(t: Tokenizer, mut word: String) -> bool {
+    if list.len(t.stop) != 0 && result.is_ok(std.list.binary_search(t.stop, word)) {
+        return false
     }
-    take term
+    for filter in t.filters {
+        let next = match filter {
+            AsciiFold => ascii_fold(word),
+            Porter2 => porter2(replace(mut word, string.new())),
+        }
+        word = take next
+    }
+    string.byte_len(word) != 0 && string.byte_len(word) <= t.max_term_bytes
 }
 
 // `word` with each scalar ASCII_FOLDS holds replaced by its ASCII letters,
@@ -200,22 +204,22 @@ type WordClass: key =
     | Ignore
     | Single
 
-fn letter(c: WordClass) -> bool {
+fn letter(c: WordClass) -> bool noalloc {
     c == Letter || c == Hebrew
 }
 
-fn regular(c: WordClass) -> bool {
+fn regular(c: WordClass) -> bool noalloc {
     letter(c) || c == Number || c == Katakana
 }
 
-fn adjacent(left: WordClass, right: WordClass) -> bool {
+fn adjacent(left: WordClass, right: WordClass) -> bool noalloc {
     (left == Connector && (right == Connector || regular(right)))
         || (regular(left) && right == Connector)
         || ((letter(left) || left == Number) && (letter(right) || right == Number))
         || (left == Katakana && right == Katakana)
 }
 
-fn bridge(left: WordClass, mid: WordClass, right: WordClass) -> bool {
+fn bridge(left: WordClass, mid: WordClass, right: WordClass) -> bool noalloc {
     (letter(left) && letter(right) && (mid == MidLetter || mid == MidBoth || mid == Quote))
         || (
             left == Number
@@ -225,7 +229,7 @@ fn bridge(left: WordClass, mid: WordClass, right: WordClass) -> bool {
         || (left == Hebrew && mid == HebrewQuote && right == Hebrew)
 }
 
-fn next_base(text: String, at: u64) -> WordClass {
+fn next_base(text: String, at: u64) -> WordClass noalloc {
     let mut cursor = at
     while let Some((scalar, next)) = string.next_scalar(text, cursor) {
         let kind = word_class(scalar)
@@ -250,10 +254,21 @@ fn words(text: String) -> List[String] {
 
 /// Visit folded words with their original, half-open UTF-8 byte ranges.
 pub fn visit_words(text: String, visit: scoped fn(take String, u64, u64)) {
+    visit_folded(
+        text,
+        scoped fn(mut word: String, start: u64, end: u64) {
+            visit(string.from(word), start, end)
+        },
+    )
+}
+
+// `visit_words` lending each word, whose buffer holds the next one after.
+fn visit_folded(text: String, visit: scoped fn(mut String, u64, u64)) {
     let mut at = 0u64
     let mut word = string.new()
     while let Some((start, end)) = next_word(text, mut at, mut word) {
-        visit(replace(mut word, string.new()), start, end)
+        visit(mut word, start, end)
+        std.string.clear(mut word)
     }
 }
 
@@ -261,21 +276,23 @@ pub fn visit_words(text: String, visit: scoped fn(take String, u64, u64)) {
 // and gives its start and end. `at` is zero or where the last call left it,
 // which is no further than the next word's start.
 fn next_word(text: String, mut at: u64, mut word: String) -> Option[(u64, u64)] {
-    let mut start = at
     let mut prior: WordClass = Other
     let mut joined = false
     let mut has_word = false
     let b = string.as_bytes(text)
-    // A run of ASCII letters and digits after a space needs no scalar walk.
-    if at + 1 < list.len(b) && b[at] == 32u8 && ascii_alnum(b[at + 1]) {
-        start = at + 1
-        let (end, last) = ascii_run(text, start)
-        word = string.from(string.slice(text, start, end))
+    // Between words an ASCII mark other than `_` links to nothing.
+    while at < list.len(b) && b[at] < 128u8 && b[at] != 95u8 && !ascii_alnum(b[at]) {
+        at += 1
+    }
+    let mut start = at
+    if at < list.len(b) && ascii_alnum(b[at]) {
+        let (end, capitals, whole) = ascii_word(b, at)
+        push_ascii_folded(mut word, string.slice(text, at, end), capitals)
         at = end
-        if at == list.len(b) || b[at] == 32u8 {
-            return Some((start, at))
+        if whole {
+            return Some((start, end))
         }
-        prior = last
+        prior = ascii_class(b[end - 1])
         has_word = true
     }
     while let Some((scalar, next)) = string.next_scalar(text, at) {
@@ -325,13 +342,13 @@ fn next_word(text: String, mut at: u64, mut word: String) -> Option[(u64, u64)] 
             has_word = has_word || kind != Connector
             prior = kind
             if kind == Letter || kind == Number {
-                // The lowercase ASCII letters and digits that follow link into
-                // this word one by one, each folding to itself and leaving
-                // prior its own class, so the run is taken whole.
-                let (end, last) = ascii_run(text, at)
+                // The ASCII letters and digits that follow link into this word
+                // one by one, each leaving prior its own class, so the run is
+                // taken whole.
+                let (end, capitals) = ascii_run(b, at)
                 if end > at {
-                    string.push(mut word, string.slice(text, at, end))
-                    prior = last
+                    push_ascii_folded(mut word, string.slice(text, at, end), capitals)
+                    prior = ascii_class(b[end - 1])
                     at = end
                 }
                 // A space ends the word: it neither links nor bridges.
@@ -350,32 +367,99 @@ fn next_word(text: String, mut at: u64, mut word: String) -> Option[(u64, u64)] 
     }
 }
 
-fn ascii_alnum(c: u8) -> bool {
-    (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+fn ascii_alnum(c: u8) -> bool noalloc {
+    let folded = c | 32u8
+    (folded >= 97u8 && folded <= 122u8) || (c >= 48u8 && c <= 57u8)
 }
 
-// The end of the run of lowercase ASCII letters and digits from `at`, and
-// the class of its last byte.
-fn ascii_run(text: String, at: u64) -> (u64, WordClass) noalloc {
-    let b = string.as_bytes(text)
+fn ascii_class(c: u8) -> WordClass noalloc {
+    if c == 95u8 {
+        Connector
+    } else if c < 58u8 {
+        Number
+    } else {
+        Letter
+    }
+}
+
+// The end of the run of ASCII letters and digits from `at`, and whether it
+// holds a capital.
+fn ascii_run(b: Bytes, at: u64) -> (u64, bool) noalloc {
+    let mut end = at
+    let mut capitals = 0u64
+    loop {
+        let chunk = chunk_at(b, end)
+        let stops = word_stops(chunk)
+        capitals = capitals | ((chunk & chunk_mask(stops)) >> 1 & ~chunk & 0x2020202020202020u64)
+        if stops != 0 {
+            return (end + (int.widen(int.trailing_zeros(stops)) >> 3), capitals != 0)
+        }
+        end += 8
+    }
+}
+
+// The end of what ASCII alone shows of the word whose first letter or digit
+// is at `at`, whether that holds a capital, and whether the word ends there
+// rather than at a scalar outside ASCII that may join it.
+fn ascii_word(b: Bytes, at: u64) -> (u64, bool, bool) noalloc {
     let n = list.len(b)
     let mut end = at
-    let mut last: WordClass = Other
-    while end < n {
-        let c = b[end]
-        if c >= 97u8 && c <= 122u8 {
-            last = Letter
-        } else if c >= 48u8 && c <= 57u8 {
-            last = Number
-        } else {
-            break
+    let mut capitals = false
+    loop {
+        let (stop, some) = ascii_run(b, end)
+        end = stop
+        capitals = capitals || some
+        if end == n || b[end] == 32u8 {
+            return (end, capitals, true)
         }
-        end += 1
+        let c = b[end]
+        if c == 95u8 {
+            end += 1
+            continue
+        }
+        if c >= 128u8 {
+            return (end, capitals, false)
+        }
+        if (c != 39u8 && c != 44u8 && c != 46u8 && c != 58u8 && c != 59u8) || end + 1 == n {
+            return (end, capitals, true)
+        }
+        let after = b[end + 1]
+        if after >= 128u8 {
+            return (end, capitals, false)
+        }
+        // `:` joins two letters, `,` and `;` two digits, `.` and `'` either.
+        let last = b[end - 1]
+        let digits = last >= 48u8 && last <= 57u8 && after >= 48u8 && after <= 57u8
+        let letters = last >= 65u8 && last != 95u8 && after >= 65u8 && ascii_alnum(after)
+        if (digits && c != 58u8) || (letters && c != 44u8 && c != 59u8) {
+            end += 1
+        } else {
+            return (end, capitals, true)
+        }
     }
-    (end, last)
 }
 
-fn word_class(c: char) -> WordClass {
+fn push_ascii_folded(mut out: String, text: String, capitals: bool) {
+    if !capitals {
+        string.push(mut out, text)
+        return
+    }
+    let b = string.as_bytes(text)
+    string.reserve(mut out, list.len(b))
+    let mut kept = 0u64
+    for at in 0u64 .. list.len(b) {
+        if b[at] >= 65u8 && b[at] <= 90u8 {
+            if at > kept {
+                string.push(mut out, string.slice(text, kept, at))
+            }
+            string.push_char(mut out, option.unwrap(char.from_u32(int.widen(b[at] | 32u8))))
+            kept = at + 1
+        }
+    }
+    string.push(mut out, string.slice(text, kept, list.len(b)))
+}
+
+fn word_class(c: char) -> WordClass noalloc {
     let code = char.to_u32(c)
     if code < 128 {
         if char.is_ascii_alpha(c) {

@@ -4292,3 +4292,87 @@ fn win8_differential_oracle_law(clock: Clock, random: Random) -> Result[(), ()] 
     result.unwrap(store.close(take adb))
     Ok(())
 }
+
+fn letter_at(t: List[char], i: u64) -> bool {
+    i < list.len(t) && (t[i] == 'a' || t[i] == 'B' || t[i] == 'é')
+}
+
+fn digit_at(t: List[char], i: u64) -> bool {
+    i < list.len(t) && t[i] == '7'
+}
+
+fn wordlike_at(t: List[char], i: u64) -> bool {
+    letter_at(t, i) || digit_at(t, i) || t[i] == '_'
+}
+
+// Whether UAX #29 WB5 to WB13b forbid a break before `t[i]`.
+fn unbroken(t: List[char], i: u64) -> bool {
+    let spans_mark = fn(t: List[char], at: u64) -> bool {
+        if at == 0 {
+            return false
+        }
+        let mark = t[at]
+        (
+            letter_at(t, at - 1)
+                && letter_at(t, at + 1)
+                && (mark == ':' || mark == '.' || mark == '\'')
+        )
+            || (
+                digit_at(t, at - 1)
+                    && digit_at(t, at + 1)
+                    && (mark == ',' || mark == '.' || mark == '\'')
+            )
+    }
+    (wordlike_at(t, i - 1) && wordlike_at(t, i)) || spans_mark(t, i) || spans_mark(t, i - 1)
+}
+
+// Every text of up to five of these scalars, after runs that place it across
+// the tokenizer's eight-byte steps.
+@test
+fn words_break_as_uax29_says() -> Result[(), ()] {
+    let scalars = ['a', 'B', '7', '\'', '.', ',', ':', '_', ' ', 'é']
+    let runs: Inline[(u64, u64), 5] = [(0, 100000), (6, 1000), (7, 1000), (8, 1000), (15, 1000)]
+    for (pad, texts) in runs {
+        for code in 0u64 .. texts {
+            let mut t: List[char] = list.new()
+            list.fill(mut t, pad, 'a')
+            let mut rest = code + texts
+            while rest > 1 {
+                list.push(mut t, scalars[rest % 10])
+                rest = rest / 10
+            }
+            let mut text = string.new()
+            let mut expected = string.new()
+            let mut word = string.new()
+            let mut start = 0u64
+            let mut counted = false
+            for i in 0u64 .. list.len(t) {
+                if i > 0 && !unbroken(t, i) {
+                    if counted {
+                        string.push(mut expected, "\(word) \(start) \(string.byte_len(text));")
+                    }
+                    word = string.new()
+                    counted = false
+                    start = string.byte_len(text)
+                }
+                counted = counted || letter_at(t, i) || digit_at(t, i)
+                string.push_char(mut text, t[i])
+                string.push_char(mut word, char.to_ascii_lower(t[i]))
+            }
+            if counted {
+                string.push(mut expected, "\(word) \(start) \(string.byte_len(text));")
+            }
+            let mut found = string.new()
+            search.visit_words(
+                text,
+                scoped fn(take word: String, start: u64, end: u64) {
+                    string.push(mut found, "\(word) \(start) \(end);")
+                },
+            )
+            if found != expected {
+                fail("`\(text)` gave \(found) for \(expected)")
+            }
+        }
+    }
+    Ok(())
+}

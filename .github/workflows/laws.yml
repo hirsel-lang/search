@@ -54,6 +54,7 @@ jobs:
         hirsel.ai/search@1/tests/term_bound_drops_long_terms
         hirsel.ai/search@1/tests/visible_corpus
         hirsel.ai/search@1/tests/win8_differential_oracle_law
+        hirsel.ai/search@1/tests/words_break_as_uax29_says
         hirsel.ai/hybrid@1/tests/dual_leg_query_fuses_oversampled_legs
         hirsel.ai/hybrid@1/tests/hand_fusions
         hirsel.ai/hybrid@1/tests/visible_pages
