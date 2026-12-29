@@ -15,6 +15,56 @@ fn reference_order(a: (Nat, Nat), b: (Nat, Nat)) -> Order {
     compare(mul(a.0, b.1), mul(b.0, a.1))
 }
 
+@test
+fn mixed_encoded_key_ties() -> Result[(), ()] {
+    let words: List[
+        search.Hit[String],
+    ] = [
+        search.Hit(key: "aaaaaa", passage: 3, score: 4.0),
+        search.Hit(key: "a", passage: 1, score: 3.0),
+        search.Hit(key: "aaaaaaa", passage: 2, score: 2.0),
+        search.Hit(key: "bbbbb", passage: 9, score: 1.0),
+    ]
+    let near: List[
+        vector.Neighbor[String],
+    ] = [
+        vector.Neighbor(key: "a", score: 4.0),
+        vector.Neighbor(key: "aaaaaa", score: 3.0),
+        vector.Neighbor(key: "cccccc", score: 2.0),
+        vector.Neighbor(key: "aa", score: 1.0),
+    ]
+    let expected: List[
+        (String, u64, u64, u64, f64),
+    ] = [
+        ("a", 1, 2, 1, 1.5),
+        ("aaaaaa", 3, 1, 2, 1.5),
+        ("aaaaaaa", 2, 3, 0, 1.0 / 3.0),
+        ("cccccc", 0, 0, 3, 1.0 / 3.0),
+        ("aa", 0, 0, 4, 0.25),
+        ("bbbbb", 9, 4, 0, 0.25),
+    ]
+    for k in 1u64 .. 7 {
+        let hits = combine(
+            std.codec.key_string(),
+            clone(words),
+            clone(near),
+            k,
+            Rrf(0, 1, 1),
+            scoped fn(take hit: vector.Neighbor[String]) -> vector.Neighbor[String] {
+                take hit
+            },
+        )
+        assert(list.len(hits) == k)
+        for i in 0u64 .. k {
+            let (key, passage, l, v, score) = expected[i]
+            assert(hits[i].key == key && hits[i].passage == passage)
+            assert(hits[i].lexical == l && hits[i].vector == v)
+            assert(float.to_bits64(hits[i].score) == float.to_bits64(score))
+        }
+    }
+    Ok(())
+}
+
 /// oracle: compare arbitrary-precision sums, including absent legs, ties,
 /// denominators crossing 64 bits and products crossing 256 bits.
 @test

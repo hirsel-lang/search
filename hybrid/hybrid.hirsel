@@ -348,9 +348,18 @@ pub fn depth(k: u64) -> u64 {
     }
 }
 
+type Encoded = Word(Inline[u8, 8]) | Variable(Bytes)
+
+fn key_bytes(raw: Encoded) -> View[Bytes] in raw noalloc {
+    match raw {
+        Word(buf) => inline.as_list(buf),
+        Variable(buf) => view buf,
+    }
+}
+
 type Row[K] {
     key: K,
-    raw: Bytes,
+    raw: Encoded,
     passage: u64,
     lexical: u64,
     lexical_score: f64,
@@ -388,7 +397,7 @@ fn by_score[K](left: (f64, Row[K]), right: (f64, Row[K])) -> Order {
     } else if float.lt(left.0, right.0) {
         Greater
     } else {
-        list.compare_bytes(left.1.raw, right.1.raw)
+        list.compare_bytes(key_bytes(left.1.raw), key_bytes(right.1.raw))
     }
 }
 
@@ -528,7 +537,7 @@ fn by_fraction[K](left: Exact[K], right: Exact[K]) -> Order {
     match compare_ratio(left.0, right.0) {
         Greater => Less,
         Less => Greater,
-        Equal => list.compare_bytes(left.1.raw, right.1.raw),
+        Equal => list.compare_bytes(key_bytes(left.1.raw), key_bytes(right.1.raw)),
     }
 }
 
@@ -579,11 +588,17 @@ pub fn query[K, V](
         Ivf(v, probes) => vector.query_ivf(tx, v, q, wide, probes, clone(filter)),
     }
         ?=> |e| Vector(e)
-    let mut neighbors: List[vector.Neighbor[K]] = list.new()
-    for take vector.Hit(key: take row, score: score) in take nearest {
-        list.push(mut neighbors, vector.Neighbor(key: take row, score: float.from_int(score)))
-    }
-    Ok(combine(key, take lexical_hits, take neighbors, k, fusion))
+    Ok(combine(
+        key,
+        take lexical_hits,
+        take nearest,
+        k,
+        fusion,
+        scoped fn(take hit: vector.Hit[K]) -> vector.Neighbor[K] {
+            let vector.Hit(key: take row, score: score) = take hit
+            vector.Neighbor(key: take row, score: float.from_int(score))
+        },
+    ))
 }
 
 fn valid_weights(fusion: Fusion) -> bool {
@@ -596,12 +611,13 @@ fn valid_weights(fusion: Fusion) -> bool {
     true
 }
 
-fn combine[K](
+fn combine[K, H](
     key: std.codec.Key[K],
     take lexical_hits: List[search.Hit[K]],
-    take nearest: List[vector.Neighbor[K]],
+    take nearest: List[H],
     k: u64,
     fusion: Fusion,
+    neighbor: scoped fn(take H) -> vector.Neighbor[K],
 ) -> List[Fused[K]] {
     // A row on just one positive-weight RRF leg ranks behind every
     // earlier row of that leg. Check for overlap before making this cut.
@@ -609,17 +625,32 @@ fn combine[K](
         Rrf(_, _, weight) if weight != 0 => k,
         Rrf(..) | Calibrated(..) => list.len(nearest),
     }
-    let mut hits: List[Fused[K]] = list.new()
+    let count = list.len(lexical_hits)
+    let capacity = count + order.min(vector_limit, list.len(nearest))
+    let mut hits: List[Fused[K]] = list.with_capacity(order.min(k, capacity))
     let mut slots: Map[Bytes, u64] = map.new()
-    let mut rows: List[Row[K]] = list.new()
-    list.reserve(mut rows, list.len(lexical_hits) + order.min(vector_limit, list.len(nearest)))
+    let mut words: Map[u64, u64] = map.new()
+    let mut rows: List[Row[K]] = list.with_capacity(capacity)
     let mut encoded: Bytes = list.new()
     let mut rank = 0u64
     for take search.Hit(key: take row, passage: passage, score: score) in take lexical_hits {
         rank += 1
-        let mut raw: Bytes = list.new()
-        std.codec.encode_key(key, mut raw, row)
-        map.insert(mut slots, clone(raw), list.len(rows))
+        list.clear(mut encoded)
+        std.codec.encode_key(key, mut encoded, row)
+        let word: Option[Inline[u8, 8]] = inline.from_bytes(encoded)
+        let raw: Encoded = if let Some(buf) = word {
+            if rank == 1 {
+                map.reserve(mut words, count)
+            }
+            map.insert(mut words, inline.word_be(buf, 0), list.len(rows))
+            Word(buf)
+        } else {
+            if rank == 1 {
+                map.reserve(mut slots, count)
+            }
+            map.insert(mut slots, replace(mut encoded, list.new()), list.len(rows))
+            Variable(list.new())
+        }
         list.push(
             mut rows,
             Row(
@@ -634,11 +665,17 @@ fn combine[K](
         )
     }
     rank = 0
-    for take vector.Neighbor(key: take row, score: score) in take nearest {
+    for take hit in take nearest {
+        let vector.Neighbor(key: take row, score: score) = neighbor(take hit)
         rank += 1
         list.clear(mut encoded)
         std.codec.encode_key(key, mut encoded, row)
-        let known: Option[u64] = option.copied(map.get(slots, encoded))
+        let word: Option[Inline[u8, 8]] = inline.from_bytes(encoded)
+        let known: Option[u64] = if let Some(buf) = word {
+            option.copied(map.get(words, inline.word_be(buf, 0)))
+        } else {
+            option.copied(map.get(slots, encoded))
+        }
         match known {
             Some(slot) => {
                 rows[slot].vector = rank
@@ -652,7 +689,11 @@ fn combine[K](
                     mut rows,
                     Row(
                         key: take row,
-                        raw: clone(encoded),
+                        raw: if let Some(buf) = word {
+                            Word(buf)
+                        } else {
+                            Variable(replace(mut encoded, list.new()))
+                        },
                         passage: 0,
                         lexical: 0,
                         lexical_score: 0.0,
@@ -662,6 +703,9 @@ fn combine[K](
                 )
             },
         }
+    }
+    for take (take raw, slot) in slots {
+        rows[slot].raw = Variable(take raw)
     }
     match fusion {
         Rrf(c, lexical, nearer) => {
@@ -799,7 +843,16 @@ pub fn query_visible[K, V](
         },
     )
         ?=> |e| Store(e)
-    let ranked = combine(key, take lexical, take nearest, k, fusion)
+    let ranked = combine(
+        key,
+        take lexical,
+        take nearest,
+        k,
+        fusion,
+        scoped fn(take hit: vector.Neighbor[K]) -> vector.Neighbor[K] {
+            take hit
+        },
+    )
     let mut group_key: Bytes = list.new()
     let mut out: List[VisibleHit[K]] = list.new()
     for take Fused(

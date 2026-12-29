@@ -519,7 +519,12 @@ fn dual_leg_query_fuses_oversampled_legs(clock: Clock, random: Random) -> Result
                 for i in 0u64 .. list.len(want) {
                     let (key, l, v, score) = want[i]
                     assert(got[i].key == key && got[i].lexical == l && got[i].vector == v)
-                    assert(float.le(float.abs(got[i].score - score), 0.000000001f64))
+                    assert(got[i].passage == 0)
+                    if let Rrf(..) = fusion {
+                        assert(float.to_bits64(got[i].score) == float.to_bits64(score))
+                    } else {
+                        assert(float.le(float.abs(got[i].score - score), 0.000000001f64))
+                    }
                 }
                 checked += 1
             }
