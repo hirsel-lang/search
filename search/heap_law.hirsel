@@ -38,7 +38,7 @@ fn check_heap(k: u64, rows: bool) {
             mut best,
             k,
             RankedHit(
-                raw: take raw,
+                raw: raw_key(take raw),
                 hit: Hit(key: key, passage: passage, score: float.from_int(score)),
                 member: take member,
                 id: 0,

@@ -138,45 +138,160 @@ fn stands_at(c: Cursor, doc: u32, passage: u64) -> bool {
     c.pos < c.stop && compare_posting(c, c.pos, doc, passage) == Equal
 }
 
-// The current posting's contribution.
-fn posting_contribution(scoring: Scoring, weight: f64, c: Cursor) -> f64 {
-    contribution(
-        scoring.params,
-        length_norm(scoring, c.run.lengths[c.pos]),
-        weight,
-        c.run.tfs[c.pos],
+// Per-generation DocChunk cache: a one-slot hot cache in front of a lazy
+// sequential prefetch buffer and (when filtered multi-term cursors may revisit
+// chunks) a map fallback. Unfiltered scans visit docIDs monotonically and reuse
+// one `last_words` buffer across all 8-byte chunks with zero map allocations.
+type DocCache {
+    has_last: bool,
+    last_id: u32,
+    last_words: List[u64],
+    last_general: Option[DocKeys],
+    cache_old: bool,
+    streak: u32,
+    limit_chunk: u32,
+    prefetch_base: u32,
+    prefetch: List[Bytes],
+    chunks: Map[u32, ChunkKeys]
+}
+
+fn empty_doc_cache(cache_old: bool) -> DocCache {
+    DocCache(
+        has_last: false,
+        last_id: 0u32,
+        last_words: list.new(),
+        last_general: None,
+        cache_old: cache_old,
+        streak: 0u32,
+        limit_chunk: 0u32,
+        prefetch_base: 0u32,
+        prefetch: list.new(),
+        chunks: map.new(),
     )
 }
 
-// Resolves generation `g`'s dense u32 `doc_id` to its primary key bytes,
+fn load_chunk_into_last(
+    mut doc_cache: DocCache,
+    chunk_idx: u32,
+    packed: Bytes,
+    offset: u64,
+) -> Result[RawKey, store.Error] {
+    if doc_cache.cache_old && doc_cache.has_last {
+        let prev: ChunkKeys = match replace(mut doc_cache.last_general, None) {
+            Some(take dk) => General(take dk),
+            None => Words(replace(mut doc_cache.last_words, list.new())),
+        }
+        map.insert(mut doc_cache.chunks, doc_cache.last_id, take prev)
+    } else {
+        doc_cache.last_general = None
+    }
+    match unpack_chunk_into(packed, mut doc_cache.last_words)? {
+        None => {
+            doc_cache.has_last = true
+            doc_cache.last_id = chunk_idx
+            if offset >= list.len(doc_cache.last_words) {
+                return Error(MigrationFault)
+            }
+            Ok(Word(doc_cache.last_words[offset]))
+        },
+        Some(take dk) => {
+            if offset >= doc_count(dk) {
+                return Error(MigrationFault)
+            }
+            let raw = doc_raw(dk, offset)
+            doc_cache.last_general = Some(take dk)
+            doc_cache.has_last = true
+            doc_cache.last_id = chunk_idx
+            Ok(take raw)
+        },
+    }
+}
+
+// Resolves generation `g`'s dense u32 `doc_id` to its primary key,
 // caching each 32-doc chunk's keys in `doc_cache`.
 fn resolve_doc[K, V](
     tx: store.Tx,
     s: Text[K, V],
     g: u32,
     doc_id: u32,
-    mut doc_cache: Map[u32, DocKeys],
+    mut doc_cache: DocCache,
     mut trace: Trace,
-) -> Result[Bytes, store.Error] {
+) -> Result[RawKey, store.Error] {
     let chunk_idx = doc_id / DOC_CHUNK
     let offset: u64 = int.widen(doc_id % DOC_CHUNK)
-    if let Some(keys) = map.get(doc_cache, chunk_idx) {
-        if offset >= doc_count(keys) {
+    if doc_cache.has_last && doc_cache.last_id == chunk_idx {
+        if let Some(dk) = view doc_cache.last_general {
+            if offset >= doc_count(dk) {
+                return Error(MigrationFault)
+            }
+            return Ok(doc_raw(dk, offset))
+        }
+        if offset >= list.len(doc_cache.last_words) {
             return Error(MigrationFault)
         }
-        return Ok(clone(doc_key(keys, offset)))
+        return Ok(Word(doc_cache.last_words[offset]))
     }
+    if chunk_idx >= doc_cache.prefetch_base {
+        let rel: u64 = int.widen(chunk_idx - doc_cache.prefetch_base)
+        if rel < list.len(doc_cache.prefetch) && !list.is_empty(doc_cache.prefetch[rel]) {
+            let packed = replace(mut doc_cache.prefetch[rel], list.new())
+            return load_chunk_into_last(mut doc_cache, chunk_idx, packed, offset)
+        }
+    }
+    if doc_cache.cache_old {
+        if let Some(keys) = map.get(doc_cache.chunks, chunk_idx) {
+            if offset >= chunk_count(keys) {
+                return Error(MigrationFault)
+            }
+            return Ok(chunk_raw(keys, offset))
+        }
+    }
+    if doc_cache.has_last
+        && chunk_idx == doc_cache.last_id + 1
+        && chunk_idx < doc_cache.limit_chunk {
+        doc_cache.streak += 1
+        let span: u32 = if doc_cache.streak == 1 {
+            3u32
+        } else {
+            15u32
+        }
+        let hi = if doc_cache.limit_chunk - chunk_idx < span {
+            doc_cache.limit_chunk
+        } else {
+            chunk_idx + span
+        }
+        list.clear(mut doc_cache.prefetch)
+        doc_cache.prefetch_base = chunk_idx + 1
+        let mut cursor = store.range(
+            tx,
+            s.derived.docs,
+            Included((g, chunk_idx)),
+            Included((g, hi)),
+        )?
+        let mut first_packed: Option[Bytes] = None
+        let mut expected = chunk_idx + 1
+        while let Some(((_, got_id), DocChunk(take packed))) = store.next_in(tx, mut cursor)? {
+            trace.docs += 1
+            if got_id == chunk_idx {
+                first_packed = Some(take packed)
+            } else if got_id == expected {
+                list.push(mut doc_cache.prefetch, take packed)
+                expected += 1
+            } else {
+                break
+            }
+        }
+        let Some(take packed) = take first_packed else {
+            return Error(MigrationFault)
+        }
+        return load_chunk_into_last(mut doc_cache, chunk_idx, packed, offset)
+    }
+    doc_cache.streak = 0
     trace.docs += 1
     let Some(DocChunk(take packed)) = store.fetch(tx, s.derived.docs, (g, chunk_idx))? else {
         return Error(MigrationFault)
     }
-    let keys = unpack_doc_chunk(packed)?
-    if offset >= doc_count(keys) {
-        return Error(MigrationFault)
-    }
-    let raw = clone(doc_key(keys, offset))
-    map.insert(mut doc_cache, chunk_idx, take keys)
-    Ok(take raw)
+    load_chunk_into_last(mut doc_cache, chunk_idx, packed, offset)
 }
 
 // Reads the cursor's fence if it is not read, and sets `stop` to its first
@@ -192,11 +307,12 @@ fn ready_cursor[K, V](
     end_passage: u64,
     filter: Filter,
     ordinal: scoped fn(K) -> u64,
-    mut doc_cache: Map[u32, DocKeys],
+    mut doc_cache: DocCache,
+    mut key_buf: Bytes,
     mut trace: Trace,
 ) -> Result[(), store.Error] {
     if !c.loaded {
-        load(tx, s, g, term, mut c, low, filter, ordinal, mut doc_cache, mut trace)?
+        load(tx, s, g, term, mut c, low, filter, ordinal, mut doc_cache, mut key_buf, mut trace)?
     }
     c.stop = if ends_at(c, end_doc, end_passage) {
         run_len(c.run)
@@ -218,9 +334,10 @@ fn take_block(
     mut run: Run,
     block: PostingBlock,
     mut prior: Option[(u32, u64)],
+    filtered: bool,
     admit: scoped fn(u32) -> Result[bool, store.Error],
 ) -> Result[Edges, store.Error] {
-    let edges = decode_kept(block, mut run, admit)?
+    let edges = decode_kept(block, mut run, filtered, admit)?
     if let Some((last_doc, passage)) = prior {
         if !precedes_doc(last_doc, passage, edges.first_doc, edges.first_passage) {
             return Error(MigrationFault)
@@ -244,7 +361,8 @@ fn load[K, V](
     low: Option[(u32, u64)],
     filter: Filter,
     ordinal: scoped fn(K) -> u64,
-    mut doc_cache: Map[u32, DocKeys],
+    mut doc_cache: DocCache,
+    mut key_buf: Bytes,
     mut trace: Trace,
 ) -> Result[(), store.Error] {
     let mut run = empty_run()
@@ -263,12 +381,16 @@ fn load[K, V](
             ),
         None => false,
     }
+    let filtered = match filter {
+        Every => false,
+        Only(_) | Sparse(_) => true,
+    }
     let admit = scoped fn(doc_id: u32) -> Result[bool, store.Error] {
         match filter {
             Every => Ok(true),
             Only(_) | Sparse(_) => {
                 let raw = resolve_doc(tx, s, g, doc_id, mut doc_cache, mut trace)?
-                let decoded = std.codec.decode_key(s.derived.primary, raw) ?=> Decode
+                let decoded = decode_raw_key(s.derived.primary, raw, mut key_buf)?
                 Ok(admits(filter, ordinal, decoded))
             },
         }
@@ -277,7 +399,7 @@ fn load[K, V](
     let mut first: Option[(u32, u64)] = None
     if c.at + 1 == list.len(c.fences) {
         let open = PostingBlock(pfor: replace(mut c.open, list.new()))
-        let edges = take_block(mut run, open, mut prior, admit)?
+        let edges = take_block(mut run, open, mut prior, filtered, admit)?
         first = Some((edges.first_doc, edges.first_passage))
     } else if blocks == 1 {
         trace.blocks += 1
@@ -286,7 +408,7 @@ fn load[K, V](
         ) = store.fetch(tx, s.derived.blocks, (g, string.from(term), last_doc, passage))? else {
             return Error(MigrationFault)
         }
-        let edges = take_block(mut run, block, mut prior, admit)?
+        let edges = take_block(mut run, block, mut prior, filtered, admit)?
         first = Some((edges.first_doc, edges.first_passage))
         if !ends_at_doc(prior, last_doc, passage) {
             return Error(MigrationFault)
@@ -316,7 +438,7 @@ fn load[K, V](
         )?
         let mut read = 0u64
         while let Some((take key, take block)) = store.next_in(tx, mut rows)? {
-            let edges = take_block(mut run, block, mut prior, admit)?
+            let edges = take_block(mut run, block, mut prior, filtered, admit)?
             if !ends_at_doc(prior, key.2, key.3) {
                 return Error(MigrationFault)
             }
@@ -360,7 +482,7 @@ fn earlier_fence(left: Cursor, right: Cursor) -> bool {
 }
 
 // Whether a bound keeps every passage it covers out of the heap. Resolves
-// `bound_pos` to its primary key bytes lazily only on an exact f64 tie with
+// `bound_pos` to its primary key lazily only on an exact f64 tie with
 // the heap's worst score.
 fn cannot_enter_at[K, V](
     sum: f64,
@@ -369,8 +491,8 @@ fn cannot_enter_at[K, V](
     s: Text[K, V],
     g: u32,
     bound_pos: Option[(u32, u64)],
-    mut resolved_pos: Option[(Bytes, u64)],
-    mut doc_cache: Map[u32, DocKeys],
+    mut resolved_pos: Option[(RawKey, u64)],
+    mut doc_cache: DocCache,
     mut trace: Trace,
 ) -> Result[bool, store.Error] {
     let floor = best.hits[0].hit.score
@@ -444,8 +566,8 @@ fn masked[K, V](
 }
 
 // Whether (`raw`, `passage`) is at or past the worst retained hit.
-fn at_or_past[K](best: HitHeap[K], raw: Bytes, passage: u64) -> bool {
-    !precedes(raw, passage, best.hits[0].raw, best.hits[0].hit.passage)
+fn at_or_past[K](best: HitHeap[K], raw: RawKey, passage: u64) -> bool {
+    !precedes_raw(raw, passage, best.hits[0].raw, best.hits[0].hit.passage)
 }
 
 // Block-max top-k over generation `at` (Ding and Suel 2011; Lucene's
@@ -493,8 +615,22 @@ fn block_max_generation[K, V](
     list.fill(mut lead, terms, false)
     let mut ready: List[bool] = list.new()
     list.fill(mut ready, all, false)
-    let mut doc_cache: Map[u32, DocKeys] = map.new()
+    let mut lead_contribs: List[f64] = list.new()
+    list.fill(mut lead_contribs, terms, 0.0)
+    let mut doc_cache = empty_doc_cache(
+        match filter {
+            Every => false,
+            Only(_) | Sparse(_) => true,
+        },
+    )
+    let mut key_buf: Bytes = std.list.filled(8, 0u8)
+    let scale = scoring.params.k1 + 1.0
+    let k1_over_scale = scoring.params.k1 / scale
+    let mut has_norm = false
+    let mut last_len = 0u64
+    let mut last_k1_norm: f64 = 0.0
     let may_mask = at + 1 < list.len(generations) || !std.set.is_empty(tail)
+    let has_phrases = list.len(scoring.phrases) > 0
     // The last docID asked about masking, and its answer.
     let mut mask_doc = 0u32
     let mut mask_answer: Option[bool] = None
@@ -528,6 +664,7 @@ fn block_max_generation[K, V](
         }
         let end_doc = cursors[w].fences[cursors[w].at].last_doc
         let end_passage = cursors[w].fences[cursors[w].at].passage
+        doc_cache.limit_chunk = end_doc / DOC_CHUNK
         let full = list.len(best.hits) == k
         let mut limit: f64 = 0.0
         let mut lacks = false
@@ -553,7 +690,7 @@ fn block_max_generation[K, V](
                 }
             }
         }
-        let mut resolved_low: Option[(Bytes, u64)] = None
+        let mut resolved_low: Option[(RawKey, u64)] = None
         let skip_window = lacks
             || (
                 full
@@ -590,6 +727,7 @@ fn block_max_generation[K, V](
                 } else {
                     i == rarest
                 }
+                held[i] = false
             }
             ready[i] = false
         }
@@ -628,8 +766,14 @@ fn block_max_generation[K, V](
                 }
             }
         }
+        let mut lead_count = 0u64
+        let mut single_lead = terms
+        let mut has_non_lead = false
+        let mut has_excluded = false
         for i in 0u64 .. terms {
             if lead[i] {
+                lead_count += 1
+                single_lead = i
                 ready_cursor(
                     tx,
                     s,
@@ -642,125 +786,214 @@ fn block_max_generation[K, V](
                     filter,
                     ordinal,
                     mut doc_cache,
+                    mut key_buf,
                     mut trace,
                 )?
                 ready[i] = true
+            } else if inside[i] {
+                has_non_lead = true
+            }
+        }
+        for j in terms .. all {
+            if inside[j] {
+                has_excluded = true
             }
         }
         loop {
             let mut m = terms
-            for i in 0u64 .. terms {
-                if lead[i]
-                    && cursors[i].pos < cursors[i].stop
-                    && (m == terms || compare_current(cursors[i], cursors[m]) == Less) {
-                    m = i
+            let mut lead_score: f64 = 0.0
+            if lead_count == 1 {
+                if cursors[single_lead].pos >= cursors[single_lead].stop {
+                    break
                 }
-            }
-            if m == terms {
-                break
-            }
-            for i in 0u64 .. terms {
-                held[
-                    i
-                ] = lead[i]
-                    && cursors[i].pos < cursors[i].stop
-                    && (i == m || compare_current(cursors[i], cursors[m]) == Equal)
+                m = single_lead
+                let c = view cursors[m]
+                let length = c.run.lengths[c.pos]
+                if !has_norm || length != last_len {
+                    has_norm = true
+                    last_len = length
+                    last_k1_norm = k1_over_scale * length_norm(scoring, length)
+                }
+                let frequency: f64 = float.from_int(c.run.tfs[c.pos])
+                lead_score = scoring.terms[m].weight
+                    * (frequency / (frequency / scale + last_k1_norm))
+                if has_non_lead {
+                    held[m] = true
+                    lead_contribs[m] = lead_score
+                }
+            } else {
+                for i in 0u64 .. terms {
+                    if lead[i]
+                        && cursors[i].pos < cursors[i].stop
+                        && (m == terms || compare_current(cursors[i], cursors[m]) == Less) {
+                        m = i
+                    }
+                }
+                if m == terms {
+                    break
+                }
+                for i in 0u64 .. terms {
+                    let is_held = lead[i]
+                        && cursors[i].pos < cursors[i].stop
+                        && (i == m || compare_current(cursors[i], cursors[m]) == Equal)
+                    held[i] = is_held
+                    if is_held {
+                        let c = view cursors[i]
+                        let length = c.run.lengths[c.pos]
+                        if !has_norm || length != last_len {
+                            has_norm = true
+                            last_len = length
+                            last_k1_norm = k1_over_scale * length_norm(scoring, length)
+                        }
+                        let frequency: f64 = float.from_int(c.run.tfs[c.pos])
+                        let contrib = scoring.terms[i].weight
+                            * (frequency / (frequency / scale + last_k1_norm))
+                        if has_non_lead {
+                            lead_contribs[i] = contrib
+                        } else {
+                            lead_score += contrib
+                        }
+                    }
+                }
             }
             let mut passes = false
             if list.len(best.hits) == k {
-                let mut most: f64 = 0.0
-                for i in 0u64 .. terms {
-                    if held[i] {
-                        most += posting_contribution(scoring, scoring.terms[i].weight, cursors[i])
-                    } else if inside[i] && !lead[i] {
-                        most += cursors[i].maximum
+                let most = if !has_non_lead {
+                    lead_score
+                } else {
+                    let mut bound: f64 = 0.0
+                    for i in 0u64 .. terms {
+                        if lead[i] && held[i] {
+                            bound += lead_contribs[i]
+                        } else if inside[i] && !lead[i] {
+                            bound += cursors[i].maximum
+                        }
                     }
+                    bound
                 }
-                passes = cannot_enter_at(
-                    most,
-                    best,
-                    tx,
-                    s,
-                    g,
-                    low,
-                    mut resolved_low,
-                    mut doc_cache,
-                    mut trace,
-                )?
+                let floor = best.hits[0].hit.score
+                if float.lt(most, floor) {
+                    passes = true
+                } else if float.eq(most, floor) {
+                    passes = cannot_enter_at(
+                        most,
+                        best,
+                        tx,
+                        s,
+                        g,
+                        low,
+                        mut resolved_low,
+                        mut doc_cache,
+                        mut trace,
+                    )?
+                }
             }
             if !passes {
                 let doc = posting_doc(cursors[m], cursors[m].pos)
                 let passage = cursors[m].run.passages[cursors[m].pos]
-                for i in 0u64 .. terms {
-                    if inside[i] && !lead[i] {
-                        if !ready[i] {
-                            ready_cursor(
-                                tx,
-                                s,
-                                g,
-                                scoring.terms[i].term,
-                                mut cursors[i],
-                                low,
-                                end_doc,
-                                end_passage,
-                                filter,
-                                ordinal,
-                                mut doc_cache,
-                                mut trace,
-                            )?
-                            ready[i] = true
-                        }
-                        catch_up(mut cursors[i], doc, passage)
-                        held[i] = stands_at(cursors[i], doc, passage)
-                    }
-                }
-                let mut score: f64 = 0.0
+                let mut score: f64 = lead_score
                 let mut matches = true
-                for i in 0u64 .. terms {
-                    if held[i] {
-                        score += posting_contribution(scoring, scoring.terms[i].weight, cursors[i])
-                    } else if scoring.terms[i].required {
-                        matches = false
-                    }
-                }
-                let can_score = matches
-                    && (list.len(best.hits) < k || float.ge(score, best.hits[0].hit.score))
-                if can_score {
-                    for j in terms .. all {
-                        if matches && inside[j] {
-                            if !ready[j] {
+                if has_non_lead {
+                    for i in 0u64 .. terms {
+                        if inside[i] && !lead[i] {
+                            if !ready[i] {
                                 ready_cursor(
                                     tx,
                                     s,
                                     g,
-                                    scoring.excluded[j - terms],
-                                    mut cursors[j],
+                                    scoring.terms[i].term,
+                                    mut cursors[i],
                                     low,
                                     end_doc,
                                     end_passage,
                                     filter,
                                     ordinal,
                                     mut doc_cache,
+                                    mut key_buf,
                                     mut trace,
                                 )?
-                                ready[j] = true
+                                ready[i] = true
                             }
-                            catch_up(mut cursors[j], doc, passage)
-                            matches = !stands_at(cursors[j], doc, passage)
+                            catch_up(mut cursors[i], doc, passage)
+                            held[i] = stands_at(cursors[i], doc, passage)
+                        }
+                    }
+                    score = 0.0
+                    for i in 0u64 .. terms {
+                        if held[i] {
+                            if lead[i] {
+                                score += lead_contribs[i]
+                            } else {
+                                let c = view cursors[i]
+                                let length = c.run.lengths[c.pos]
+                                if !has_norm || length != last_len {
+                                    has_norm = true
+                                    last_len = length
+                                    last_k1_norm = k1_over_scale * length_norm(scoring, length)
+                                }
+                                let frequency: f64 = float.from_int(c.run.tfs[c.pos])
+                                score += scoring.terms[i].weight
+                                    * (frequency / (frequency / scale + last_k1_norm))
+                            }
+                        } else if scoring.terms[i].required {
+                            matches = false
+                        }
+                    }
+                } else if lead_count > 1 {
+                    for i in 0u64 .. terms {
+                        if !held[i] && scoring.terms[i].required {
+                            matches = false
+                        }
+                    }
+                }
+                let can_score = matches
+                    && (list.len(best.hits) < k || float.ge(score, best.hits[0].hit.score))
+                if can_score {
+                    if has_excluded {
+                        for j in terms .. all {
+                            if matches && inside[j] {
+                                if !ready[j] {
+                                    ready_cursor(
+                                        tx,
+                                        s,
+                                        g,
+                                        scoring.excluded[j - terms],
+                                        mut cursors[j],
+                                        low,
+                                        end_doc,
+                                        end_passage,
+                                        filter,
+                                        ordinal,
+                                        mut doc_cache,
+                                        mut key_buf,
+                                        mut trace,
+                                    )?
+                                    ready[j] = true
+                                }
+                                catch_up(mut cursors[j], doc, passage)
+                                matches = !stands_at(cursors[j], doc, passage)
+                            }
                         }
                     }
                     if matches {
                         let key = resolve_doc(tx, s, g, doc, mut doc_cache, mut trace)?
-                        if enters(best, k, key, passage, score) {
-                            if list.len(scoring.phrases) > 0 {
+                        if enters_raw(best, k, key, passage, score) {
+                            if has_phrases {
                                 if !placed || place_doc != doc {
                                     trace.positions += 1
+                                    let pos_key: Bytes = match view key {
+                                        Word(w) => {
+                                            list.set_word_be(mut key_buf, 0, w)
+                                            clone(key_buf)
+                                        },
+                                        Variable(b) => clone(b),
+                                    }
                                     let Some(
                                         Positions(packed: take packed),
                                     ) = store.fetch(
                                         tx,
                                         s.derived.positions,
-                                        (g, clone(key)),
+                                        (g, take pos_key),
                                     )? else {
                                         return Error(MigrationFault)
                                     }
@@ -777,25 +1010,47 @@ fn block_max_generation[K, V](
                             }
                             if matches {
                                 let mut hidden = false
-                                if mask_answer != None && mask_doc == doc {
-                                    hidden = option.unwrap(mask_answer)
-                                } else if may_mask {
-                                    hidden = masked(
-                                        tx,
-                                        s,
-                                        generations,
-                                        at,
-                                        tail,
-                                        key,
-                                        mut probes,
-                                        mut trace,
-                                    )?
-                                    mask_doc = doc
-                                    mask_answer = Some(hidden)
+                                if may_mask {
+                                    if mask_answer != None && mask_doc == doc {
+                                        hidden = option.unwrap(mask_answer)
+                                    } else {
+                                        hidden = match view key {
+                                            Word(w) => {
+                                                list.set_word_be(mut key_buf, 0, w)
+                                                masked(
+                                                    tx,
+                                                    s,
+                                                    generations,
+                                                    at,
+                                                    tail,
+                                                    key_buf,
+                                                    mut probes,
+                                                    mut trace,
+                                                )?
+                                            },
+                                            Variable(
+                                                b,
+                                            ) => masked(
+                                                tx,
+                                                s,
+                                                generations,
+                                                at,
+                                                tail,
+                                                b,
+                                                mut probes,
+                                                mut trace,
+                                            )?,
+                                        }
+                                        mask_doc = doc
+                                        mask_answer = Some(hidden)
+                                    }
                                 }
                                 if !hidden {
-                                    let decoded = std.codec.decode_key(s.derived.primary, key)
-                                        ?=> Decode
+                                    let decoded = decode_raw_key(
+                                        s.derived.primary,
+                                        key,
+                                        mut key_buf,
+                                    )?
                                     let member = qualify(decoded, passage)?
                                     if (
                                         match member {
@@ -804,7 +1059,7 @@ fn block_max_generation[K, V](
                                         }
                                     ) {
                                         if list.len(best.hits) + 1 >= k {
-                                            resolved_low = Some((clone(key), passage))
+                                            resolved_low = Some((clone_raw_key(key), passage))
                                         }
                                         keep_hit(
                                             mut best,
@@ -827,9 +1082,21 @@ fn block_max_generation[K, V](
                     }
                 }
             }
-            for i in 0u64 .. terms {
-                if held[i] {
-                    cursors[i].pos += 1
+            if lead_count == 1 {
+                cursors[single_lead].pos += 1
+                if has_non_lead && !passes {
+                    for i in 0u64 .. terms {
+                        if !lead[i] && held[i] {
+                            cursors[i].pos += 1
+                            held[i] = false
+                        }
+                    }
+                }
+            } else {
+                for i in 0u64 .. terms {
+                    if held[i] {
+                        cursors[i].pos += 1
+                    }
                 }
             }
         }
