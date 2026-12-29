@@ -134,23 +134,32 @@ the old records) and let it rebuild.
 
 ### Posting blocks
 
-A term's postings in a generation are in (key, passage) order, packed in
-blocks of at most 128 keys and 256 postings whose encoded value is at most
-896 bytes, so the store keeps it inline. A block holds:
-LEB128 counts of its keys and postings; each key as the bytes it shares
-with the previous key, its remaining bytes and its posting count; then
-three patched frame-of-reference (PFOR) columns, each a width byte, a
-LEB128 base, a LEB128 exception count, the low `width` bits of every value
-less the base, then each exception as a 2-byte little-endian index and the
-LEB128 bits above `width`. The width is the one that makes the column
-smallest, counting the exceptions it leaves, the wider on a tie, so one
-outlier costs its own exception rather than widening all 256 postings:
-a column of 9-bit values with one 30-bit value packs in about 296 bytes,
-not 963. The columns are the passage (the ordinal where
-a posting opens its key, else its gap past the previous passage less one),
-the term frequency less one, and the passage's token count. A reader under
-a `Filter` decodes keys and passages whole and the other two columns only
-at the postings the filter keeps.
+A term's postings in a generation are in (key, passage) order. A key here is
+the `u32` number the index gave the document, not the record's key. They are
+packed in blocks of at most 128 keys and 256 postings whose encoded value is
+at most 896 bytes, so the store keeps it inline. A block holds, in order:
+
+- the LEB128 counts of its keys and postings;
+- its first key, LEB128;
+- a flag byte: bit 0 when some key has more than one posting, bit 1 when some
+  passage is not 0;
+- with more than one key, a column of the other keys, each as its gap past the
+  key before it less one;
+- with bit 0, each key's posting count less one, LEB128;
+- with bit 1, the column of passages: the ordinal where a posting opens its
+  key, else its gap past the previous passage less one;
+- the column of term frequencies less one;
+- the column of the passages' token counts.
+
+A column is patched frame-of-reference (PFOR): a width byte, a LEB128 base, a
+LEB128 exception count, the low `width` bits of every value less the base,
+then each exception as a 2-byte little-endian index and the LEB128 bits above
+`width`. The width is the one that makes the column smallest, counting the
+exceptions it leaves, the wider on a tie, so one outlier costs its own
+exception rather than widening all 256 postings: a column of 9-bit values
+with one 30-bit value packs in about 296 bytes, not 963. A reader under a
+`Filter` decodes keys and passages whole and the other two columns only at
+the postings the filter keeps.
 
 A term's TermMeta row holds its last block, the open one, with its
 frontier: the few (tf, least token count) pairs, at most eight, such that
