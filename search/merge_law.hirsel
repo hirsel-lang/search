@@ -624,11 +624,11 @@ fn generation_doc_keys[K, V](
             }
             let chunk = unpack_doc_chunk(packed)?
             if list.len(keys) > 0
-                && list.compare_bytes(chunk[0], keys[list.len(keys) - 1]) != Greater {
+                && list.compare_bytes(doc_key(chunk, 0), keys[list.len(keys) - 1]) != Greater {
                 fail("search integrity: doc dictionary keys are out of order across chunks")
             }
-            for take raw_k in take chunk {
-                list.push(mut keys, take raw_k)
+            for i in 0u64 .. list.len(chunk.ends) {
+                list.push(mut keys, clone(doc_key(chunk, i)))
             }
             expected_chunk += 1u32
         }

@@ -3,7 +3,7 @@
 @test
 fn grouped_heap_matches_sorted_candidates() -> Result[(), ()] {
     for k in [1u64, 2u64, 7u64, 31u64, 128u64] {
-        let mut best: HitHeap[u64] = HitHeap(hits: list.new(), groups: map.new())
+        let mut best: HitHeap[u64] = empty_heap()
         let mut candidates: List[(u64, u64, u64)] = list.new()
         for i in 0u64 .. 512 {
             let key = (i * 73 + i / 47) % 97
@@ -24,6 +24,7 @@ fn grouped_heap_matches_sorted_candidates() -> Result[(), ()] {
                     raw: take raw,
                     hit: Hit(key: key, passage: passage, score: float.from_int(score)),
                     member: take member,
+                    id: 0,
                 ),
             )
             let mut grouped = 0u64
@@ -33,7 +34,8 @@ fn grouped_heap_matches_sorted_candidates() -> Result[(), ()] {
                 }
                 if let Group(group) = view best.hits[slot].member {
                     grouped += 1
-                    assert(option.copied(map.get(best.groups, group)) == Some(slot))
+                    let id = option.unwrap(option.copied(map.get(best.groups, group)))
+                    assert(best.slots[id] == slot)
                 }
             }
             assert(map.len(best.groups) == grouped)

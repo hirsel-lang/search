@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/hybrid",
-    version: "1.1.3",
+    version: "1.1.4",
     min_hirsel: "0.5.2",
     description: Some(
         "Dual-leg BM25 and vector retrieval with exact weighted RRF or calibrated fusion.",
@@ -25,10 +25,10 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/vector",
                 major: 1,
-                root: "sha256:502378eb3727b98944c2c981a7cb85fdf82dc7ca8fa34370b33053ee07a72263",
+                root: "sha256:eefd7d3d00a9a4efb22886ba48597bab40597d5f3647fcf77c92fa1ddf7424b1",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/vector",
-                    rev: "e3058dba80036fe674a0a156c62278280c0e8fbd",
+                    rev: "3b3488c3381da23bf60a05a20a70d2743c58f2dc",
                 ),
                 authority: [Dir, Clock, Random, Tasks],
             ),

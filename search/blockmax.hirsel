@@ -149,32 +149,32 @@ fn posting_contribution(scoring: Scoring, weight: f64, c: Cursor) -> f64 {
 }
 
 // Resolves generation `g`'s dense u32 `doc_id` to its primary key bytes,
-// caching each 32-doc prefix-compressed chunk in `doc_cache`.
+// caching each 32-doc chunk's keys in `doc_cache`.
 fn resolve_doc[K, V](
     tx: store.Tx,
     s: Text[K, V],
     g: u32,
     doc_id: u32,
-    mut doc_cache: Map[u32, List[Bytes]],
+    mut doc_cache: Map[u32, DocKeys],
     mut trace: Trace,
 ) -> Result[Bytes, store.Error] {
     let chunk_idx = doc_id / DOC_CHUNK
     let offset: u64 = int.widen(doc_id % DOC_CHUNK)
     if let Some(keys) = map.get(doc_cache, chunk_idx) {
-        if offset >= list.len(keys) {
+        if offset >= list.len(keys.ends) {
             return Error(MigrationFault)
         }
-        return Ok(clone(keys[offset]))
+        return Ok(clone(doc_key(keys, offset)))
     }
     trace.docs += 1
     let Some(DocChunk(take packed)) = store.fetch(tx, s.derived.docs, (g, chunk_idx))? else {
         return Error(MigrationFault)
     }
     let keys = unpack_doc_chunk(packed)?
-    if offset >= list.len(keys) {
+    if offset >= list.len(keys.ends) {
         return Error(MigrationFault)
     }
-    let raw = clone(keys[offset])
+    let raw = clone(doc_key(keys, offset))
     map.insert(mut doc_cache, chunk_idx, take keys)
     Ok(take raw)
 }
@@ -192,7 +192,7 @@ fn ready_cursor[K, V](
     end_passage: u64,
     filter: Filter,
     ordinal: scoped fn(K) -> u64,
-    mut doc_cache: Map[u32, List[Bytes]],
+    mut doc_cache: Map[u32, DocKeys],
     mut trace: Trace,
 ) -> Result[(), store.Error] {
     if !c.loaded {
@@ -244,7 +244,7 @@ fn load[K, V](
     low: Option[(u32, u64)],
     filter: Filter,
     ordinal: scoped fn(K) -> u64,
-    mut doc_cache: Map[u32, List[Bytes]],
+    mut doc_cache: Map[u32, DocKeys],
     mut trace: Trace,
 ) -> Result[(), store.Error] {
     let mut run = empty_run()
@@ -370,7 +370,7 @@ fn cannot_enter_at[K, V](
     g: u32,
     bound_pos: Option[(u32, u64)],
     mut resolved_pos: Option[(Bytes, u64)],
-    mut doc_cache: Map[u32, List[Bytes]],
+    mut doc_cache: Map[u32, DocKeys],
     mut trace: Trace,
 ) -> Result[bool, store.Error] {
     let floor = best.hits[0].hit.score
@@ -493,7 +493,7 @@ fn block_max_generation[K, V](
     list.fill(mut lead, terms, false)
     let mut ready: List[bool] = list.new()
     list.fill(mut ready, all, false)
-    let mut doc_cache: Map[u32, List[Bytes]] = map.new()
+    let mut doc_cache: Map[u32, DocKeys] = map.new()
     // The last docID asked about masking, and its answer.
     let mut mask_doc = 0u32
     let mut mask_answer: Option[bool] = None
@@ -814,6 +814,7 @@ fn block_max_generation[K, V](
                                                     score: score,
                                                 ),
                                                 member: take member,
+                                                id: 0,
                                             ),
                                         )
                                         if list.len(best.hits) == k {

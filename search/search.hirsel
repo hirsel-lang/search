@@ -2618,13 +2618,29 @@ fn pack_doc_chunk(keys: List[Bytes]) -> Bytes {
     take out
 }
 
-fn unpack_doc_chunk(b: Bytes) -> Result[List[Bytes], store.Error] {
+// A document chunk's keys end to end in `data`, key `i` ending at `ends[i]`.
+type DocKeys {
+    data: Bytes,
+    ends: List[u64]
+}
+
+fn doc_key(keys: DocKeys, i: u64) -> View[Bytes] in keys noalloc {
+    let start = if i == 0 {
+        0u64
+    } else {
+        keys.ends[i - 1]
+    }
+    list.slice(keys.data, start, keys.ends[i])
+}
+
+fn unpack_doc_chunk(b: Bytes) -> Result[DocKeys, store.Error] {
     let mut at = 0u64
     let count = take_varint(b, mut at)?
     if count == 0 || count > int.widen(DOC_CHUNK) || count > list.len(b) {
         return Error(MigrationFault)
     }
-    let mut keys: List[Bytes] = list.with_capacity(count)
+    let mut data: Bytes = list.with_capacity(2 * list.len(b))
+    let mut ends: List[u64] = list.with_capacity(count)
     let mut prev: Bytes = list.new()
     for i in 0u64 .. count {
         let shared = take_varint(b, mut at)?
@@ -2639,12 +2655,13 @@ fn unpack_doc_chunk(b: Bytes) -> Result[List[Bytes], store.Error] {
         list.truncate(mut prev, shared)
         list.append(mut prev, tail)
         at += suffix
-        list.push(mut keys, clone(prev))
+        list.append(mut data, prev)
+        list.push(mut ends, list.len(data))
     }
     if at != list.len(b) {
         return Error(MigrationFault)
     }
-    Ok(take keys)
+    Ok(DocKeys(data: take data, ends: take ends))
 }
 
 // Assigns dense monotonic u32 docIDs in generation `g` to `rows` (which arrive
@@ -2673,13 +2690,18 @@ fn assign_doc_ids[K, V](
             return Error(MigrationFault)
         }
         let keys = unpack_doc_chunk(packed)?
-        if list.len(keys) != int.widen(offset) {
+        let count = list.len(keys.ends)
+        if count != int.widen(offset) {
             return Error(MigrationFault)
         }
-        if list.compare_bytes(rows[0].raw, keys[list.len(keys) - 1]) != Greater {
+        if list.compare_bytes(rows[0].raw, doc_key(keys, count - 1)) != Greater {
             return Error(MigrationFault)
         }
-        take keys
+        let mut held: List[Bytes] = list.with_capacity(int.widen(DOC_CHUNK))
+        for i in 0u64 .. count {
+            list.push(mut held, clone(doc_key(keys, i)))
+        }
+        take held
     } else {
         list.with_capacity(int.widen(DOC_CHUNK))
     }
@@ -3666,7 +3688,8 @@ fn admits[K](filter: Filter, ordinal: scoped fn(K) -> u64, key: K) -> bool {
 type RankedHit[K] {
     raw: Bytes,
     hit: Hit[K],
-    member: Membership
+    member: Membership,
+    id: u64
 }
 
 // Ranked first is the greater score, then the smaller key bytes, then the
@@ -3697,44 +3720,46 @@ fn position_order(left: Hit[u64], right: Hit[u64]) -> Order {
     }
 }
 
-// The root of this heap is the worst retained hit.
+// The root of this heap is the worst retained hit. A hit keeps its id while
+// it moves: `slots` maps an id to its place in `hits`, `groups` a group to
+// the id of its hit.
 type HitHeap[K] {
     hits: List[RankedHit[K]],
+    slots: List[u64],
     groups: Map[String, u64]
+}
+
+fn empty_heap[K]() -> HitHeap[K] {
+    HitHeap(hits: list.new(), slots: list.new(), groups: map.new())
 }
 
 fn index_hit[K](mut best: HitHeap[K], slot: u64) {
     if let Group(group) = view best.hits[slot].member {
-        map.insert(mut best.groups, clone(group), slot)
+        map.insert(mut best.groups, clone(group), best.hits[slot].id)
     }
 }
 
 fn swap_hits[K](mut best: HitHeap[K], a: u64, b: u64) {
     list.swap(mut best.hits, a, b)
-    for slot in [a, b] {
-        if let Group(group) = view best.hits[slot].member {
-            let _ = map.update(
-                mut best.groups,
-                group,
-                scoped fn(mut current: u64) {
-                    current = slot
-                },
-            )
-        }
-    }
+    let (at_a, at_b) = (best.hits[a].id, best.hits[b].id)
+    best.slots[at_a] = a
+    best.slots[at_b] = b
 }
 
-fn keep_hit[K](mut best: HitHeap[K], k: u64, take hit: RankedHit[K]) {
+fn keep_hit[K](mut best: HitHeap[K], k: u64, take offered: RankedHit[K]) {
+    let mut hit = take offered
     let n = list.len(best.hits)
     let mut slot = 0u64
     let mut same_group = false
     if let Group(group) = view hit.member {
         if let Some(found) = map.get(best.groups, group) {
-            slot = found
+            slot = best.slots[found]
             same_group = true
         }
     }
     if !same_group && n < k {
+        hit.id = n
+        list.push(mut best.slots, n)
         list.push(mut best.hits, take hit)
         index_hit(mut best, n)
         let mut child = n
@@ -3747,6 +3772,7 @@ fn keep_hit[K](mut best: HitHeap[K], k: u64, take hit: RankedHit[K]) {
             child = parent
         }
     } else if ranked(hit, best.hits[slot]) == Less {
+        hit.id = best.hits[slot].id
         let old = list.set(mut best.hits, slot, take hit)
         if !same_group {
             if let Group(group) = view old.member {
@@ -3932,6 +3958,7 @@ fn offer_passages[K](
                     raw: clone(raw),
                     hit: Hit(key: take key, passage: passage, score: score),
                     member: take member,
+                    id: 0,
                 ),
             )
         }
@@ -4775,6 +4802,7 @@ fn score_packed_tail[K](
                                 raw: clone(raw),
                                 hit: Hit(key: take key, passage: 0u64, score: score),
                                 member: take member,
+                                id: 0,
                             ),
                         )
                     }
@@ -4956,7 +4984,7 @@ fn query_ranked[K, V](
     qualify: scoped fn(K, u64) -> Result[Membership, store.Error],
     mut trace: Trace,
 ) -> Result[List[Hit[K]], store.Error] {
-    let mut best: HitHeap[K] = HitHeap(hits: list.new(), groups: map.new())
+    let mut best: HitHeap[K] = empty_heap()
     if let Restricted(v) = scope {
         for (raw, analysis) in v.rows {
             score_analysis(mut best, k, s.derived.primary, scoring, raw, analysis, qualify)?
