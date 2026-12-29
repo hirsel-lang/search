@@ -799,7 +799,7 @@ fn block_max_generation[K, V](
                                     if (
                                         match member {
                                             Excluded => false,
-                                            Individual | Group(_) => true
+                                            Individual | PerRow | Group(_) => true
                                         }
                                     ) {
                                         let tie_key: Bytes = clone(key)

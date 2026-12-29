@@ -23,8 +23,9 @@ For finer permissions, derive a list of authorized primary keys in the
 same transaction and call
 `search.query_visible(tx, s, keys, clauses, k, params, qualify)`. Use a
 single `Should(text)` for a text query. Boolean and phrase clauses use
-the same rules as `query_boolean`. Return `Individual`, `Group(name)` or
-`Excluded` from the qualifier to narrow or group the visible passages.
+the same rules as `query_boolean`. Return `Individual` for separate passage
+hits, `PerRow` for the best passage of each primary key, `Group(name)` for the
+best passage of each named group, or `Excluded` to skip a passage.
 `query_prefix_visible`, `query_fuzzy_visible`, `query_rarest_visible` and
 `snippet_terms_visible` take the same arguments as their whole-table
 counterparts with `keys` inserted after `s`.

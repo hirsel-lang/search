@@ -454,6 +454,12 @@ fn product(a: Limbs, b: Limbs) -> Inline[u64, 6] noalloc {
 }
 
 fn weighted(c: u64, l: u64, v: u64, wl: u64, wv: u64) -> Ratio noalloc {
+    if v == 0 && l != 0 {
+        return Ratio(numerator: [wl, 0, 0], whole: factor(c, l))
+    }
+    if l == 0 && v != 0 {
+        return Ratio(numerator: [wv, 0, 0], whole: factor(c, v))
+    }
     let x = factor(c, l)
     let y = factor(c, v)
     let d = product(x, y)
@@ -488,6 +494,22 @@ fn weighted(c: u64, l: u64, v: u64, wl: u64, wv: u64) -> Ratio noalloc {
 }
 
 fn compare_ratio(a: Ratio, b: Ratio) -> Order noalloc {
+    if (
+        a.numerator[1]
+            | a.numerator[2]
+            | b.numerator[1]
+            | b.numerator[2]
+            | a.whole[1]
+            | a.whole[2]
+            | b.whole[1]
+            | b.whole[2]
+    )
+        == 0 {
+        return order.compare(
+            int.mul_wide(a.numerator[0], b.whole[0]),
+            int.mul_wide(b.numerator[0], a.whole[0]),
+        )
+    }
     let left = product(a.numerator, b.whole)
     let right = product(b.numerator, a.whole)
     let mut i = 6u64
@@ -508,12 +530,6 @@ fn by_fraction[K](left: Exact[K], right: Exact[K]) -> Order {
         Less => Greater,
         Equal => list.compare_bytes(left.1.raw, right.1.raw),
     }
-}
-
-fn row_group[K](key: std.codec.Key[K], row: K, mut raw: Bytes) -> search.Membership {
-    list.clear(mut raw)
-    std.codec.encode_key(key, mut raw, row)
-    Group(std.hex.encode(raw))
 }
 
 /// The `k` best rows of `s`'s table for `text` and query vector `q`, best
@@ -543,7 +559,6 @@ pub fn query[K, V](
         return Ok(list.new())
     }
     let wide = depth(k)
-    let mut group_key: Bytes = list.new()
     let lexical_hits = search.query_groups(
         tx,
         s,
@@ -552,7 +567,7 @@ pub fn query[K, V](
         params,
         scoped fn(row: K, _passage: u64) -> Result[search.Membership, store.Error] {
             if admitted(filter, ordinal, row) {
-                Ok(row_group(key, row, mut group_key))
+                Ok(PerRow)
             } else {
                 Ok(Excluded)
             }
@@ -588,10 +603,16 @@ fn combine[K](
     k: u64,
     fusion: Fusion,
 ) -> List[Fused[K]] {
+    // A row on just one positive-weight RRF leg ranks behind every
+    // earlier row of that leg. Check for overlap before making this cut.
+    let vector_limit = match fusion {
+        Rrf(_, _, weight) if weight != 0 => k,
+        Rrf(..) | Calibrated(..) => list.len(nearest),
+    }
     let mut hits: List[Fused[K]] = list.new()
     let mut slots: Map[Bytes, u64] = map.new()
     let mut rows: List[Row[K]] = list.new()
-    list.reserve(mut rows, list.len(lexical_hits) + list.len(nearest))
+    list.reserve(mut rows, list.len(lexical_hits) + order.min(vector_limit, list.len(nearest)))
     let mut encoded: Bytes = list.new()
     let mut rank = 0u64
     for take search.Hit(key: take row, passage: passage, score: score) in take lexical_hits {
@@ -624,6 +645,9 @@ fn combine[K](
                 rows[slot].vector_score = score
             },
             None => {
+                if rank > vector_limit {
+                    continue
+                }
                 list.push(
                     mut rows,
                     Row(
@@ -643,6 +667,9 @@ fn combine[K](
         Rrf(c, lexical, nearer) => {
             let mut exact: List[Exact[K]] = list.with_capacity(list.len(rows))
             for take row in take rows {
+                if lexical != 0 && row.vector == 0 && row.lexical > k {
+                    continue
+                }
                 let score = weighted(c, row.lexical, row.vector, lexical, nearer)
                 list.push(mut exact, (score, take row))
             }
@@ -760,7 +787,6 @@ pub fn query_visible[K, V](
         ?=> |e| Embedding(e)
     let mut clauses: List[search.Clause] = list.new()
     list.push(mut clauses, Should(string.from(text)))
-    let mut group_key: Bytes = list.new()
     let lexical = search.query_visible(
         tx,
         s,
@@ -768,12 +794,13 @@ pub fn query_visible[K, V](
         clauses,
         list.len(keys),
         params,
-        scoped fn(id: K, _passage: u64) -> Result[search.Membership, store.Error] {
-            Ok(row_group(key, id, mut group_key))
+        scoped fn(_id: K, _passage: u64) -> Result[search.Membership, store.Error] {
+            Ok(PerRow)
         },
     )
         ?=> |e| Store(e)
     let ranked = combine(key, take lexical, take nearest, k, fusion)
+    let mut group_key: Bytes = list.new()
     let mut out: List[VisibleHit[K]] = list.new()
     for take Fused(
         key: take id,

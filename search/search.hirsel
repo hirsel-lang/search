@@ -3665,8 +3665,9 @@ fn scalars_to(text: String, mut byte_at: u64, mut scalar_at: u64, to: u64) -> u6
     scalar_at
 }
 
-/// A qualifying row can rank by itself or represent a group with one retained hit.
-pub type Membership = Excluded | Individual | Group(String)
+/// Keep a qualifying passage individually, as the best passage of its
+/// primary key, or as the representative of a named group.
+pub type Membership = Excluded | Individual | PerRow | Group(String)
 
 /// Tests the caller's row ordinal, independently of generation-local document IDs.
 pub type Filter = Every | Only(std.bitset.BitSet) | Sparse(collections.roaring.Roaring)
@@ -3726,16 +3727,19 @@ fn position_order(left: Hit[u64], right: Hit[u64]) -> Order {
 type HitHeap[K] {
     hits: List[RankedHit[K]],
     slots: List[u64],
-    groups: Map[String, u64]
+    groups: Map[String, u64],
+    row_id: Option[u64]
 }
 
 fn empty_heap[K]() -> HitHeap[K] {
-    HitHeap(hits: list.new(), slots: list.new(), groups: map.new())
+    HitHeap(hits: list.new(), slots: list.new(), groups: map.new(), row_id: None)
 }
 
 fn index_hit[K](mut best: HitHeap[K], slot: u64) {
     if let Group(group) = view best.hits[slot].member {
         map.insert(mut best.groups, clone(group), best.hits[slot].id)
+    } else if let PerRow = best.hits[slot].member {
+        best.row_id = Some(best.hits[slot].id)
     }
 }
 
@@ -3755,6 +3759,17 @@ fn keep_hit[K](mut best: HitHeap[K], k: u64, take offered: RankedHit[K]) {
         if let Some(found) = map.get(best.groups, group) {
             slot = best.slots[found]
             same_group = true
+        }
+    }
+    // A row's passages arrive together, in one visible generation or
+    // one row scan. An eviction can reuse the remembered heap id.
+    if let (PerRow, Some(id)) = (view hit.member, best.row_id) {
+        let prior = best.slots[id]
+        if let PerRow = best.hits[prior].member {
+            if best.hits[prior].raw == hit.raw {
+                slot = prior
+                same_group = true
+            }
         }
     }
     if !same_group && n < k {
@@ -4792,7 +4807,7 @@ fn score_packed_tail[K](
                     if (
                         match member {
                             Excluded => false,
-                            Individual | Group(_) => true
+                            Individual | PerRow | Group(_) => true
                         }
                     ) {
                         keep_hit(

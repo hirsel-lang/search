@@ -451,7 +451,16 @@ fn dual_leg_query_fuses_oversampled_legs(clock: Clock, random: Random) -> Result
         }
     }
     let mut checked = 0u64
-    let fusions: List[hybrid.Fusion] = [Rrf(60, 1, 1), Rrf(0, 3, 1), Calibrated(0.7, 0.3)]
+    let fusions: List[
+        hybrid.Fusion,
+    ] = [
+        Rrf(60, 1, 1),
+        Rrf(0, 3, 1),
+        Rrf(1, 0, 1),
+        Rrf(1, 1, 0),
+        Rrf(60, 0, 0),
+        Calibrated(0.7, 0.3),
+    ]
     for fusion in fusions {
         for k in [1u64, 25u64, 26u64, 200u64] {
             for only in [false, true] {
@@ -516,7 +525,7 @@ fn dual_leg_query_fuses_oversampled_legs(clock: Clock, random: Random) -> Result
             }
         }
     }
-    assert(checked == 24)
+    assert(checked == 48)
     // The sentinels the comment names, so a fixture edit cannot drop them.
     let one = expected(
         rows,
