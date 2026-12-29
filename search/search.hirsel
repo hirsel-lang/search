@@ -1449,6 +1449,14 @@ pub fn counted(
             }
         }
     }
+    Some(assembled(take spans, tokens, take terms))
+}
+
+fn assembled(
+    take spans: List[(u64, u64)],
+    tokens: u64,
+    take terms: List[(String, List[(u64, u64)])],
+) -> Terms {
     let held = list.len(spans)
     let mut parts: Terms = list.with_capacity(list.len(terms) + 2)
     list.push(mut parts, (Corpus(list.new()), tokens))
@@ -1459,7 +1467,7 @@ pub fn counted(
     }
     let packed = pack_tail_from_parts(parts)
     parts[0].0 = Corpus(take packed)
-    Some(take parts)
+    take parts
 }
 
 /// The BM25F analysis of a row of boosted fields under `analyzer` (README
@@ -1517,7 +1525,14 @@ pub fn fields(analyzer: Tokenizer, texts: List[(u64, String, u64)]) -> Option[Te
         list.push(mut terms, (take term, replace(mut occurs[slot], list.new())))
         slot += 1
     }
-    counted(take spans, take terms)
+    let mut tokens = 0u64
+    for (_, length) in spans {
+        let Some(sum) = int.checked_add(tokens, length) else {
+            return None
+        }
+        tokens = sum
+    }
+    Some(assembled(take spans, tokens, take terms))
 }
 
 /// The postings a projector writes for a row of analysis `terms`: one per
