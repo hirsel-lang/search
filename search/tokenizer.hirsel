@@ -147,8 +147,13 @@ fn keep_term(t: Tokenizer, mut word: String) -> bool {
 // `word` with each scalar ASCII_FOLDS holds replaced by its ASCII letters,
 // lowercased, and each combining diacritical mark dropped.
 fn ascii_fold(word: String) -> String {
-    let mut out = string.new()
+    let raw = string.as_bytes(word)
     let mut at = 0u64
+    while at < list.len(raw) && raw[at] < 128 {
+        at += 1
+    }
+    let mut out = string.with_capacity(list.len(raw))
+    string.push(mut out, string.slice(word, 0, at))
     while let Some((c, next)) = string.next_scalar(word, at) {
         at = next
         let code = char.to_u32(c)
