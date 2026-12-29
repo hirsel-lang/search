@@ -39,6 +39,8 @@ pub opaque type MemoryBuilder: send {
 /// posting list `t * fields + f`.
 pub opaque type MemoryIndex: shareable + send {
     documents: u64,
+    // BM25 weights before field boosts, indexed by document frequency.
+    weights: List[f32],
     // k1 + 1.
     rate: f32,
     boosts: List[f32],
@@ -174,7 +176,9 @@ pub fn memory_index(take builder: MemoryBuilder) -> MemoryIndex {
     let mut entry = 0u64
     for text in 0u64 .. list.len(builder.ends) {
         let doc: u32 = int.narrow(text / fields)
-        let norm = norms[text % fields * 256 + int.widen(builder.norms[text])]
+        let field = text % fields
+        let norm = norms[field * 256 + int.widen(builder.norms[text])]
+        let mut ceiling = ceilings[field]
         while entry < builder.ends[text] {
             let found = builder.entries[entry]
             let slot: u64 = int.widen(found.slot)
@@ -183,14 +187,15 @@ pub fn memory_index(take builder: MemoryBuilder) -> MemoryIndex {
             docs[at] = doc
             let score = saturation(found.frequency, norm)
             saturations[at] = score
-            if float.gt(score, ceilings[text % fields]) {
-                ceilings[text % fields] = score
+            if float.gt(score, ceiling) {
+                ceiling = score
             }
             if found.frequency >= 255u32 {
                 list.push(mut frequent, (slot, at, saturation(0xffffffffu32, norm)))
             }
             entry += 1
         }
+        ceilings[field] = ceiling
     }
     let count = postings / MEMORY_BLOCK + slots
     let mut peaks: List[f32] = std.list.filled(count, 0.0f32)
@@ -221,11 +226,19 @@ pub fn memory_index(take builder: MemoryBuilder) -> MemoryIndex {
             peaks[place] = peak
         }
     }
+    let rate = 1.0f32 + k1
+    let size = order.min(documents, MEMORY_BLOCK)
+    let mut weights: List[f32] = list.with_capacity(size + 1)
+    list.push(mut weights, 0.0f32)
+    for count in 0u64 .. size {
+        list.push(mut weights, memory_weight(documents, count + 1, rate))
+    }
     let mut out = take builder
     let unread = memory_vocabulary(out.vocabulary.analyzer)
     MemoryIndex(
         documents: documents,
-        rate: 1.0f32 + k1,
+        rate,
+        weights: take weights,
         boosts: clone(out.boosts),
         ceilings: take ceilings,
         vocabulary: replace(mut out.vocabulary, take unread),
@@ -293,6 +306,17 @@ fn seek_cursor(index: MemoryIndex, mut c: MemoryCursor, target: u32) -> u32 noal
                 c.at = next
                 c.doc = doc
                 return doc
+            }
+            if c.end - next >= 8 {
+                let near: Simd[u32, 8] = list.lanes(index.docs, next)
+                let lanes: Simd[i32, 8] = simd.cast(near)
+                let wanted: i32 = int.truncate(target)
+                let low: u64 = int.widen(simd.bitmask(simd.lt(lanes, simd.splat(wanted))))
+                if low != 255 {
+                    c.at = next + int.widen(int.trailing_zeros(~low))
+                    c.doc = index.docs[c.at]
+                    return c.doc
+                }
             }
         }
     } else if c.last == MEMORY_END {
@@ -867,6 +891,12 @@ fn best_of_groups(
     }
 }
 
+fn memory_weight(documents: u64, count: u64, rate: f32) -> f32 noalloc {
+    let found: f32 = float.from_int(count)
+    let absent: f32 = float.from_int(documents - count)
+    float.ln_f32(1.0f32 + (absent + 0.5f32) / (found + 0.5f32)) * rate
+}
+
 // Appends a cursor for each field that holds term `id`, in field order.
 fn push_cursors(index: MemoryIndex, id: u64, mut cursors: List[MemoryCursor]) {
     let fields = list.len(index.boosts)
@@ -877,10 +907,12 @@ fn push_cursors(index: MemoryIndex, id: u64, mut cursors: List[MemoryCursor]) {
         if start == end {
             continue
         }
-        let found: f32 = float.from_int(end - start)
-        let absent: f32 = float.from_int(index.documents - (end - start))
-        let idf = float.ln_f32(1.0f32 + (absent + 0.5f32) / (found + 0.5f32))
-        let weight = idf * index.rate * index.boosts[field]
+        let base = if end - start < list.len(index.weights) {
+            index.weights[end - start]
+        } else {
+            memory_weight(index.documents, end - start, index.rate)
+        }
+        let weight = base * index.boosts[field]
         let blocks = start / MEMORY_BLOCK + slot
         list.push(
             mut cursors,
@@ -946,7 +978,7 @@ pub fn memory_query_clauses(
     if k == 0 {
         return take out
     }
-    let mut best = MemoryBest(k: k, hits: list.new())
+    let mut best = MemoryBest(k: k, hits: list.with_capacity(order.min(k, 64)))
     // One required word alone matches and scores as an optional one.
     if list.len(groups) == 1 && list.len(optional) == 0 && list.len(excluded) == 0 {
         optional = replace(mut groups[0].cursors, list.new())
@@ -964,8 +996,11 @@ pub fn memory_query_clauses(
         best_of_groups(index, take groups, take optional, take excluded, mut best)
     }
     std.list.sort_ordered(mut best.hits)
-    std.list.reverse(mut best.hits)
-    for hit in best.hits {
+    list.reserve(mut out, list.len(best.hits))
+    let mut remaining = list.len(best.hits)
+    while remaining != 0 {
+        remaining -= 1
+        let hit = best.hits[remaining]
         let rest: u32 = int.truncate(hit)
         list.push(
             mut out,
