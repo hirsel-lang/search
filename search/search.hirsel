@@ -3667,19 +3667,25 @@ pub fn snippet(
     let mut best: f64 = 0.0
     let mut from = 0u64
     let mut lo = 0u64
+    let mut covered: f64 = 0.0
     for j in 0u64 .. list.len(matched) {
         let (word, slot) = matched[j]
+        let mut changed = counts[slot] == 0u64
         counts[slot] += 1u64
         let (_, _, _, end) = spans[word]
         while lo <= j && end - spans[matched[lo].0].2 > max_chars {
-            counts[matched[lo].1] -= 1u64
+            let left = matched[lo].1
+            counts[left] -= 1u64
+            changed = changed || counts[left] == 0u64
             lo += 1u64
         }
-        // Summed in slot order, so equal term sets weigh exactly the same.
-        let mut covered: f64 = 0.0
-        for i in 0u64 .. list.len(weights) {
-            if counts[i] != 0u64 {
-                covered += weights[i]
+        if changed {
+            // Summed in slot order, so equal term sets weigh exactly the same.
+            covered = 0.0
+            for i in 0u64 .. list.len(weights) {
+                if counts[i] != 0u64 {
+                    covered += weights[i]
+                }
             }
         }
         if float.gt(covered, best) {
@@ -3717,10 +3723,13 @@ pub fn snippet(
 
 // Advances `byte_at` to `to`, counting scalars, and returns the count at `to`.
 fn scalars_to(text: String, mut byte_at: u64, mut scalar_at: u64, to: u64) -> u64 {
+    let raw = string.as_bytes(text)
     while byte_at < to {
-        let (_, next) = option.unwrap(string.next_scalar(text, byte_at))
-        byte_at = next
-        scalar_at += 1u64
+        // A byte 0b10xxxxxx goes on with a scalar; any other starts one.
+        if raw[byte_at] & 0xc0u8 != 0x80u8 {
+            scalar_at += 1u64
+        }
+        byte_at += 1u64
     }
     scalar_at
 }
