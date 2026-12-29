@@ -1083,3 +1083,46 @@ fn doc_chunk_prefixes_and_faults() -> Result[(), ()] {
     assert(doc_key(other, 1) == b"abcdefgi")
     Ok(())
 }
+
+/// bug: a tail row whose counts end too early is scored from the bytes behind them, or stops
+/// the program, instead of being refused.
+/// oracle: the row's last term is the queried one, so no shorter length holds all of it.
+@test
+fn a_tail_row_cut_short_is_refused() -> Result[(), ()] {
+    let word = "aaaaaaaaaabbbbbbbbbbbbbbbbbbbbbb"
+    let parts = option
+        .unwrap(counted([(0, 20)], [("aaaaaaaaaa", [(0, 1)]), (clone(word), [(0, 300)])]))
+    let Corpus(packed) = view parts[0].0 else {
+        fail("a counted row holds its packed form")
+    }
+    let scoring = Scoring(
+        terms: [Weighted(term: word, weight: 1.0, required: false)],
+        excluded: [],
+        phrases: [],
+        params: defaults(),
+        mean: 20.0,
+    )
+    let tq = make_tail_query(scoring)
+    let length_at = 3u64 + int.widen(packed[1])
+    let whole: u64 = int.widen(packed[length_at])
+    assert(whole < 128 && length_at + 1 + whole == list.len(packed))
+    for cut in 0u64 ..= whole {
+        let mut row: Bytes = clone(packed)
+        row[length_at] = int.truncate(cut)
+        let mut best: HitHeap[u64] = empty_heap()
+        let scored = score_packed_tail(
+            mut best,
+            1,
+            std.codec.key_u64(),
+            scoring,
+            tq,
+            b"\x00\x00\x00\x00\x00\x00\x00\x01",
+            row,
+            scoped fn(_key: u64, _passage: u64) -> Result[Membership, store.Error] {
+                Ok(Individual)
+            },
+        )
+        assert(result.is_ok(scored) == (cut == whole))
+    }
+    Ok(())
+}

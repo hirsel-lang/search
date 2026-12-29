@@ -2286,8 +2286,8 @@ fn phrase_words(phrases: List[List[String]]) -> (List[String], List[List[u64]]) 
 }
 
 // Points `placed` at the row `pack_positions` packed as `b` and finds
-// `words` in it. Reads the whole row and refuses bytes `pack_positions`
-// cannot have written.
+// `words` in it. Reads the whole row and refuses one that does not parse or
+// that holds one of `words` twice.
 fn place_words(mut placed: Placed, take b: Bytes, words: List[String]) -> Result[(), store.Error] {
     list.clear(mut placed.words)
     list.fill(mut placed.words, list.len(words), None)
@@ -4807,12 +4807,14 @@ fn score_packed_tail[K](
     let a_start = at
     let a_end = a_start + a_len
     if !tq.is_constrained {
-        let p_count = take_varint(packed, mut at)?
+        // Positions may follow the counts, so nothing here may read past them.
+        let counts = list.slice(packed, 0, a_end)
+        let p_count = take_varint(counts, mut at)?
         if p_count == 1 && at < a_end {
-            let ord0 = take_varint(packed, mut at)?
-            let len0 = take_varint(packed, mut at)?
+            let ord0 = take_varint(counts, mut at)?
+            let len0 = take_varint(counts, mut at)?
             if ord0 == 0 && at <= a_end {
-                let term_count = take_varint(packed, mut at)?
+                let term_count = take_varint(counts, mut at)?
                 let qn = list.len(tq.terms)
                 let sn = list.len(scoring.terms)
                 let mut matched_tfs: List[u64] = list.with_capacity(sn)
@@ -4824,13 +4826,13 @@ fn score_packed_tail[K](
                     if at >= a_end {
                         return Error(MigrationFault)
                     }
-                    let hdr: u64 = int.widen(packed[at])
+                    let hdr: u64 = int.widen(counts[at])
                     at += 1
                     let has_tf = (hdr & 128u64) != 0u64
                     let s_code = (hdr >> 4) & 7u64
                     let l_code = hdr & 15u64
                     let shared = if s_code == 7u64 {
-                        let Some(v) = int.checked_add(take_varint(packed, mut at)?, 7u64) else {
+                        let Some(v) = int.checked_add(take_varint(counts, mut at)?, 7u64) else {
                             return Error(MigrationFault)
                         }
                         v
@@ -4838,7 +4840,7 @@ fn score_packed_tail[K](
                         s_code
                     }
                     let suffix = if l_code == 15u64 {
-                        let Some(v) = int.checked_add(take_varint(packed, mut at)?, 15u64) else {
+                        let Some(v) = int.checked_add(take_varint(counts, mut at)?, 15u64) else {
                             return Error(MigrationFault)
                         }
                         v
@@ -4849,10 +4851,10 @@ fn score_packed_tail[K](
                         return Error(MigrationFault)
                     }
                     list.truncate(mut cur, shared)
-                    list.append(mut cur, list.slice(packed, at, at + suffix))
+                    list.append(mut cur, list.slice(counts, at, at + suffix))
                     at += suffix
                     let tf = if has_tf {
-                        let Some(v) = int.checked_add(take_varint(packed, mut at)?, 2u64) else {
+                        let Some(v) = int.checked_add(take_varint(counts, mut at)?, 2u64) else {
                             return Error(MigrationFault)
                         }
                         v

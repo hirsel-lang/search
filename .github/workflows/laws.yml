@@ -59,6 +59,7 @@ jobs:
         hirsel.ai/hybrid@1/tests/dual_leg_query_fuses_oversampled_legs
         hirsel.ai/hybrid@1/tests/hand_fusions
         hirsel.ai/hybrid@1/tests/visible_pages
+        hirsel.ai/search@1/search/a_tail_row_cut_short_is_refused
         hirsel.ai/search@1/search/doc_chunk_prefixes_and_faults
         hirsel.ai/search@1/search/grouped_heap_matches_sorted_candidates
         hirsel.ai/search@1/search/memory_terms_follow_tokenizer
@@ -66,4 +67,4 @@ jobs:
         hirsel.ai/search@1/search/packed_single_matches_joined_passages
         hirsel.ai/hybrid@1/hybrid/exact_rank_fractions
         hirsel.ai/hybrid@1/hybrid/mixed_encoded_key_ties
-      floors: '{"search --grant Clock --grant Random --grant Tasks --grant Fs": 35, "hybrid --grant Clock --grant Random": 5}'
+      floors: '{"search --grant Clock --grant Random --grant Tasks --grant Fs": 36, "hybrid --grant Clock --grant Random": 5}'
