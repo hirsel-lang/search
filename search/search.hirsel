@@ -3914,8 +3914,7 @@ fn pair_bound(scoring: Scoring, weight: f64, pairs: List[(u64, u64)]) -> f64 {
 // ordinal: each query term's contribution in query order, as form A adds
 // them.
 fn passage_scores(scoring: Scoring, analysis: Analysis) -> List[(u64, f64)] {
-    let mut scores: List[(u64, f64)] = list.new()
-    let mut slots: Map[u64, u64] = map.new()
+    let mut sums: List[Option[f64]] = std.list.filled(list.len(analysis.passages), None)
     for weighted in scoring.terms {
         for (term, occurs) in analysis.terms {
             if term != weighted.term {
@@ -3931,24 +3930,18 @@ fn passage_scores(scoring: Scoring, analysis: Analysis) -> List[(u64, f64)] {
                     weighted.weight,
                     tf,
                 )
-                let mut fresh = true
-                if let Some(slot) = map.get(slots, ordinal) {
-                    scores[slot].1 += value
-                    fresh = false
-                }
-                if fresh {
-                    map.insert(mut slots, ordinal, list.len(scores))
-                    list.push(mut scores, (ordinal, 0.0 + value))
-                }
+                sums[index] = Some(option.unwrap_or(sums[index], 0.0) + value)
             }
+            break
         }
     }
-    std.list.sort(mut scores, by_passage)
+    let mut scores: List[(u64, f64)] = list.new()
+    for i in 0u64 .. list.len(sums) {
+        if let Some(score) = sums[i] {
+            list.push(mut scores, (analysis.passages[i].0, score))
+        }
+    }
     take scores
-}
-
-fn by_passage(left: (u64, f64), right: (u64, f64)) -> Order {
-    compare_u64(left.0, right.0)
 }
 
 // Whether a hit of `score` at (`raw`, `passage`) would enter the heap.
