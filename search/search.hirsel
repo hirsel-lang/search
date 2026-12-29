@@ -1029,8 +1029,9 @@ fn decode_kept(
             list.push(mut docs, int.truncate(cur_doc))
         }
     }
-    let mut counts: List[u64] = list.with_capacity(units)
+    let mut counts: List[u64] = list.new()
     if multi {
+        counts = list.with_capacity(units)
         let mut total = 0u64
         for _ in 0u64 .. units {
             let extra = take_varint(b, mut at)?
@@ -1046,16 +1047,12 @@ fn decode_kept(
         if total != n {
             return Error(MigrationFault)
         }
-    } else {
-        list.fill(mut counts, units, 1u64)
     }
     let mut passages: List[u64] = if has_passages {
         let passage_column = take_column(b, n, mut at)?
         column_values(b, passage_column, n)?
     } else {
-        let mut zeros: List[u64] = list.with_capacity(n)
-        list.fill(mut zeros, n, 0u64)
-        take zeros
+        list.new()
     }
     let tf_column = take_column(b, n, mut at)?
     let length_column = take_column(b, n, mut at)?
@@ -1089,10 +1086,22 @@ fn decode_kept(
         if kept {
             list.push(mut r.units, doc)
         }
-        for _ in 0u64 .. counts[u] {
+        let held = if multi {
+            counts[u]
+        } else {
+            1u64
+        }
+        for _ in 0u64 .. held {
             if kept {
                 list.push(mut r.unit_of, unit)
-                list.push(mut r.passages, passages[i])
+                list.push(
+                    mut r.passages,
+                    if has_passages {
+                        passages[i]
+                    } else {
+                        0u64
+                    },
+                )
                 let tf = column_at(b, tf_column, i, mut tf_next)?
                 list.push(mut r.tfs, int.wrapping_add(tf, 1u64))
                 list.push(mut r.lengths, column_at(b, length_column, i, mut length_next)?)
@@ -1100,12 +1109,12 @@ fn decode_kept(
             i += 1
         }
     }
-    Ok(Edges(
-        first_doc: docs[0],
-        first_passage: passages[0],
-        last_doc: docs[units - 1],
-        last_passage: passages[n - 1],
-    ))
+    let (first_passage, last_passage) = if has_passages {
+        (passages[0], passages[n - 1])
+    } else {
+        (0u64, 0u64)
+    }
+    Ok(Edges(first_doc: docs[0], first_passage, last_doc: docs[units - 1], last_passage))
 }
 
 // Ascending tf, then descending length.
