@@ -1969,10 +1969,19 @@ fn project_idle(mut db: store.Db) waits {
     }
 }
 
-// Brute-force BM25 (k1 = 1.2, b = 0.75) over analyzed rows: N, the length
+fn analyzed_ranking(rows: List[Analyzed], query: List[String]) -> List[(u64, u64, f64)] {
+    ranking_under(rows, query, 1.2, 0.75)
+}
+
+// Brute-force BM25 under `k1` and `b` over analyzed rows: N, the length
 // sum and each query term's document frequency over the rows, each row's
 // terms in query order, then score descending and key ascending.
-fn analyzed_ranking(rows: List[Analyzed], query: List[String]) -> List[(u64, u64, f64)] {
+fn ranking_under(
+    rows: List[Analyzed],
+    query: List[String],
+    k1: f64,
+    b: f64,
+) -> List[(u64, u64, f64)] {
     let mut total = 0u64
     for row in rows {
         total += row.length
@@ -1998,7 +2007,7 @@ fn analyzed_ranking(rows: List[Analyzed], query: List[String]) -> List[(u64, u64
     for key in 0u64 .. list.len(rows) {
         let row = view rows[key]
         let size: f64 = float.from_int(row.length)
-        let norm = 1.0 - 0.75 + 0.75 * (size / mean)
+        let norm = 1.0 - b + b * (size / mean)
         let mut score: f64 = 0.0
         let mut matched = false
         for i in 0u64 .. list.len(query) {
@@ -2006,7 +2015,8 @@ fn analyzed_ranking(rows: List[Analyzed], query: List[String]) -> List[(u64, u64
                 if held == query[i] {
                     matched = true
                     let frequency: f64 = float.from_int(tf)
-                    score += weights[i] * (frequency / (frequency / 2.2 + (1.2 / 2.2) * norm))
+                    score += weights[i]
+                        * (frequency / (frequency / (k1 + 1.0) + (k1 / (k1 + 1.0)) * norm))
                 }
             }
         }
@@ -2444,6 +2454,54 @@ fn one_term(take term: String, tf: u64, length: u64) -> Analyzed {
     let mut terms: List[(String, u64)] = list.new()
     list.push(mut terms, (take term, tf))
     Analyzed(length: length, terms: take terms)
+}
+
+/// bug: a block's bound is the score of its row with the most occurrences,
+/// but under a tiny `k1` a row with fewer rounds to a greater score, so the
+/// block is passed over and the best row is lost.
+/// oracle: brute-force BM25 over the rows' own analyses.
+@test
+fn a_block_bound_covers_scores_that_round_up(clock: Clock, random: Random) -> Result[(), ()] waits {
+    let (take opened, docs, text) = open_analyzed(clock, random)
+    let mut db = take opened
+    let mut rows: List[Analyzed] = list.new()
+    for key in 0u64 .. 600 {
+        let tf: u64 = if key == 300 {
+            7
+        } else {
+            9
+        }
+        list.push(mut rows, one_term(string.from("zeta"), tf, 9))
+    }
+    fold_batch(mut db, docs, 0, rows)
+    let ranking = ranking_under(rows, [string.from("zeta")], 1e-15, 0.75)
+    assert(ranking[0].0 == 300)
+    let Seen(
+        take seen,
+    ) = result
+        .unwrap(store.look(
+        result.unwrap(store.reader(db)),
+        store.snapshot(db),
+        None,
+        store.copy_env(text),
+        fn(tx, t) -> Found {
+            search.query(
+                tx,
+                t,
+                "zeta",
+                1,
+                option.unwrap(search.bm25(1e-15, 0.75)),
+                scoped fn(_id: u64) -> bool {
+                    true
+                },
+            )
+        },
+    )) else {
+        fail("search bounds: the look did not run")
+    }
+    assert(exact(result.unwrap(clone(seen.value)), ranking, 1))
+    result.unwrap(store.close(take db))
+    Ok(())
 }
 
 /// bug: a query that opens every generation's posting blocks even when the

@@ -31,6 +31,7 @@ jobs:
         hirsel.ai/search@1/tests/block_max_differential
         hirsel.ai/search@1/tests/bm25_histories
         hirsel.ai/search@1/tests/bm25f_field_boosts_rank_as_hand_counted_analyses
+        hirsel.ai/search@1/tests/a_block_bound_covers_scores_that_round_up
         hirsel.ai/search@1/tests/ceiling_skips_generations
         hirsel.ai/search@1/tests/filtered_top_k
         hirsel.ai/search@1/tests/fuzzy_exact_beats_higher_bm25_one_edit
@@ -64,4 +65,4 @@ jobs:
         hirsel.ai/search@1/search/packed_single_matches_joined_passages
         hirsel.ai/hybrid@1/hybrid/exact_rank_fractions
         hirsel.ai/hybrid@1/hybrid/mixed_encoded_key_ties
-      floors: '{"search --grant Clock --grant Random --grant Tasks --grant Fs": 33, "hybrid --grant Clock --grant Random": 5}'
+      floors: '{"search --grant Clock --grant Random --grant Tasks --grant Fs": 34, "hybrid --grant Clock --grant Random": 5}'

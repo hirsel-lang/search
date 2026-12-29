@@ -3884,12 +3884,25 @@ fn length_norm(scoring: Scoring, length: u64) -> f64 {
     1.0 - scoring.params.b + scoring.params.b * (size / scoring.mean)
 }
 
-// The greatest contribution of a term of `weight` over the pairs of a
-// frontier.
+const ROUNDINGS: f64 = 1.0000000000000036
+
+// A bound on the contributions of a term of `weight` over the pairs that a
+// frontier dominates. It is the greatest of the frontier's own, so equal
+// passages reach it exactly, unless one more occurrence gains less than the
+// contribution's five roundings can lose (each at most 2^-53 relatively):
+// such a pair is raised by 2^-48.
 fn pair_bound(scoring: Scoring, weight: f64, pairs: List[(u64, u64)]) -> f64 {
     let mut most: f64 = 0.0
     for (tf, length) in pairs {
-        let value = contribution(scoring.params, length_norm(scoring, length), weight, tf)
+        let norm = length_norm(scoring, length)
+        let mut value = contribution(scoring.params, norm, weight, tf)
+        let frequency: f64 = float.from_int(tf)
+        let scale = scoring.params.k1 + 1.0
+        let rest = (scoring.params.k1 / scale) * norm
+        if float.gt(scoring.params.k1, 0.0)
+            && float.lt(rest, frequency * (frequency / scale + rest) * (ROUNDINGS - 1.0)) {
+            value *= ROUNDINGS
+        }
         if float.gt(value, most) {
             most = value
         }
@@ -4516,14 +4529,6 @@ fn scoped_query_rarest[K, V](
     )
 }
 
-// A generation's ceiling stands above every score a passage of it can take.
-// Each term's greatest contribution over a Pareto frontier is within a few
-// roundings of the greatest over the pairs it dominates (each of the
-// contribution's five correctly rounded operations errs by at most 2^-53
-// relatively, and the exact contribution grows with tf), so it is raised by
-// 2^-48 before the terms are summed in query order as a passage's score is.
-const CEILING_SLACK: f64 = 1.0000000000000036
-
 // `term`'s TermMeta in generation `g` and the fences of its closed blocks.
 fn term_held[K, V](
     tx: store.Tx,
@@ -4550,7 +4555,8 @@ fn term_held[K, V](
 
 // Each query term's TermMeta in generation `g`, in query order, and the
 // generation's ceiling under `scoring`, None when it holds no query term or
-// lacks a required one.
+// lacks a required one. The terms are summed in query order as a passage's
+// score is, so no passage scores above it.
 fn generation_terms[K, V](
     tx: store.Tx,
     s: Text[K, V],
@@ -4575,7 +4581,7 @@ fn generation_terms[K, V](
                 most = value
             }
         }
-        sum += most * CEILING_SLACK
+        sum += most
         held = true
         list.push(mut metas, Some(take found))
     }

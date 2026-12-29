@@ -46,8 +46,8 @@ fn term_cursor(take found: Option[Held]) -> Result[Cursor, store.Error] {
     ))
 }
 
-// Evaluate the fence's frontier with the query's arithmetic, which keeps
-// its bound exact.
+// Evaluate the fence's frontier with the query's arithmetic, so that ties
+// with its bound can be passed over.
 fn ensure_bound(scoring: Scoring, weight: f64, mut c: Cursor) {
     if c.bounded {
         return
