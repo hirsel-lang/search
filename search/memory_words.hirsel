@@ -35,11 +35,21 @@ fn mix_chunk(hash: u64, chunk: u64) -> u64 noalloc {
 
 // The word's slot, or the free one it would take.
 fn table_place(table: MemoryTable, head: u64, rest: List[u64]) -> u64 noalloc {
+    let mask = list.len(table.slots) - 1
     let mut hash = mix_chunk(0, head)
+    if list.len(rest) == 0 {
+        let mut place = hash & mask
+        loop {
+            let slot = table.slots[place]
+            if slot.value == 0u32 || slot.head == head && slot.rest == 0u32 {
+                return place
+            }
+            place = (place + 1) & mask
+        }
+    }
     for chunk in rest {
         hash = mix_chunk(hash, chunk)
     }
-    let mask = list.len(table.slots) - 1
     let mut place = hash & mask
     loop {
         let slot = table.slots[place]
@@ -52,7 +62,7 @@ fn table_place(table: MemoryTable, head: u64, rest: List[u64]) -> u64 noalloc {
 
 fn same_rest(table: MemoryTable, slot: MemorySlot, rest: List[u64]) -> bool noalloc {
     if slot.rest == 0u32 {
-        return list.len(rest) == 0
+        return false
     }
     let count: u64 = int.widen(slot.rest)
     if table.rests[count - 1] != list.len(rest) {
@@ -141,25 +151,36 @@ fn number_word(mut vocabulary: MemoryVocabulary, head: u64, rest: List[u64]) -> 
     if value != 0u32 {
         return memory_term(value)
     }
-    let Some(take term) = term_of(vocabulary.analyzer, chunk_text(head, rest)) else {
-        // A dropped word may be of any length, so only a short one is kept.
-        if list.len(rest) < 8 {
-            table_insert(mut vocabulary.words, place, head, rest, 1u32)
-        }
-        return Dropped
-    }
     let fresh: u32 = int.narrow(vocabulary.count + 2)
     let mut number = fresh
-    if list.len(vocabulary.analyzer.filters) != 0 {
-        let mut others: List[u64] = list.new()
-        let first = text_chunks(term, mut others)
-        let at = table_place(vocabulary.terms, first, others)
-        let known = vocabulary.terms.slots[at].value
-        if known == 0u32 {
-            table_insert(mut vocabulary.terms, at, first, others, fresh)
+    if list.len(vocabulary.analyzer.filters) == 0 && list.len(vocabulary.analyzer.stop) == 0 {
+        let n = list.len(rest)
+        let last = if n == 0 {
+            head
         } else {
-            number = known
+            rest[n - 1]
         }
+        let length = n * 8 + (8 - int.widen(int.leading_zeros(last)) / 8)
+        if length == 0 || length > vocabulary.analyzer.max_term_bytes {
+            number = 1u32
+        }
+    } else if let Some(take term) = term_of(vocabulary.analyzer, chunk_text(head, rest)) {
+        if list.len(vocabulary.analyzer.filters) != 0 {
+            let mut others: List[u64] = list.new()
+            let first = text_chunks(term, mut others)
+            let at = table_place(vocabulary.terms, first, others)
+            let known = vocabulary.terms.slots[at].value
+            if known == 0u32 {
+                table_insert(mut vocabulary.terms, at, first, others, fresh)
+            } else {
+                number = known
+            }
+        }
+    } else {
+        number = 1u32
+    }
+    if number == 1u32 && list.len(rest) >= 8 {
+        return Dropped
     }
     table_insert(mut vocabulary.words, place, head, rest, number)
     if number == fresh {
@@ -260,11 +281,12 @@ fn plain_end(b: Bytes, at: u64) -> bool noalloc {
     after < 128u8 && word_stops(int.widen(after)) & 128 != 0
 }
 
-// The first chunk of the next word of `text` from `at` on, which moves to the
-// word's end; its other chunks replace `rest`. `at` is the start of the text
-// or the end of a word.
+// Move past a confirmed ASCII separator along with the word. Leave ambiguous
+// boundaries to next_word, starting from the beginning of the word.
 fn next_chunks(text: String, mut at: u64, mut rest: List[u64]) -> Option[u64] {
-    list.truncate(mut rest, 0)
+    if list.len(rest) != 0 {
+        list.truncate(mut rest, 0)
+    }
     let b = string.as_bytes(text)
     let mut end = at
     let mut chunk = chunk_at(b, end)
@@ -287,7 +309,7 @@ fn next_chunks(text: String, mut at: u64, mut rest: List[u64]) -> Option[u64] {
         if !plain_end(b, end) {
             return other_chunks(text, mut at, mut rest)
         }
-        at = end
+        at = order.min(end + 1, list.len(b))
         return Some(folded & chunk_mask(stops))
     }
     loop {
@@ -303,7 +325,7 @@ fn next_chunks(text: String, mut at: u64, mut rest: List[u64]) -> Option[u64] {
                 list.truncate(mut rest, 0)
                 return other_chunks(text, mut at, mut rest)
             }
-            at = end
+            at = order.min(end + 1, list.len(b))
             return Some(folded)
         }
     }

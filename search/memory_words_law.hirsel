@@ -1,0 +1,44 @@
+@test
+fn memory_terms_follow_tokenizer() -> Result[(), ()] {
+    let mut text = string.from("o'clock 1,000 foo.bar a_b :x\tCAFÉ_Æ ς.δ α, 𐐀 a\u{301}  b! ")
+    for n in 1u64 .. 73 {
+        string.push_repeat(mut text, "A", n)
+        string.push(mut text, ",  ")
+    }
+    let mut repeated = clone(text)
+    string.push(mut repeated, text)
+    for analyzer in [
+        tokenizer([]),
+        tokenizer(["b", "aaaaaaaa"]),
+        filtered(tokenizer([]), AsciiFold),
+    ] {
+        for limit in [0u64, 7u64, 8u64, 9u64, 16u64, 17u64, 64u64, 80u64] {
+            let t = max_term_bytes(clone(analyzer), limit)
+            let expected = tokenize(t, repeated)
+            let mut vocab = memory_vocabulary(t)
+            let mut seen: List[String] = list.new()
+            let mut at = 0u64
+            let mut next = 0u64
+            let mut rest: List[u64] = list.new()
+            while let Some(head) = next_chunks(repeated, mut at, mut rest) {
+                let Known(id) = number_word(mut vocab, head, rest) else {
+                    continue
+                }
+                let Some(take term) = term_of(t, chunk_text(head, rest)) else {
+                    fail("numbered a dropped word")
+                }
+                assert(expected[next] == term)
+                if id == list.len(seen) {
+                    for prior in seen {
+                        assert(prior != term)
+                    }
+                    list.push(mut seen, take term)
+                }
+                assert(seen[id] == expected[next])
+                next += 1
+            }
+            assert(next == list.len(expected))
+        }
+    }
+    Ok(())
+}

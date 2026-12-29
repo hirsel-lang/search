@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/search",
-    version: "1.1.5",
+    version: "1.1.6",
     min_hirsel: "0.5.2",
     description: Some("BM25, BM25F, fuzzy and prefix matching, and snippets over Store tables."),
     topics: Some(["search", "full-text", "bm25", "store", "retrieval"]),
@@ -53,6 +53,7 @@ pkg_v1.Package(
         sources: [
             ("merge_law.hirsel", "search"),
             ("heap_law.hirsel", "search"),
+            ("memory_words_law.hirsel", "search"),
             ("filter_law.hirsel", "search"),
             ("tests.hirsel", "tests"),
             ("memory_law.hirsel", "tests"),
