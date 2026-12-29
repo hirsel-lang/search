@@ -323,6 +323,9 @@ fn next_word(text: String, mut at: u64, mut word: String) -> Option[(u64, u64)] 
             }
             if prior == Hebrew && kind == Quote {
                 push_folded(mut word, scalar)
+                prior = Single
+                at = next
+                continue
             }
         }
         if !linked {
