@@ -135,8 +135,8 @@ the old records) and let it rebuild.
 ### Posting blocks
 
 A term's postings in a generation are in (key, passage) order, packed in
-blocks of at most 128 keys and 1,024 postings whose encoded value fits a
-4,096-byte leaf page (a block of one posting may exceed it). A block holds:
+blocks of at most 128 keys and 256 postings whose encoded value is at most
+896 bytes, so the store keeps it inline. A block holds:
 LEB128 counts of its keys and postings; each key as the bytes it shares
 with the previous key, its remaining bytes and its posting count; then
 three patched frame-of-reference (PFOR) columns, each a width byte, a
@@ -144,9 +144,9 @@ LEB128 base, a LEB128 exception count, the low `width` bits of every value
 less the base, then each exception as a 2-byte little-endian index and the
 LEB128 bits above `width`. The width is the one that makes the column
 smallest, counting the exceptions it leaves, the wider on a tie, so one
-outlier costs its own exception rather than widening all 1,024 postings:
-a column of 9-bit values with one 30-bit value packs in about 1,160 bytes,
-not 3,843. The columns are the passage (the ordinal where
+outlier costs its own exception rather than widening all 256 postings:
+a column of 9-bit values with one 30-bit value packs in about 296 bytes,
+not 963. The columns are the passage (the ordinal where
 a posting opens its key, else its gap past the previous passage less one),
 the term frequency less one, and the passage's token count. A reader under
 a `Filter` decodes keys and passages whole and the other two columns only
@@ -159,9 +159,9 @@ It also says whether blocks closed before it. A term whose postings fit one
 block therefore owns exactly one row. A larger term's closed blocks go to
 `name.blocks`, and its `name.fences` row holds fences over them in posting
 order, each the last key and passage of a run of blocks, how many blocks the
-run holds and their frontier. A fences row fits one 4,096-byte page: when
-the fences outgrow it, the neighbors covering the fewest blocks merge,
-their frontiers bounded together. Only the open block grows, so a fold
+run holds and their frontier. A fences row of several fences is at most
+896 bytes: when the fences outgrow it, the neighbors covering the fewest
+blocks merge, their frontiers bounded together. Only the open block grows, so a fold
 page rewrites a term's fences only when one of its blocks closes; a merge,
 which writes a fresh generation, writes a term that one block holds in its
 TermMeta alone.
