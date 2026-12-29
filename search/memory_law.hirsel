@@ -55,7 +55,7 @@ fn memory_text(word: u64) -> String {
     }
 }
 
-fn memory_corpus(mut state: u64, documents: u64) -> MemoryCorpus {
+fn memory_corpus(mut state: u64, documents: u64, repeated: bool) -> MemoryCorpus {
     let mut counts = std.list.filled(documents * MEMORY_FIELDS * MEMORY_WORDS, 0u64)
     let mut builder = option
         .unwrap(search.memory_builder(
@@ -67,8 +67,23 @@ fn memory_corpus(mut state: u64, documents: u64) -> MemoryCorpus {
         let mut texts: List[String] = list.new()
         for field in 0u64 .. MEMORY_FIELDS {
             let mut text = string.new()
-            for _ in 0u64 .. memory_draw(mut state, 3 + field * 9) {
-                let word = memory_word(mut state)
+            let long = field == 0 && memory_draw(mut state, 10) == 0
+            // Lengths 164 to 167 are stored as 152, so a field that repeats one
+            // word scores above what its stored length allows a whole field.
+            let length = if repeated && long {
+                164 + memory_draw(mut state, 4)
+            } else if repeated {
+                memory_draw(mut state, 2) * (1 - field)
+            } else {
+                memory_draw(mut state, 3 + field * 9)
+            }
+            let only = memory_draw(mut state, 3)
+            for _ in 0u64 .. length {
+                let word = if repeated {
+                    only
+                } else {
+                    memory_word(mut state)
+                }
                 counts[(doc * MEMORY_FIELDS + field) * MEMORY_WORDS + word] += 1
                 let spelled = memory_text(word)
                 let gap = ["-", ", ", " — ", "\n        "][memory_draw(mut state, 4)]
@@ -90,6 +105,18 @@ fn memory_corpus(mut state: u64, documents: u64) -> MemoryCorpus {
         holding: take holding,
         index: search.memory_index(take builder),
     )
+}
+
+// Lucene and Tantivy keep a length from 24 on as 24 and the top four bits of the rest.
+fn stored_length(length: u64) -> u64 {
+    if length < 24 {
+        return length
+    }
+    let mut unit = 1u64
+    while (length - 24) / unit > 15 {
+        unit *= 2
+    }
+    24 + (length - 24) / unit * unit
 }
 
 // BM25 from its definition, None where `doc` does not match.
@@ -119,7 +146,7 @@ fn memory_model(
             for each in 0u64 .. MEMORY_WORDS {
                 length += c.counts[(doc * MEMORY_FIELDS + field) * MEMORY_WORDS + each]
             }
-            let size: f64 = float.from_int(length)
+            let size: f64 = float.from_int(stored_length(length))
             let norm = 1.2 * (0.25 + 0.75 * size / (lengths[field] / n))
             let boost: f64 = if field == 0 {
                 2.0
@@ -207,8 +234,12 @@ fn check_memory_query(c: MemoryCorpus, clauses: List[(u64, u64)], k: u64) {
 @test
 fn memory_index_matches_plain_bm25() -> Result[(), ()] {
     let mut state = 20261227u64
+    for _ in 0u64 .. 100 {
+        let c = memory_corpus(mut state, 30, true)
+        check_memory_query(c, [(1, 0), (1, 1), (1, 2)], 1)
+    }
     for documents in [0u64, 1u64, 3u64, 40u64, 127u64, 128u64, 129u64, 300u64, 520u64, 1500u64] {
-        let c = memory_corpus(mut state, documents)
+        let c = memory_corpus(mut state, documents, false)
         for round in 0u64 .. 24 {
             let mut clauses: List[(u64, u64)] = list.new()
             for _ in 0u64 .. 1 + memory_draw(mut state, 5) {

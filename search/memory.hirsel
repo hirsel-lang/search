@@ -155,6 +155,8 @@ pub fn memory_index(take builder: MemoryBuilder) -> MemoryIndex {
             let length: f32 = float.from_int(tantivy_fieldnorm(id))
             list.push(mut norms, k1 * (1.0f32 - b + b * length / mean))
         }
+        // Tantivy's bound. A stored length is rounded down, so a field that
+        // repeats one word can score above it, and raises it below.
         list.push(mut ceilings, saturation(2013265944u32, norms[field * 256 + 255]))
     }
     let mut starts: List[u64] = std.list.filled(slots + 1, 0u64)
@@ -179,7 +181,11 @@ pub fn memory_index(take builder: MemoryBuilder) -> MemoryIndex {
             let at = next[slot]
             next[slot] = at + 1
             docs[at] = doc
-            saturations[at] = saturation(found.frequency, norm)
+            let score = saturation(found.frequency, norm)
+            saturations[at] = score
+            if float.gt(score, ceilings[text % fields]) {
+                ceilings[text % fields] = score
+            }
             if found.frequency >= 255u32 {
                 list.push(mut frequent, (slot, at, saturation(0xffffffffu32, norm)))
             }
