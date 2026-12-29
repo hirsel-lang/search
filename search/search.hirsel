@@ -4812,17 +4812,27 @@ fn keep_hit[K](
                         cur.ord_score == ord_score
                             && (cur.word > word || (cur.word == word && cur.passage > passage))
                     ) {
-                    best.entries[entry_slot] = Some(
-                        Hit(key: take key, passage: passage, score: score),
-                    )
-                    best.order[heap_idx] = HeapKey(
+                    best.entries[
+                        entry_slot
+                    ] = Some(Hit(key: take key, passage: passage, score: score))
+                    best.order[
+                        heap_idx
+                    ] = HeapKey(
                         ord_score: ord_score,
                         word: word,
                         passage: passage,
                         slot: entry_slot,
                     )
                     if best.heapified {
-                        best.row_pos = sink_general(mut best.order, best.var_raws, false, mut best.pos, heap_idx, n)
+                        best
+                            .row_pos = sink_general(
+                            mut best.order,
+                            best.var_raws,
+                            false,
+                            mut best.pos,
+                            heap_idx,
+                            n,
+                        )
                         if heap_idx == 0 {
                             best.min_score = key_to_score(best.order[0].ord_score)
                         }
@@ -4862,12 +4872,9 @@ fn keep_hit[K](
                     best.has_row = false
                 }
                 best.entries[slot] = Some(Hit(key: take key, passage: passage, score: score))
-                best.order[0] = HeapKey(
-                    ord_score: ord_score,
-                    word: word,
-                    passage: passage,
-                    slot: slot,
-                )
+                best.order[
+                    0
+                ] = HeapKey(ord_score: ord_score, word: word, passage: passage, slot: slot)
                 let landed = sink_general(mut best.order, best.var_raws, false, mut best.pos, 0, n)
                 best.min_score = key_to_score(best.order[0].ord_score)
                 if is_per_row {
@@ -5252,15 +5259,7 @@ fn offer_passages[K](
             if let Excluded = member {
                 continue
             }
-            keep_hit(
-                mut best,
-                k,
-                raw_key(clone(raw)),
-                take key,
-                passage,
-                score,
-                take member,
-            )
+            keep_hit(mut best, k, raw_key(clone(raw)), take key, passage, score, take member)
         }
     }
     Ok(())
@@ -6367,7 +6366,7 @@ fn ranked_hits[K](take best: HitHeap[K]) -> List[Hit[K]] {
         var_raws: var_raws,
         has_variable: has_variable,
         heapified: heapified,
-        ..
+        ..,
     ) = take best
     let mut no_pos: List[u64] = list.new()
     let n = list.len(sorted)

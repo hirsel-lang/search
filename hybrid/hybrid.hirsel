@@ -854,7 +854,9 @@ pub fn query[K, V](
                 Ok(PerRow)
             },
         ),
-        Only(_) => search.query_groups(
+        Only(
+            _,
+        ) => search.query_groups(
             tx,
             s,
             text,
@@ -956,10 +958,7 @@ fn record_nearest[K](
             if list.len(var_raws) != 0 {
                 list.push(mut var_raws, Word(w))
             }
-            list.push(
-                mut rows,
-                Row(key: Some(take row), passage: 0, lexical: 0, vector: rank),
-            )
+            list.push(mut rows, Row(key: Some(take row), passage: 0, lexical: 0, vector: rank))
             if is_calibrated {
                 list.push(mut lex_scores, 0.0)
                 list.push(mut vec_scores, score)
@@ -989,10 +988,7 @@ fn record_nearest[K](
                 }
                 list.push(mut row_words, 0u64)
                 list.push(mut var_raws, Variable(replace(mut encoded, list.new())))
-                list.push(
-                    mut rows,
-                    Row(key: Some(take row), passage: 0, lexical: 0, vector: rank),
-                )
+                list.push(mut rows, Row(key: Some(take row), passage: 0, lexical: 0, vector: rank))
                 if is_calibrated {
                     list.push(mut lex_scores, 0.0)
                     list.push(mut vec_scores, score)
@@ -1058,12 +1054,7 @@ fn finish_calibrated[K](
         let l = calibrated(rows[slot].lexical != 0, lex_scores[slot], low, high)
         let v = calibrated(rows[slot].vector != 0, vec_scores[slot], near_low, near_high)
         let score = lexical * l + nearer * v
-        let cand = RankKey(
-            num: score_key(score),
-            den: 1,
-            word: row_words[slot],
-            slot: slot,
-        )
+        let cand = RankKey(num: score_key(score), den: 1, word: row_words[slot], slot: slot)
         admit_rank(mut top, k, cand, wide, var_raws, mut scratch)
     }
     finish_rank(mut top, k, wide, var_raws, mut scratch)
@@ -1157,12 +1148,17 @@ fn combine[K](
                 list.push(mut var_raws, Word(w))
             }
         } else {
-            insert_var_lexical(mut slots, mut row_words, mut var_raws, mut encoded, fresh, rank, count)
+            insert_var_lexical(
+                mut slots,
+                mut row_words,
+                mut var_raws,
+                mut encoded,
+                fresh,
+                rank,
+                count,
+            )
         }
-        list.push(
-            mut rows,
-            Row(key: Some(take row), passage: passage, lexical: rank, vector: 0),
-        )
+        list.push(mut rows, Row(key: Some(take row), passage: passage, lexical: rank, vector: 0))
         if is_calibrated {
             list.push(mut lex_scores, score)
             list.push(mut vec_scores, 0.0)
@@ -1278,7 +1274,10 @@ fn combine[K](
             }
             take hits
         },
-        Calibrated(lexical, nearer) => finish_calibrated(
+        Calibrated(
+            lexical,
+            nearer,
+        ) => finish_calibrated(
             mut rows,
             row_words,
             var_raws,

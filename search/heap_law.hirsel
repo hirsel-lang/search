@@ -34,15 +34,7 @@ fn check_heap(k: u64, rows: bool) {
         } else {
             Group("\(key % 23)")
         }
-        keep_hit(
-            mut best,
-            k,
-            raw_key(take raw),
-            key,
-            passage,
-            float.from_int(score),
-            take member,
-        )
+        keep_hit(mut best, k, raw_key(take raw), key, passage, float.from_int(score), take member)
         let mut grouped = 0u64
         for slot in 0u64 .. list.len(best.order) {
             if best.heapified && slot > 0 {

@@ -1115,7 +1115,8 @@ fn block_max_generation[K, V](
                                         s.derived.primary,
                                         key,
                                         mut key_buf,
-                                    ) ?=> Decode
+                                    )
+                                        ?=> Decode
                                     let member = qualify(decoded, passage)?
                                     if (
                                         match member {
