@@ -627,7 +627,7 @@ fn generation_doc_keys[K, V](
                 && list.compare_bytes(doc_key(chunk, 0), keys[list.len(keys) - 1]) != Greater {
                 fail("search integrity: doc dictionary keys are out of order across chunks")
             }
-            for i in 0u64 .. list.len(chunk.ends) {
+            for i in 0u64 .. doc_count(chunk) {
                 list.push(mut keys, clone(doc_key(chunk, i)))
             }
             expected_chunk += 1u32
@@ -1031,4 +1031,55 @@ fn packed_phrases_match_decoded_positions() -> Result[(), ()] {
 // The terms and prefix `t` gives a prefix query's `text`.
 pub fn prefix_form(t: Tokenizer, text: String) -> (List[String], Option[String]) {
     prefix_terms(t, text)
+}
+
+// Exercise every shared prefix length, byte carries, partial chunks and
+// the transition to a variable-width key after an eight-byte prefix.
+@test
+fn doc_chunk_prefixes_and_faults() -> Result[(), ()] {
+    let mut keys: List[Bytes] = list.new()
+    for i in 0u64 .. int.widen(DOC_CHUNK) {
+        let n = if i < 24 {
+            232u64 + i
+        } else if i < 31 {
+            1u64 << (8 * (i - 23))
+        } else {
+            0xffffffffffffffffu64
+        }
+        let mut raw: Bytes = list.new()
+        list.put_word_be(mut raw, n)
+        list.push(mut keys, take raw)
+        let packed = pack_doc_chunk(keys)
+        let decoded = result.unwrap(unpack_doc_chunk(packed))
+        assert(doc_count(decoded) == i + 1)
+        for j in 0u64 .. i + 1 {
+            assert(doc_key(decoded, j) == keys[j])
+        }
+    }
+    for left in keys {
+        for right in keys {
+            assert(compare_doc_keys(left, right) == list.compare_bytes(left, right))
+        }
+    }
+    let mut packed = pack_doc_chunk(keys)
+    for end in 0u64 .. list.len(packed) {
+        assert(result.is_err(unpack_doc_chunk(list.slice(packed, 0, end))))
+    }
+    list.push(mut packed, 0u8)
+    assert(result.is_err(unpack_doc_chunk(packed)))
+    assert(result.is_err(unpack_doc_chunk(pack_doc_chunk([b"abcdefgh", b"abcdefgh"]))))
+    assert(result.is_err(unpack_doc_chunk(pack_doc_chunk([b"abcdefgh", b"abcdefgg"]))))
+    let mixed: List[Bytes] = [b"abcdefgh", b"abcdefgi", b"abcdefgij", b"z"]
+    let decoded = result.unwrap(unpack_doc_chunk(pack_doc_chunk(mixed)))
+    assert(doc_count(decoded) == list.len(mixed))
+    for j in 0u64 .. list.len(mixed) {
+        assert(doc_key(decoded, j) == mixed[j])
+        for raw in mixed {
+            assert(compare_doc_keys(mixed[j], raw) == list.compare_bytes(mixed[j], raw))
+        }
+    }
+    // A non-minimal varint for the second prefix is still a valid length.
+    let other = result.unwrap(unpack_doc_chunk(b"\x02\x00\x08abcdefgh\x87\x00\x01i"))
+    assert(doc_key(other, 1) == b"abcdefgi")
+    Ok(())
 }

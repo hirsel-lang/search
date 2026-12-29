@@ -161,7 +161,7 @@ fn resolve_doc[K, V](
     let chunk_idx = doc_id / DOC_CHUNK
     let offset: u64 = int.widen(doc_id % DOC_CHUNK)
     if let Some(keys) = map.get(doc_cache, chunk_idx) {
-        if offset >= list.len(keys.ends) {
+        if offset >= doc_count(keys) {
             return Error(MigrationFault)
         }
         return Ok(clone(doc_key(keys, offset)))
@@ -171,7 +171,7 @@ fn resolve_doc[K, V](
         return Error(MigrationFault)
     }
     let keys = unpack_doc_chunk(packed)?
-    if offset >= list.len(keys.ends) {
+    if offset >= doc_count(keys) {
         return Error(MigrationFault)
     }
     let raw = clone(doc_key(keys, offset))
@@ -494,6 +494,7 @@ fn block_max_generation[K, V](
     let mut ready: List[bool] = list.new()
     list.fill(mut ready, all, false)
     let mut doc_cache: Map[u32, DocKeys] = map.new()
+    let may_mask = at + 1 < list.len(generations) || !std.set.is_empty(tail)
     // The last docID asked about masking, and its answer.
     let mut mask_doc = 0u32
     let mut mask_answer: Option[bool] = None
@@ -778,7 +779,7 @@ fn block_max_generation[K, V](
                                 let mut hidden = false
                                 if mask_answer != None && mask_doc == doc {
                                     hidden = option.unwrap(mask_answer)
-                                } else {
+                                } else if may_mask {
                                     hidden = masked(
                                         tx,
                                         s,
@@ -802,7 +803,9 @@ fn block_max_generation[K, V](
                                             Individual | PerRow | Group(_) => true
                                         }
                                     ) {
-                                        let tie_key: Bytes = clone(key)
+                                        if list.len(best.hits) + 1 >= k {
+                                            resolved_low = Some((clone(key), passage))
+                                        }
                                         keep_hit(
                                             mut best,
                                             k,
@@ -817,9 +820,6 @@ fn block_max_generation[K, V](
                                                 id: 0,
                                             ),
                                         )
-                                        if list.len(best.hits) == k {
-                                            resolved_low = Some((take tie_key, passage))
-                                        }
                                     }
                                 }
                             }

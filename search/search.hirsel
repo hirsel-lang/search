@@ -397,10 +397,18 @@ fn compare_u64(left: u64, right: u64) -> Order {
     }
 }
 
+fn compare_doc_keys(a: Bytes, b: Bytes) -> Order {
+    if list.len(a) == 8 && list.len(b) == 8 {
+        compare_u64(list.word_be(a, 0), list.word_be(b, 0))
+    } else {
+        list.compare_bytes(a, b)
+    }
+}
+
 // Whether (raw, passage) comes before (other, other_passage): key bytes
 // first, then passage.
 fn precedes(raw: Bytes, passage: u64, other: Bytes, other_passage: u64) -> bool {
-    let order = list.compare_bytes(raw, other)
+    let order = compare_doc_keys(raw, other)
     order == Less || (order == Equal && passage < other_passage)
 }
 
@@ -2618,13 +2626,25 @@ fn pack_doc_chunk(keys: List[Bytes]) -> Bytes {
     take out
 }
 
-// A document chunk's keys end to end in `data`, key `i` ending at `ends[i]`.
+// The keys of a nonempty chunk, concatenated. For eight-byte keys the
+// boundaries are implicit, otherwise key i ends at ends[i].
 type DocKeys {
     data: Bytes,
     ends: List[u64]
 }
 
+fn doc_count(keys: DocKeys) -> u64 noalloc {
+    if list.is_empty(keys.ends) {
+        list.len(keys.data) / 8
+    } else {
+        list.len(keys.ends)
+    }
+}
+
 fn doc_key(keys: DocKeys, i: u64) -> View[Bytes] in keys noalloc {
+    if list.is_empty(keys.ends) {
+        return list.slice(keys.data, i * 8, i * 8 + 8)
+    }
     let start = if i == 0 {
         0u64
     } else {
@@ -2633,11 +2653,51 @@ fn doc_key(keys: DocKeys, i: u64) -> View[Bytes] in keys noalloc {
     list.slice(keys.data, start, keys.ends[i])
 }
 
+// A chunk of eight-byte keys can reconstruct each prefix and check key order
+// in a single word. Any other layout goes through the general decoder.
+fn word_doc_chunk(b: Bytes, start: u64, count: u64) -> Option[DocKeys] {
+    if list.len(b) - start < 10 || b[start] != 0 || b[start + 1] != 8 {
+        return None
+    }
+    let mut at = start + 10
+    let mut previous: u64 = list.word_be(b, start + 2)
+    let mut data = std.list.filled(count * 8, 0u8)
+    list.set_word_be(mut data, 0, previous)
+    for i in 1u64 .. count {
+        if list.len(b) - at < 3 {
+            return None
+        }
+        let shared: u64 = int.widen(b[at])
+        let suffix: u64 = int.widen(b[at + 1])
+        if shared >= 8 || shared + suffix != 8 || suffix + 2 > list.len(b) - at {
+            return None
+        }
+        at += suffix + 2
+        // The last word ending at the suffix includes up to seven bytes
+        // of earlier input. Keep only the suffix in its low bytes.
+        let mask = 0xffffffffffffffffu64 >> (shared * 8)
+        let tail: u64 = list.word_be(b, at - 8)
+        let key = (previous & ~mask) | (tail & mask)
+        if key <= previous {
+            return None
+        }
+        list.set_word_be(mut data, i * 8, key)
+        previous = key
+    }
+    if at != list.len(b) {
+        return None
+    }
+    Some(DocKeys(data: take data, ends: list.new()))
+}
+
 fn unpack_doc_chunk(b: Bytes) -> Result[DocKeys, store.Error] {
     let mut at = 0u64
     let count = take_varint(b, mut at)?
     if count == 0 || count > int.widen(DOC_CHUNK) || count > list.len(b) {
         return Error(MigrationFault)
+    }
+    if let Some(take words) = word_doc_chunk(b, at, count) {
+        return Ok(take words)
     }
     let mut data: Bytes = list.with_capacity(2 * list.len(b))
     let mut ends: List[u64] = list.with_capacity(count)
@@ -2690,7 +2750,7 @@ fn assign_doc_ids[K, V](
             return Error(MigrationFault)
         }
         let keys = unpack_doc_chunk(packed)?
-        let count = list.len(keys.ends)
+        let count = doc_count(keys)
         if count != int.widen(offset) {
             return Error(MigrationFault)
         }
@@ -3701,7 +3761,7 @@ fn ranked[K](left: RankedHit[K], right: RankedHit[K]) -> Order {
     } else if float.lt(left.hit.score, right.hit.score) {
         Greater
     } else {
-        let order = list.compare_bytes(left.raw, right.raw)
+        let order = compare_doc_keys(left.raw, right.raw)
         if order != Equal {
             order
         } else {
