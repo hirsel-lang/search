@@ -549,10 +549,10 @@ fn term_run[K, V](
         }
         if start > 0
             && !precedes_doc(
-                run.units[run.unit_of[start - 1]],
-                run.passages[start - 1],
-                run.units[run.unit_of[start]],
-                run.passages[start],
+                run_doc(run, start - 1),
+                run_passage(run, start - 1),
+                run_doc(run, start),
+                run_passage(run, start),
             ) {
             fail("search integrity: blocks are out of posting order")
         }
@@ -586,10 +586,10 @@ fn term_run[K, V](
     }
     if opened > 0
         && !precedes_doc(
-            run.units[run.unit_of[opened - 1]],
-            run.passages[opened - 1],
-            run.units[run.unit_of[opened]],
-            run.passages[opened],
+            run_doc(run, opened - 1),
+            run_passage(run, opened - 1),
+            run_doc(run, opened),
+            run_passage(run, opened),
         ) {
         fail("search integrity: the open block precedes a closed one")
     }
@@ -737,14 +737,14 @@ pub fn check_integrity[K, V](tx: store.Tx, s: Text[K, V]) -> Result[(), store.Er
                 fail("search integrity: a TermMeta holds no posting")
             }
             for i in 0u64 .. run_len(run) {
-                let doc_id: u64 = int.widen(run.units[run.unit_of[i]])
+                let doc_id: u64 = int.widen(run_doc(run, i))
                 if doc_id >= list.len(doc_keys) {
                     fail(
                         "search integrity: a posting docID lies past the generation's doc dictionary",
                     )
                 }
                 let raw = view doc_keys[doc_id]
-                let line = posting_line(key.1, raw, run.passages[i], run.tfs[i], run.lengths[i])
+                let line = posting_line(key.1, raw, run_passage(run, i), run.tfs[i], run.lengths[i])
                 if std.set.contains(owned, raw) {
                     list.push(mut live, clone(line))
                     let count = std.map.get_or(frequency, key.1, 0u64)
@@ -1038,11 +1038,14 @@ pub fn prefix_form(t: Tokenizer, text: String) -> (List[String], Option[String])
 @test
 fn doc_chunk_prefixes_and_faults() -> Result[(), ()] {
     let mut keys: List[Bytes] = list.new()
-    for i in 0u64 .. int.widen(DOC_CHUNK) {
+    let max_chunk: u64 = int.widen(DOC_CHUNK)
+    for i in 0u64 .. max_chunk {
         let n = if i < 24 {
             232u64 + i
         } else if i < 31 {
             1u64 << (8 * (i - 23))
+        } else if i + 1 < max_chunk {
+            (1u64 << 56) + (i - 30)
         } else {
             0xffffffffffffffffu64
         }

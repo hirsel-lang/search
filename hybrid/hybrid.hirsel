@@ -193,64 +193,280 @@ fn compare_fraction(a: Fraction, b: Fraction, mut scratch: Scratch) -> Order {
     compare(scratch.left, scratch.right)
 }
 
-// Sinks the element at `start` within `rows[..end]` so the worst element under
-// `worse` stays at the root.
-fn sink[T](mut rows: List[T], start: u64, end: u64, worse: scoped fn(T, T) -> bool) {
+// Compact ranking entry shared by `fuse`, `Rrf`, and `Calibrated`.
+// When `den != 0`, the score is the exact fraction `num / den` (or
+// `(score_key(f64), 1)` for calibrated scores). When `den == 0`, `num`
+// indexes `wide` for exact fractions whose components exceed 64 bits.
+type RankKey {
+    num: u64,
+    den: u64,
+    word: u64,
+    slot: u64
+}
+
+fn score_key(x: f64) -> u64 noalloc {
+    let bits = float.to_bits64(x)
+    if (bits & 9223372036854775807u64) == 0 {
+        return 9223372036854775808u64
+    }
+    if (bits & 9223372036854775808u64) != 0 {
+        bits ^ 18446744073709551615u64
+    } else {
+        bits ^ 9223372036854775808u64
+    }
+}
+
+fn limbs_to_nat(x: Limbs) -> Nat {
+    let mut out: Nat = list.with_capacity(3)
+    if x[2] != 0 {
+        list.push(mut out, x[0])
+        list.push(mut out, x[1])
+        list.push(mut out, x[2])
+    } else if x[1] != 0 {
+        list.push(mut out, x[0])
+        list.push(mut out, x[1])
+    } else if x[0] != 0 {
+        list.push(mut out, x[0])
+    }
+    take out
+}
+
+fn word_table_shape(count: u64) -> (u64, u64) noalloc {
+    let target = if count > 9223372036854775807u64 {
+        9223372036854775808u64
+    } else if count * 2 < 16 {
+        16
+    } else {
+        count * 2
+    }
+    let mut cap = 16u64
+    let mut bits = 4u64
+    while cap < target && bits < 63 {
+        cap *= 2
+        bits += 1
+    }
+    (cap, 64 - bits)
+}
+
+fn compare_wide_rank(
+    a: RankKey,
+    b: RankKey,
+    wide: List[(Nat, Nat)],
+    mut scratch: Scratch,
+) -> Order {
+    if a.den != 0 {
+        multiply(mut scratch.left, nat(a.num, 0), wide[b.num].1)
+        multiply(mut scratch.right, wide[b.num].0, nat(a.den, 0))
+    } else if b.den != 0 {
+        multiply(mut scratch.left, wide[a.num].0, nat(b.den, 0))
+        multiply(mut scratch.right, nat(b.num, 0), wide[a.num].1)
+    } else {
+        multiply(mut scratch.left, wide[a.num].0, wide[b.num].1)
+        multiply(mut scratch.right, wide[b.num].0, wide[a.num].1)
+    }
+    compare(scratch.left, scratch.right)
+}
+
+fn rank_worse_slow(
+    a: RankKey,
+    b: RankKey,
+    wide: List[(Nat, Nat)],
+    var_raws: List[search.RawKey],
+    mut scratch: Scratch,
+) -> bool {
+    let cmp = if a.den != 0 && b.den != 0 {
+        let (lh, ll) = int.mul_wide(a.num, b.den)
+        let (rh, rl) = int.mul_wide(b.num, a.den)
+        if lh != rh {
+            if lh < rh {
+                Less
+            } else {
+                Greater
+            }
+        } else if ll != rl {
+            if ll < rl {
+                Less
+            } else {
+                Greater
+            }
+        } else {
+            Equal
+        }
+    } else {
+        compare_wide_rank(a, b, wide, mut scratch)
+    }
+    match cmp {
+        Less => true,
+        Greater => false,
+        Equal => if list.len(var_raws) == 0 {
+            a.word > b.word
+        } else {
+            search.compare_raw_keys(var_raws[a.slot], var_raws[b.slot]) == Greater
+        },
+    }
+}
+
+// Single min-heap sink loop for `fuse`, `Rrf`, and `Calibrated` using hole
+// movement and no function-pointer comparison.
+fn sink_rank(
+    mut heap: List[RankKey],
+    start: u64,
+    end: u64,
+    wide: List[(Nat, Nat)],
+    var_raws: List[search.RawKey],
+    mut scratch: Scratch,
+) {
+    let fast = list.len(wide) == 0 && list.len(var_raws) == 0
+    let item = heap[start]
     let mut root = start
     let half = end / 2
     while root < half {
         let mut child = 2 * root + 1
-        if child + 1 < end && worse(rows[child + 1], rows[child]) {
-            child += 1
+        let mut c = heap[child]
+        if child + 1 < end {
+            let r = heap[child + 1]
+            let right_worse = if fast {
+                let (lh, ll) = int.mul_wide(r.num, c.den)
+                let (rh, rl) = int.mul_wide(c.num, r.den)
+                if lh != rh {
+                    lh < rh
+                } else if ll != rl {
+                    ll < rl
+                } else {
+                    r.word > c.word
+                }
+            } else {
+                rank_worse_slow(r, c, wide, var_raws, mut scratch)
+            }
+            if right_worse {
+                child += 1
+                c = r
+            }
         }
-        if !worse(rows[child], rows[root]) {
-            return
+        let child_worse = if fast {
+            let (lh, ll) = int.mul_wide(c.num, item.den)
+            let (rh, rl) = int.mul_wide(item.num, c.den)
+            if lh != rh {
+                lh < rh
+            } else if ll != rl {
+                ll < rl
+            } else {
+                c.word > item.word
+            }
+        } else {
+            rank_worse_slow(c, item, wide, var_raws, mut scratch)
         }
-        list.swap(mut rows, root, child)
+        if !child_worse {
+            break
+        }
+        heap[root] = c
         root = child
     }
+    if root != start {
+        heap[root] = item
+    }
 }
 
-// Cuts `rows` to its `k` best rows under `worse`, best first. Its first `k`
-// rows are kept as a heap with the worst of them at the root, then sorted
-// in place by heapsort.
-fn keep_first[T](mut rows: List[T], k: u64, worse: scoped fn(T, T) -> bool) {
-    let n = list.len(rows)
-    if k == 0 {
-        list.clear(mut rows)
+fn admit_rank(
+    mut top: List[RankKey],
+    k: u64,
+    cand: RankKey,
+    wide: List[(Nat, Nat)],
+    var_raws: List[search.RawKey],
+    mut scratch: Scratch,
+) {
+    let held = list.len(top)
+    if held < k {
+        list.push(mut top, cand)
+        if held + 1 == k && k > 1 {
+            let mut root = k / 2
+            while root != 0 {
+                root -= 1
+                sink_rank(mut top, root, k, wide, var_raws, mut scratch)
+            }
+        }
         return
     }
-    let keep = order.min(k, n)
-    if keep > 1 {
-        let mut root = keep / 2
-        while root != 0 limit keep {
-            root -= 1
-            sink(mut rows, root, keep, worse)
-        }
-        for i in keep .. n {
-            if worse(rows[0], rows[i]) {
-                list.swap(mut rows, 0, i)
-                sink(mut rows, 0, keep, worse)
-            }
-        }
-        list.truncate(mut rows, keep)
-        let mut end = keep
-        while end > 1 {
-            end -= 1
-            list.swap(mut rows, 0, end)
-            sink(mut rows, 0, end, worse)
+    let root = top[0]
+    let beat = if list.len(wide) == 0 && list.len(var_raws) == 0 {
+        let (lh, ll) = int.mul_wide(root.num, cand.den)
+        let (rh, rl) = int.mul_wide(cand.num, root.den)
+        if lh != rh {
+            lh < rh
+        } else if ll != rl {
+            ll < rl
+        } else {
+            root.word > cand.word
         }
     } else {
-        for i in 1u64 .. n {
-            if worse(rows[0], rows[i]) {
-                list.swap(mut rows, 0, i)
-            }
+        rank_worse_slow(root, cand, wide, var_raws, mut scratch)
+    }
+    if beat {
+        top[0] = cand
+        if k > 1 {
+            sink_rank(mut top, 0, k, wide, var_raws, mut scratch)
         }
-        list.truncate(mut rows, keep)
     }
 }
 
-type Scored[K] = (Fraction, search.RawKey, Hit[K])
+fn finish_rank(
+    mut top: List[RankKey],
+    k: u64,
+    wide: List[(Nat, Nat)],
+    var_raws: List[search.RawKey],
+    mut scratch: Scratch,
+) {
+    let n = list.len(top)
+    if n <= 1 {
+        return
+    }
+    if n < k {
+        let mut root = n / 2
+        while root != 0 {
+            root -= 1
+            sink_rank(mut top, root, n, wide, var_raws, mut scratch)
+        }
+    }
+    let mut end = n
+    while end > 1 {
+        end -= 1
+        let best = top[0]
+        top[0] = top[end]
+        top[end] = best
+        sink_rank(mut top, 0, end, wide, var_raws, mut scratch)
+    }
+}
+
+fn fraction_slice(c: u64, ranks: List[u64], offset: u64, width: u64) -> Fraction {
+    let mut n = 0u64
+    let mut d = 1u64
+    for i in 0u64 .. width {
+        let r = ranks[offset + i]
+        if r == 0 {
+            continue
+        }
+        let t = int.wrapping_add(c, r)
+        let (nh, nl) = int.mul_wide(n, t)
+        let (dh, dl) = int.mul_wide(d, t)
+        let (sum, carry) = int.add_carry(nl, d, false)
+        if t < c || nh != 0 || dh != 0 || carry {
+            let mut numerator = nat(n, 0)
+            let mut whole = nat(d, 0)
+            for j in i .. width {
+                let rj = ranks[offset + j]
+                if rj != 0 {
+                    let term = denominator(c, rj)
+                    numerator = add(mul(numerator, term), whole)
+                    whole = mul(whole, term)
+                }
+            }
+            return Large(take numerator, take whole)
+        }
+        n = sum
+        d = dl
+    }
+    Compact(n, d)
+}
 
 /// Fuses `lists`, each ranked best first, into the `k` rows with the
 /// greatest Σ 1 / (c + rank), best first. A row's rank in a list is its
@@ -264,10 +480,17 @@ pub fn fuse[K](key: std.codec.Key[K], c: u64, take lists: List[List[K]], k: u64)
         return list.new()
     }
     let width = list.len(lists)
+    let mut total_entries = 0u64
+    for entries in lists {
+        total_entries += list.len(entries)
+    }
+    let (word_cap, word_shift) = word_table_shape(total_entries)
+    let word_mask = word_cap - 1
+    let mut word_table: List[u64] = list.new()
     let mut slots: Map[Bytes, u64] = map.new()
-    let mut words: Map[u64, u64] = map.new()
-    let mut keys: List[K] = list.new()
-    let mut encodings: List[search.RawKey] = list.new()
+    let mut keys: List[Option[K]] = list.new()
+    let mut row_words: List[u64] = list.new()
+    let mut var_raws: List[search.RawKey] = list.new()
     let mut ranks: List[u64] = list.new()
     let mut encoded: Bytes = list.with_capacity(8)
     let mut which = 0u64
@@ -278,32 +501,53 @@ pub fn fuse[K](key: std.codec.Key[K], c: u64, take lists: List[List[K]], k: u64)
             list.clear(mut encoded)
             std.codec.encode_key(key, mut encoded, row)
             let is_word = list.len(encoded) == 8
-            let w = if is_word {
-                list.word_be(encoded, 0)
-            } else {
-                0u64
-            }
-            let known: Option[u64] = if is_word {
-                option.copied(map.get(words, w))
-            } else {
-                option.copied(map.get(slots, encoded))
-            }
-            let slot = match known {
-                Some(found) => found,
-                None => {
-                    let fresh = list.len(keys)
-                    let raw: search.RawKey = if is_word {
-                        map.insert(mut words, w, fresh)
-                        Word(w)
-                    } else {
-                        map.insert(mut slots, replace(mut encoded, list.new()), fresh)
-                        Variable(list.new())
+            let slot = if is_word {
+                let w = list.word_be(encoded, 0)
+                if list.len(word_table) == 0 {
+                    list.fill(mut word_table, word_cap, 0u64)
+                }
+                let mut idx = int.wrapping_mul(w, 11400714819323198485u64) >> word_shift
+                let mut found: Option[u64] = None
+                while word_table[idx] != 0 {
+                    let existing = word_table[idx] - 1
+                    if row_words[existing] == w {
+                        found = Some(existing)
+                        break
                     }
-                    list.push(mut keys, take row)
-                    list.push(mut encodings, take raw)
-                    list.fill(mut ranks, width, 0u64)
-                    fresh
-                },
+                    idx = (idx + 1) & word_mask
+                }
+                match found {
+                    Some(existing) => existing,
+                    None => {
+                        let fresh = list.len(keys)
+                        word_table[idx] = fresh + 1
+                        list.push(mut keys, Some(take row))
+                        list.push(mut row_words, w)
+                        if list.len(var_raws) != 0 {
+                            list.push(mut var_raws, Word(w))
+                        }
+                        list.fill(mut ranks, width, 0u64)
+                        fresh
+                    },
+                }
+            } else {
+                match option.copied(map.get(slots, encoded)) {
+                    Some(existing) => existing,
+                    None => {
+                        let fresh = list.len(keys)
+                        if list.len(var_raws) == 0 {
+                            for prev in row_words {
+                                list.push(mut var_raws, Word(prev))
+                            }
+                        }
+                        map.insert(mut slots, replace(mut encoded, list.new()), fresh)
+                        list.push(mut keys, Some(take row))
+                        list.push(mut row_words, 0u64)
+                        list.push(mut var_raws, Variable(list.new()))
+                        list.fill(mut ranks, width, 0u64)
+                        fresh
+                    },
+                }
             }
             if ranks[slot * width + which] == 0 {
                 let _ = list.set(mut ranks, slot * width + which, rank)
@@ -311,34 +555,39 @@ pub fn fuse[K](key: std.codec.Key[K], c: u64, take lists: List[List[K]], k: u64)
         }
         which += 1
     }
-    for take (take raw, slot) in slots {
-        encodings[slot] = Variable(take raw)
+    if map.len(slots) != 0 {
+        for take (take raw, slot) in slots {
+            var_raws[slot] = Variable(take raw)
+        }
     }
+    let count = list.len(keys)
+    let mut top: List[RankKey] = list.with_capacity(order.min(k, count))
+    let mut wide: List[(Nat, Nat)] = list.new()
     let mut scratch = Scratch(left: list.new(), right: list.new())
-    let worse = scoped fn(left: Scored[K], right: Scored[K]) -> bool {
-        match compare_fraction(left.0, right.0, mut scratch) {
-            Less => true,
-            Greater => false,
-            Equal => search.compare_raw_keys(left.1, right.1) == Greater,
+    for slot in 0u64 .. count {
+        let cand = match fraction_slice(c, ranks, slot * width, width) {
+            Compact(n, d) => RankKey(num: n, den: d, word: row_words[slot], slot: slot),
+            Large(take n, take d) => {
+                let idx = list.len(wide)
+                list.push(mut wide, (take n, take d))
+                RankKey(num: idx, den: 0, word: row_words[slot], slot: slot)
+            },
         }
+        admit_rank(mut top, k, cand, wide, var_raws, mut scratch)
     }
-    let mut scored: List[Scored[K]] = list.with_capacity(list.len(keys))
-    let mut slot = 0u64
-    let mut texts = take encodings
-    for take row in take keys {
+    finish_rank(mut top, k, wide, var_raws, mut scratch)
+    let mut hits: List[Hit[K]] = list.with_capacity(list.len(top))
+    for item in top {
+        let slot = item.slot
         let mut own: List[u64] = list.with_capacity(width)
+        let base = slot * width
         for i in 0u64 .. width {
-            list.push(mut own, ranks[slot * width + i])
+            list.push(mut own, ranks[base + i])
         }
-        let score = fraction(c, own)
-        let raw = list.set(mut texts, slot, Variable(list.new()))
-        list.push(mut scored, (take score, take raw, Hit(key: take row, ranks: take own)))
-        slot += 1
-    }
-    keep_first(mut scored, k, worse)
-    let mut hits: List[Hit[K]] = list.with_capacity(list.len(scored))
-    for take (_, _, take hit) in take scored {
-        list.push(mut hits, take hit)
+        let Some(take row) = replace(mut keys[slot], None) else {
+            continue
+        }
+        list.push(mut hits, Hit(key: take row, ranks: take own))
     }
     take hits
 }
@@ -385,13 +634,19 @@ pub fn depth(k: u64) -> u64 {
 }
 
 type Row[K] {
-    key: K,
-    raw: search.RawKey,
+    key: Option[K],
     passage: u64,
     lexical: u64,
-    lexical_score: f64,
-    vector: u64,
-    vector_score: f64
+    vector: u64
+}
+
+type Nearest[K] = VectorHits(List[vector.Hit[K]]) | VectorNeighbors(List[vector.Neighbor[K]])
+
+fn nearest_len[K](nearest: Nearest[K]) -> u64 noalloc {
+    match nearest {
+        VectorHits(xs) => list.len(xs),
+        VectorNeighbors(xs) => list.len(xs),
+    }
 }
 
 fn admitted[K](filter: vector.Filter, ordinal: scoped fn(K) -> u64, key: K) -> bool {
@@ -415,16 +670,6 @@ fn calibrated(present: bool, x: f64, low: f64, high: f64) -> f64 {
         (0.5 * x - 0.5 * low) / (0.5 * high - 0.5 * low)
     } else {
         (x - low) / (high - low)
-    }
-}
-
-fn score_worse[K](a: (f64, Row[K]), b: (f64, Row[K])) -> bool noalloc {
-    if float.lt(a.0, b.0) {
-        true
-    } else if float.gt(a.0, b.0) {
-        false
-    } else {
-        search.compare_raw_keys(a.1.raw, b.1.raw) == Greater
     }
 }
 
@@ -571,50 +816,6 @@ fn compare_ratio(a: Ratio, b: Ratio) -> Order noalloc {
     Equal
 }
 
-type Exact[K] = (Ratio, Row[K])
-
-fn rrf_worse[K](a: Exact[K], b: Exact[K]) -> bool noalloc {
-    match compare_ratio(a.0, b.0) {
-        Less => true,
-        Greater => false,
-        Equal => search.compare_raw_keys(a.1.raw, b.1.raw) == Greater,
-    }
-}
-
-// The fusion query has a small, fixed candidate cap. Keeping this incremental
-// heap avoids materializing and sorting candidates that cannot reach `k`.
-fn sink_rrf[K](mut rows: List[Exact[K]], start: u64, end: u64) {
-    let mut root = start
-    let half = end / 2
-    while root < half {
-        let mut child = 2 * root + 1
-        if child + 1 < end && rrf_worse(rows[child + 1], rows[child]) {
-            child += 1
-        }
-        if !rrf_worse(rows[child], rows[root]) {
-            return
-        }
-        list.swap(mut rows, root, child)
-        root = child
-    }
-}
-
-fn sink_scored[K](mut rows: List[(f64, Row[K])], start: u64, end: u64) {
-    let mut root = start
-    let half = end / 2
-    while root < half {
-        let mut child = 2 * root + 1
-        if child + 1 < end && score_worse(rows[child + 1], rows[child]) {
-            child += 1
-        }
-        if !score_worse(rows[child], rows[root]) {
-            return
-        }
-        list.swap(mut rows, root, child)
-        root = child
-    }
-}
-
 /// The `k` best rows of `s`'s table for `text` and query vector `q`, best
 /// first (README "Dual-leg queries"). In `tx`, it runs BM25 over `text` for
 /// the best passage of each of `depth(k)` rows and `ann` for the `depth(k)`
@@ -642,37 +843,39 @@ pub fn query[K, V](
         return Ok(list.new())
     }
     let wide = depth(k)
-    let lexical_hits = search.query_groups(
-        tx,
-        s,
-        text,
-        wide,
-        params,
-        scoped fn(row: K, _passage: u64) -> Result[search.Membership, store.Error] {
-            if admitted(filter, ordinal, row) {
+    let lexical_hits = match filter {
+        Every => search.query_groups(
+            tx,
+            s,
+            text,
+            wide,
+            params,
+            scoped fn(_row: K, _passage: u64) -> Result[search.Membership, store.Error] {
                 Ok(PerRow)
-            } else {
-                Ok(Excluded)
-            }
-        },
-    )
+            },
+        ),
+        Only(_) => search.query_groups(
+            tx,
+            s,
+            text,
+            wide,
+            params,
+            scoped fn(row: K, _passage: u64) -> Result[search.Membership, store.Error] {
+                if admitted(filter, ordinal, row) {
+                    Ok(PerRow)
+                } else {
+                    Ok(Excluded)
+                }
+            },
+        ),
+    }
         ?=> |e| Store(e)
     let nearest = match ann {
         Flat(v) => vector.query(tx, v, q, wide, clone(filter)),
         Ivf(v, probes) => vector.query_ivf(tx, v, q, wide, probes, clone(filter)),
     }
         ?=> |e| Vector(e)
-    Ok(combine(
-        key,
-        take lexical_hits,
-        take nearest,
-        k,
-        fusion,
-        scoped fn(take hit: vector.Hit[K]) -> vector.Neighbor[K] {
-            let vector.Hit(key: take row, score: score) = take hit
-            vector.Neighbor(key: take row, score: float.from_int(score))
-        },
-    ))
+    Ok(combine(key, take lexical_hits, VectorHits(take nearest), k, fusion))
 }
 
 fn valid_weights(fusion: Fusion) -> bool {
@@ -685,239 +888,407 @@ fn valid_weights(fusion: Fusion) -> bool {
     true
 }
 
-fn combine[K, H](
+fn insert_var_lexical(
+    mut slots: Map[Bytes, u64],
+    mut row_words: List[u64],
+    mut var_raws: List[search.RawKey],
+    mut encoded: Bytes,
+    fresh: u64,
+    rank: u64,
+    count: u64,
+) {
+    if list.len(var_raws) == 0 {
+        for prev in row_words {
+            list.push(mut var_raws, Word(prev))
+        }
+    }
+    if rank == 1 {
+        map.reserve(mut slots, count)
+    }
+    map.insert(mut slots, replace(mut encoded, list.new()), fresh)
+    list.push(mut row_words, 0u64)
+    list.push(mut var_raws, Variable(list.new()))
+}
+
+fn record_nearest[K](
     key: std.codec.Key[K],
-    take lexical_hits: List[search.Hit[K]],
-    take nearest: List[H],
-    k: u64,
-    fusion: Fusion,
-    neighbor: scoped fn(take H) -> vector.Neighbor[K],
-) -> List[Fused[K]] {
-    if k == 0 {
-        return list.new()
-    }
-    // A row on just one positive-weight RRF leg ranks behind every
-    // earlier row of that leg. Check for overlap before making this cut.
-    let vector_limit = match fusion {
-        Rrf(_, _, weight) if weight != 0 => k,
-        Rrf(..) | Calibrated(..) => list.len(nearest),
-    }
-    let count = list.len(lexical_hits)
-    let capacity = count + order.min(vector_limit, list.len(nearest))
-    let mut hits: List[Fused[K]] = list.with_capacity(order.min(k, capacity))
-    let mut slots: Map[Bytes, u64] = map.new()
-    let mut words: Map[u64, u64] = map.new()
-    let mut rows: List[Row[K]] = list.with_capacity(capacity)
-    let mut encoded: Bytes = list.with_capacity(8)
-    let mut rank = 0u64
-    for take search.Hit(key: take row, passage: passage, score: score) in take lexical_hits {
-        rank += 1
-        list.clear(mut encoded)
-        std.codec.encode_key(key, mut encoded, row)
-        let raw: search.RawKey = if list.len(encoded) == 8 {
-            let w = list.word_be(encoded, 0)
-            if rank == 1 {
-                map.reserve(mut words, count)
+    take row: K,
+    rank: u64,
+    score: f64,
+    vector_limit: u64,
+    is_calibrated: bool,
+    has_words: bool,
+    word_shift: u64,
+    word_mask: u64,
+    mut word_table: List[u64],
+    slots: Map[Bytes, u64],
+    mut rows: List[Row[K]],
+    mut row_words: List[u64],
+    mut var_raws: List[search.RawKey],
+    mut lex_scores: List[f64],
+    mut vec_scores: List[f64],
+    mut encoded: Bytes,
+) {
+    list.clear(mut encoded)
+    std.codec.encode_key(key, mut encoded, row)
+    if list.len(encoded) == 8 {
+        let w = list.word_be(encoded, 0)
+        let mut found_plus = 0u64
+        if has_words {
+            let mut idx = int.wrapping_mul(w, 11400714819323198485u64) >> word_shift
+            while word_table[idx] != 0 {
+                let existing = word_table[idx] - 1
+                if row_words[existing] == w {
+                    found_plus = existing + 1
+                    break
+                }
+                idx = (idx + 1) & word_mask
             }
-            map.insert(mut words, w, list.len(rows))
-            Word(w)
-        } else {
-            if rank == 1 {
-                map.reserve(mut slots, count)
+        }
+        if found_plus != 0 {
+            let slot = found_plus - 1
+            rows[slot].vector = rank
+            if is_calibrated {
+                vec_scores[slot] = score
             }
-            map.insert(mut slots, replace(mut encoded, list.new()), list.len(rows))
-            Variable(list.new())
+        } else if rank <= vector_limit {
+            list.push(mut row_words, w)
+            if list.len(var_raws) != 0 {
+                list.push(mut var_raws, Word(w))
+            }
+            list.push(
+                mut rows,
+                Row(key: Some(take row), passage: 0, lexical: 0, vector: rank),
+            )
+            if is_calibrated {
+                list.push(mut lex_scores, 0.0)
+                list.push(mut vec_scores, score)
+            }
         }
-        list.push(
-            mut rows,
-            Row(
-                key: take row,
-                raw: take raw,
-                passage: passage,
-                lexical: rank,
-                lexical_score: score,
-                vector: 0,
-                vector_score: 0.0,
-            ),
-        )
-    }
-    rank = 0
-    for take hit in take nearest {
-        let vector.Neighbor(key: take row, score: score) = neighbor(take hit)
-        rank += 1
-        list.clear(mut encoded)
-        std.codec.encode_key(key, mut encoded, row)
-        let is_word = list.len(encoded) == 8
-        let w = if is_word {
-            list.word_be(encoded, 0)
-        } else {
-            0u64
-        }
-        let known: Option[u64] = if is_word {
-            option.copied(map.get(words, w))
+    } else {
+        let known: Option[u64] = if map.len(slots) == 0 {
+            None
         } else {
             option.copied(map.get(slots, encoded))
         }
         match known {
             Some(slot) => {
                 rows[slot].vector = rank
-                rows[slot].vector_score = score
+                if is_calibrated {
+                    vec_scores[slot] = score
+                }
             },
             None => {
                 if rank > vector_limit {
-                    continue
+                    return
                 }
+                if list.len(var_raws) == 0 {
+                    for prev in row_words {
+                        list.push(mut var_raws, Word(prev))
+                    }
+                }
+                list.push(mut row_words, 0u64)
+                list.push(mut var_raws, Variable(replace(mut encoded, list.new())))
                 list.push(
                     mut rows,
-                    Row(
-                        key: take row,
-                        raw: if is_word {
-                            Word(w)
-                        } else {
-                            Variable(replace(mut encoded, list.new()))
-                        },
-                        passage: 0,
-                        lexical: 0,
-                        lexical_score: 0.0,
-                        vector: rank,
-                        vector_score: score,
-                    ),
+                    Row(key: Some(take row), passage: 0, lexical: 0, vector: rank),
                 )
+                if is_calibrated {
+                    list.push(mut lex_scores, 0.0)
+                    list.push(mut vec_scores, score)
+                }
             },
         }
     }
+}
+
+fn finish_slots(take slots: Map[Bytes, u64], mut var_raws: List[search.RawKey]) {
     if map.len(slots) != 0 {
-        for take (take raw, slot) in slots {
-            rows[slot].raw = Variable(take raw)
+        for take (take raw, slot) in take slots {
+            var_raws[slot] = Variable(take raw)
         }
     }
-    match fusion {
-        Rrf(c, lexical, nearer) => {
-            let keep_cap = order.min(k, list.len(rows))
-            let mut top: List[Exact[K]] = list.with_capacity(keep_cap)
-            for take row in take rows {
-                if lexical != 0 && row.vector == 0 && row.lexical > k {
-                    continue
-                }
-                let score = weighted(c, row.lexical, row.vector, lexical, nearer)
-                let held = list.len(top)
-                if held < k {
-                    list.push(mut top, (score, take row))
-                    if held + 1 == k {
-                        for i in 0u64 .. k / 2 {
-                            sink_rrf(mut top, k / 2 - 1 - i, k)
-                        }
-                    }
-                } else {
-                    let cand: Exact[K] = (score, take row)
-                    if rrf_worse(top[0], cand) {
-                        top[0] = take cand
-                        sink_rrf(mut top, 0, k)
-                    }
-                }
+}
+
+fn finish_calibrated[K](
+    mut rows: List[Row[K]],
+    row_words: List[u64],
+    var_raws: List[search.RawKey],
+    lex_scores: List[f64],
+    vec_scores: List[f64],
+    k: u64,
+    lexical: f64,
+    nearer: f64,
+) -> List[Fused[K]] {
+    let total = list.len(rows)
+    let keep_cap = order.min(k, total)
+    let mut top: List[RankKey] = list.with_capacity(keep_cap)
+    let wide: List[(Nat, Nat)] = list.new()
+    let mut scratch = Scratch(left: list.new(), right: list.new())
+    let mut hits: List[Fused[K]] = list.with_capacity(keep_cap)
+    let mut low: f64 = 0.0
+    let mut high: f64 = 0.0
+    let mut near_low: f64 = 0.0
+    let mut near_high: f64 = 0.0
+    let mut first = true
+    let mut near_first = true
+    for slot in 0u64 .. total {
+        if rows[slot].lexical != 0 {
+            let x = lex_scores[slot]
+            if first || float.lt(x, low) {
+                low = x
             }
-            let n = list.len(top)
-            if n > 1 {
-                if n < k {
-                    for i in 0u64 .. n / 2 {
-                        sink_rrf(mut top, n / 2 - 1 - i, n)
-                    }
-                }
-                let mut end = n
-                while end > 1 {
-                    end -= 1
-                    list.swap(mut top, 0, end)
-                    sink_rrf(mut top, 0, end)
-                }
+            if first || float.gt(x, high) {
+                high = x
             }
-            for take (_, take row) in take top {
-                let mut score: f64 = 0.0
-                if row.lexical != 0 {
-                    score += float.from_int(lexical)
-                        / (float.from_int(c) + float.from_int(row.lexical))
-                }
-                if row.vector != 0 {
-                    score += float.from_int(nearer)
-                        / (float.from_int(c) + float.from_int(row.vector))
-                }
-                list.push(mut hits, fused(take row, score))
+            first = false
+        }
+        if rows[slot].vector != 0 {
+            let x = vec_scores[slot]
+            if near_first || float.lt(x, near_low) {
+                near_low = x
             }
-        },
-        Calibrated(lexical, nearer) => {
-            let mut low: f64 = 0.0
-            let mut high: f64 = 0.0
-            let mut near_low: f64 = 0.0
-            let mut near_high: f64 = 0.0
-            let mut first = true
-            let mut near_first = true
-            for row in rows {
-                if row.lexical != 0 {
-                    if first || float.lt(row.lexical_score, low) {
-                        low = row.lexical_score
-                    }
-                    if first || float.gt(row.lexical_score, high) {
-                        high = row.lexical_score
-                    }
-                    first = false
-                }
-                if row.vector != 0 {
-                    let x: f64 = row.vector_score
-                    if near_first || float.lt(x, near_low) {
-                        near_low = x
-                    }
-                    if near_first || float.gt(x, near_high) {
-                        near_high = x
-                    }
-                    near_first = false
-                }
+            if near_first || float.gt(x, near_high) {
+                near_high = x
             }
-            let keep_cap = order.min(k, list.len(rows))
-            let mut top: List[(f64, Row[K])] = list.with_capacity(keep_cap)
-            for take row in take rows {
-                let l = calibrated(row.lexical != 0, row.lexical_score, low, high)
-                let v = calibrated(row.vector != 0, row.vector_score, near_low, near_high)
-                let score = lexical * l + nearer * v
-                let held = list.len(top)
-                if held < k {
-                    list.push(mut top, (score, take row))
-                    if held + 1 == k {
-                        for i in 0u64 .. k / 2 {
-                            sink_scored(mut top, k / 2 - 1 - i, k)
-                        }
-                    }
-                } else {
-                    let cand = (score, take row)
-                    if score_worse(top[0], cand) {
-                        top[0] = take cand
-                        sink_scored(mut top, 0, k)
-                    }
-                }
-            }
-            let n = list.len(top)
-            if n > 1 {
-                if n < k {
-                    for i in 0u64 .. n / 2 {
-                        sink_scored(mut top, n / 2 - 1 - i, n)
-                    }
-                }
-                let mut end = n
-                while end > 1 {
-                    end -= 1
-                    list.swap(mut top, 0, end)
-                    sink_scored(mut top, 0, end)
-                }
-            }
-            for take (score, take row) in take top {
-                list.push(mut hits, fused(take row, score))
-            }
-        },
+            near_first = false
+        }
+    }
+    for slot in 0u64 .. total {
+        let l = calibrated(rows[slot].lexical != 0, lex_scores[slot], low, high)
+        let v = calibrated(rows[slot].vector != 0, vec_scores[slot], near_low, near_high)
+        let score = lexical * l + nearer * v
+        let cand = RankKey(
+            num: score_key(score),
+            den: 1,
+            word: row_words[slot],
+            slot: slot,
+        )
+        admit_rank(mut top, k, cand, wide, var_raws, mut scratch)
+    }
+    finish_rank(mut top, k, wide, var_raws, mut scratch)
+    for item in top {
+        let slot = item.slot
+        let l_rank = rows[slot].lexical
+        let v_rank = rows[slot].vector
+        let l = calibrated(l_rank != 0, lex_scores[slot], low, high)
+        let v = calibrated(v_rank != 0, vec_scores[slot], near_low, near_high)
+        let score = lexical * l + nearer * v
+        let Some(take row_key) = replace(mut rows[slot].key, None) else {
+            continue
+        }
+        list.push(
+            mut hits,
+            Fused(
+                key: take row_key,
+                passage: rows[slot].passage,
+                lexical: l_rank,
+                vector: v_rank,
+                score: score,
+            ),
+        )
     }
     take hits
 }
 
-fn fused[K](take row: Row[K], score: f64) -> Fused[K] {
-    let Row(key: take key, passage: passage, lexical: lexical, vector: nearer, ..) = take row
-    Fused(key: take key, passage: passage, lexical: lexical, vector: nearer, score: score)
+fn combine[K](
+    key: std.codec.Key[K],
+    take lexical_hits: List[search.Hit[K]],
+    take nearest: Nearest[K],
+    k: u64,
+    fusion: Fusion,
+) -> List[Fused[K]] {
+    if k == 0 {
+        return list.new()
+    }
+    let near_count = nearest_len(nearest)
+    // A row on just one positive-weight RRF leg ranks behind every
+    // earlier row of that leg. Check for overlap before making this cut.
+    let vector_limit = match fusion {
+        Rrf(_, _, weight) if weight != 0 => k,
+        Rrf(..) | Calibrated(..) => near_count,
+    }
+    let is_calibrated = if let Calibrated(..) = fusion {
+        true
+    } else {
+        false
+    }
+    let count = list.len(lexical_hits)
+    let capacity = count + order.min(vector_limit, near_count)
+    let (word_cap, word_shift) = word_table_shape(count)
+    let word_mask = word_cap - 1
+    let mut rows: List[Row[K]] = list.with_capacity(capacity)
+    let mut row_words: List[u64] = list.with_capacity(capacity)
+    let mut var_raws: List[search.RawKey] = list.new()
+    let mut word_table: List[u64] = list.new()
+    let mut slots: Map[Bytes, u64] = map.new()
+    let mut lex_scores: List[f64] = if is_calibrated {
+        list.with_capacity(capacity)
+    } else {
+        list.new()
+    }
+    let mut vec_scores: List[f64] = if is_calibrated {
+        list.with_capacity(capacity)
+    } else {
+        list.new()
+    }
+    let mut encoded: Bytes = list.with_capacity(8)
+    let mut rank = 0u64
+    for take search.Hit(key: take row, passage: passage, score: score) in take lexical_hits {
+        rank += 1
+        list.clear(mut encoded)
+        std.codec.encode_key(key, mut encoded, row)
+        let fresh = list.len(rows)
+        if list.len(encoded) == 8 {
+            let w = list.word_be(encoded, 0)
+            if list.len(word_table) == 0 {
+                list.fill(mut word_table, word_cap, 0u64)
+            }
+            let mut idx = int.wrapping_mul(w, 11400714819323198485u64) >> word_shift
+            while word_table[idx] != 0 {
+                if row_words[word_table[idx] - 1] == w {
+                    break
+                }
+                idx = (idx + 1) & word_mask
+            }
+            word_table[idx] = fresh + 1
+            list.push(mut row_words, w)
+            if list.len(var_raws) != 0 {
+                list.push(mut var_raws, Word(w))
+            }
+        } else {
+            insert_var_lexical(mut slots, mut row_words, mut var_raws, mut encoded, fresh, rank, count)
+        }
+        list.push(
+            mut rows,
+            Row(key: Some(take row), passage: passage, lexical: rank, vector: 0),
+        )
+        if is_calibrated {
+            list.push(mut lex_scores, score)
+            list.push(mut vec_scores, 0.0)
+        }
+    }
+    let has_words = list.len(word_table) != 0
+    rank = 0
+    match take nearest {
+        VectorHits(take xs) => {
+            for take vector.Hit(key: take row, score: score) in take xs {
+                rank += 1
+                let vscore: f64 = if is_calibrated {
+                    float.from_int(score)
+                } else {
+                    0.0
+                }
+                record_nearest(
+                    key,
+                    take row,
+                    rank,
+                    vscore,
+                    vector_limit,
+                    is_calibrated,
+                    has_words,
+                    word_shift,
+                    word_mask,
+                    mut word_table,
+                    slots,
+                    mut rows,
+                    mut row_words,
+                    mut var_raws,
+                    mut lex_scores,
+                    mut vec_scores,
+                    mut encoded,
+                )
+            }
+        },
+        VectorNeighbors(take xs) => {
+            for take vector.Neighbor(key: take row, score: score) in take xs {
+                rank += 1
+                record_nearest(
+                    key,
+                    take row,
+                    rank,
+                    score,
+                    vector_limit,
+                    is_calibrated,
+                    has_words,
+                    word_shift,
+                    word_mask,
+                    mut word_table,
+                    slots,
+                    mut rows,
+                    mut row_words,
+                    mut var_raws,
+                    mut lex_scores,
+                    mut vec_scores,
+                    mut encoded,
+                )
+            }
+        },
+    }
+    finish_slots(take slots, mut var_raws)
+    match fusion {
+        Rrf(c, lexical, nearer) => {
+            let total = list.len(rows)
+            let keep_cap = order.min(k, total)
+            let mut top: List[RankKey] = list.with_capacity(keep_cap)
+            let mut wide: List[(Nat, Nat)] = list.new()
+            let mut scratch = Scratch(left: list.new(), right: list.new())
+            let mut hits: List[Fused[K]] = list.with_capacity(keep_cap)
+            for slot in 0u64 .. total {
+                let l = rows[slot].lexical
+                let v = rows[slot].vector
+                if lexical != 0 && v == 0 && l > k {
+                    continue
+                }
+                let cand = match weighted(c, l, v, lexical, nearer) {
+                    Small(n, d) => RankKey(num: n, den: d, word: row_words[slot], slot: slot),
+                    Wide(an, ad) => {
+                        let idx = list.len(wide)
+                        list.push(mut wide, (limbs_to_nat(an), limbs_to_nat(ad)))
+                        RankKey(num: idx, den: 0, word: row_words[slot], slot: slot)
+                    },
+                }
+                admit_rank(mut top, k, cand, wide, var_raws, mut scratch)
+            }
+            finish_rank(mut top, k, wide, var_raws, mut scratch)
+            for item in top {
+                let slot = item.slot
+                let l = rows[slot].lexical
+                let v = rows[slot].vector
+                let mut score: f64 = 0.0
+                if l != 0 {
+                    score += float.from_int(lexical) / (float.from_int(c) + float.from_int(l))
+                }
+                if v != 0 {
+                    score += float.from_int(nearer) / (float.from_int(c) + float.from_int(v))
+                }
+                let Some(take row_key) = replace(mut rows[slot].key, None) else {
+                    continue
+                }
+                list.push(
+                    mut hits,
+                    Fused(
+                        key: take row_key,
+                        passage: rows[slot].passage,
+                        lexical: l,
+                        vector: v,
+                        score: score,
+                    ),
+                )
+            }
+            take hits
+        },
+        Calibrated(lexical, nearer) => finish_calibrated(
+            mut rows,
+            row_words,
+            var_raws,
+            lex_scores,
+            vec_scores,
+            k,
+            lexical,
+            nearer,
+        ),
+    }
 }
 
 pub type VisibleError = Store(store.Error) | Embedding(vector.EmbeddingError) | Weights | Source
@@ -984,16 +1355,7 @@ pub fn query_visible[K, V](
         },
     )
         ?=> |e| Store(e)
-    let ranked = combine(
-        key,
-        take lexical,
-        take nearest,
-        k,
-        fusion,
-        scoped fn(take hit: vector.Neighbor[K]) -> vector.Neighbor[K] {
-            take hit
-        },
-    )
+    let ranked = combine(key, take lexical, VectorNeighbors(take nearest), k, fusion)
     let mut group_key: Bytes = list.new()
     let mut out: List[VisibleHit[K]] = list.new()
     for take Fused(

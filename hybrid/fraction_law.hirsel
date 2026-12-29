@@ -47,12 +47,9 @@ fn mixed_encoded_key_ties() -> Result[(), ()] {
         let hits = combine(
             std.codec.key_string(),
             clone(words),
-            clone(near),
+            VectorNeighbors(clone(near)),
             k,
             Rrf(0, 1, 1),
-            scoped fn(take hit: vector.Neighbor[String]) -> vector.Neighbor[String] {
-                take hit
-            },
         )
         assert(list.len(hits) == k)
         for i in 0u64 .. k {

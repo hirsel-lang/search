@@ -37,22 +37,39 @@ fn check_heap(k: u64, rows: bool) {
         keep_hit(
             mut best,
             k,
-            RankedHit(
-                raw: raw_key(take raw),
-                hit: Hit(key: key, passage: passage, score: float.from_int(score)),
-                member: take member,
-                id: 0,
-            ),
+            raw_key(take raw),
+            key,
+            passage,
+            float.from_int(score),
+            take member,
         )
         let mut grouped = 0u64
-        for slot in 0u64 .. list.len(best.hits) {
-            if slot > 0 {
-                assert(!ranks_worse(best.hits[slot], best.hits[(slot - 1) / 2]))
+        for slot in 0u64 .. list.len(best.order) {
+            if best.heapified && slot > 0 {
+                let child = best.order[slot]
+                let parent = best.order[(slot - 1) / 2]
+                let child_worse = if best.has_variable {
+                    node_worse_slow(child, parent, best.var_raws)
+                } else if child.ord_score != parent.ord_score {
+                    child.ord_score < parent.ord_score
+                } else {
+                    child.word > parent.word
+                        || (child.word == parent.word && child.passage > parent.passage)
+                }
+                assert(!child_worse)
             }
-            if let Group(group) = view best.hits[slot].member {
-                grouped += 1
-                let id = option.unwrap(option.copied(map.get(best.groups, group)))
-                assert(best.slots[id] == slot)
+            let entry_slot = best.order[slot].slot
+            if best.has_groups {
+                if let Some(group) = view best.entry_groups[entry_slot] {
+                    grouped += 1
+                    let id = option.unwrap(option.copied(map.get(best.groups, group)))
+                    assert(id == entry_slot)
+                    if best.heapified {
+                        assert(best.pos[id] == slot)
+                    } else {
+                        assert(id == slot)
+                    }
+                }
             }
         }
         assert(map.len(best.groups) == grouped)

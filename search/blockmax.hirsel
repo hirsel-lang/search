@@ -62,8 +62,12 @@ fn next_fence(mut c: Cursor) {
     c.bounded = false
 }
 
-fn posting_doc(c: Cursor, p: u64) -> u32 {
-    c.run.units[c.run.unit_of[p]]
+fn posting_doc(c: Cursor, p: u64) -> u32 noalloc {
+    run_doc(c.run, p)
+}
+
+fn posting_passage(c: Cursor, p: u64) -> u64 noalloc {
+    run_passage(c.run, p)
 }
 
 // Orders (doc_id, passage) positions within a generation.
@@ -75,16 +79,16 @@ fn compare_doc_position(doc: u32, passage: u64, other_doc: u32, other_passage: u
 }
 
 fn compare_posting(c: Cursor, p: u64, doc: u32, passage: u64) -> Order {
-    compare_doc_position(posting_doc(c, p), c.run.passages[p], doc, passage)
+    compare_doc_position(posting_doc(c, p), posting_passage(c, p), doc, passage)
 }
 
 // Orders two cursors by their current postings.
 fn compare_current(left: Cursor, right: Cursor) -> Order {
     compare_doc_position(
         posting_doc(left, left.pos),
-        left.run.passages[left.pos],
+        posting_passage(left, left.pos),
         posting_doc(right, right.pos),
-        right.run.passages[right.pos],
+        posting_passage(right, right.pos),
     )
 }
 
@@ -145,6 +149,9 @@ fn stands_at(c: Cursor, doc: u32, passage: u64) -> bool {
 type DocCache {
     has_last: bool,
     last_id: u32,
+    last_stride_count: u64,
+    last_first: u64,
+    last_stride: u64,
     last_words: List[u64],
     last_general: Option[DocKeys],
     cache_old: bool,
@@ -159,6 +166,9 @@ fn empty_doc_cache(cache_old: bool) -> DocCache {
     DocCache(
         has_last: false,
         last_id: 0u32,
+        last_stride_count: 0u64,
+        last_first: 0u64,
+        last_stride: 0u64,
         last_words: list.new(),
         last_general: None,
         cache_old: cache_old,
@@ -177,16 +187,32 @@ fn load_chunk_into_last(
     offset: u64,
 ) -> Result[RawKey, store.Error] {
     if doc_cache.cache_old && doc_cache.has_last {
-        let prev: ChunkKeys = match replace(mut doc_cache.last_general, None) {
-            Some(take dk) => General(take dk),
-            None => Words(replace(mut doc_cache.last_words, list.new())),
+        let prev: ChunkKeys = if doc_cache.last_stride_count != 0 {
+            Stride(doc_cache.last_stride_count, doc_cache.last_first, doc_cache.last_stride)
+        } else {
+            match replace(mut doc_cache.last_general, None) {
+                Some(take dk) => General(take dk),
+                None => Words(replace(mut doc_cache.last_words, list.new())),
+            }
         }
         map.insert(mut doc_cache.chunks, doc_cache.last_id, take prev)
     } else {
         doc_cache.last_general = None
     }
+    doc_cache.last_stride_count = 0
     match unpack_chunk_into(packed, mut doc_cache.last_words)? {
-        None => {
+        ChunkStride(count, first, stride) => {
+            doc_cache.has_last = true
+            doc_cache.last_id = chunk_idx
+            doc_cache.last_stride_count = count
+            doc_cache.last_first = first
+            doc_cache.last_stride = stride
+            if offset >= count {
+                return Error(MigrationFault)
+            }
+            Ok(Word(first + offset * stride))
+        },
+        ChunkWords => {
             doc_cache.has_last = true
             doc_cache.last_id = chunk_idx
             if offset >= list.len(doc_cache.last_words) {
@@ -194,7 +220,7 @@ fn load_chunk_into_last(
             }
             Ok(Word(doc_cache.last_words[offset]))
         },
-        Some(take dk) => {
+        ChunkGeneral(take dk) => {
             if offset >= doc_count(dk) {
                 return Error(MigrationFault)
             }
@@ -208,7 +234,7 @@ fn load_chunk_into_last(
 }
 
 // Resolves generation `g`'s dense u32 `doc_id` to its primary key,
-// caching each 32-doc chunk's keys in `doc_cache`.
+// caching each chunk's keys in `doc_cache`.
 fn resolve_doc[K, V](
     tx: store.Tx,
     s: Text[K, V],
@@ -220,6 +246,12 @@ fn resolve_doc[K, V](
     let chunk_idx = doc_id / DOC_CHUNK
     let offset: u64 = int.widen(doc_id % DOC_CHUNK)
     if doc_cache.has_last && doc_cache.last_id == chunk_idx {
+        if doc_cache.last_stride_count != 0 {
+            if offset >= doc_cache.last_stride_count {
+                return Error(MigrationFault)
+            }
+            return Ok(Word(doc_cache.last_first + offset * doc_cache.last_stride))
+        }
         if let Some(dk) = view doc_cache.last_general {
             if offset >= doc_count(dk) {
                 return Error(MigrationFault)
@@ -390,7 +422,7 @@ fn load[K, V](
             Every => Ok(true),
             Only(_) | Sparse(_) => {
                 let raw = resolve_doc(tx, s, g, doc_id, mut doc_cache, mut trace)?
-                let decoded = decode_raw_key(s.derived.primary, raw, mut key_buf)?
+                let decoded = decode_raw_key(s.derived.primary, raw, mut key_buf) ?=> Decode
                 Ok(admits(filter, ordinal, decoded))
             },
         }
@@ -495,7 +527,7 @@ fn cannot_enter_at[K, V](
     mut doc_cache: DocCache,
     mut trace: Trace,
 ) -> Result[bool, store.Error] {
-    let floor = best.hits[0].hit.score
+    let floor = best.min_score
     if float.lt(sum, floor) {
         return Ok(true)
     }
@@ -595,7 +627,16 @@ fn posting_score(mut cache: NormCache, length: u64, tf: u64, weight: f64) -> f64
 
 // Whether (`raw`, `passage`) is at or past the worst retained hit.
 fn at_or_past[K](best: HitHeap[K], raw: RawKey, passage: u64) -> bool {
-    !precedes_raw(raw, passage, best.hits[0].raw, best.hits[0].hit.passage)
+    let worst = best.order[0]
+    if !best.has_variable {
+        if let Word(w) = view raw {
+            return w > worst.word || (w == worst.word && passage >= worst.passage)
+        }
+        let ord = compare_raw_slow(raw, Word(worst.word))
+        return ord == Greater || (ord == Equal && passage >= worst.passage)
+    }
+    let ord = compare_bytes_raw(best.var_raws[worst.slot], raw)
+    ord == Less || (ord == Equal && passage >= worst.passage)
 }
 
 // Block-max top-k over generation `at` (Ding and Suel 2011; Lucene's
@@ -698,7 +739,7 @@ fn block_max_generation[K, V](
         let end_doc = cursors[w].fences[cursors[w].at].last_doc
         let end_passage = cursors[w].fences[cursors[w].at].passage
         doc_cache.limit_chunk = end_doc / DOC_CHUNK
-        let full = list.len(best.hits) == k
+        let full = list.len(best.order) == k
         let mut limit: f64 = 0.0
         let mut lacks = false
         for i in 0u64 .. all {
@@ -884,7 +925,7 @@ fn block_max_generation[K, V](
                 }
             }
             let mut passes = false
-            if list.len(best.hits) == k {
+            if list.len(best.order) == k {
                 let most = if !has_non_lead {
                     lead_score
                 } else {
@@ -898,7 +939,7 @@ fn block_max_generation[K, V](
                     }
                     bound
                 }
-                let floor = best.hits[0].hit.score
+                let floor = best.min_score
                 if float.lt(most, floor) {
                     passes = true
                 } else if float.eq(most, floor) {
@@ -917,7 +958,7 @@ fn block_max_generation[K, V](
             }
             if !passes {
                 let doc = posting_doc(cursors[m], cursors[m].pos)
-                let passage = cursors[m].run.passages[cursors[m].pos]
+                let passage = posting_passage(cursors[m], cursors[m].pos)
                 let mut score: f64 = lead_score
                 let mut matches = true
                 if has_non_lead {
@@ -971,7 +1012,7 @@ fn block_max_generation[K, V](
                     }
                 }
                 let can_score = matches
-                    && (list.len(best.hits) < k || float.ge(score, best.hits[0].hit.score))
+                    && (list.len(best.order) < k || float.ge(score, best.min_score))
                 if can_score {
                     if has_excluded {
                         for j in terms .. all {
@@ -1074,7 +1115,7 @@ fn block_max_generation[K, V](
                                         s.derived.primary,
                                         key,
                                         mut key_buf,
-                                    )?
+                                    ) ?=> Decode
                                     let member = qualify(decoded, passage)?
                                     if (
                                         match member {
@@ -1082,22 +1123,17 @@ fn block_max_generation[K, V](
                                             Individual | PerRow | Group(_) => true
                                         }
                                     ) {
-                                        if list.len(best.hits) + 1 >= k {
+                                        if list.len(best.order) + 1 >= k {
                                             resolved_low = Some((clone_raw_key(key), passage))
                                         }
                                         keep_hit(
                                             mut best,
                                             k,
-                                            RankedHit(
-                                                raw: take key,
-                                                hit: Hit(
-                                                    key: take decoded,
-                                                    passage: passage,
-                                                    score: score,
-                                                ),
-                                                member: take member,
-                                                id: 0,
-                                            ),
+                                            take key,
+                                            take decoded,
+                                            passage,
+                                            score,
+                                            take member,
                                         )
                                     }
                                 }
