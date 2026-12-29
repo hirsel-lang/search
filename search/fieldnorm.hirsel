@@ -266,9 +266,8 @@ fn tantivy_fieldnorm_id(length: u64) -> u64 {
     let mut high = 256u64
     while low < high {
         let middle = low + (high - low) / 2u64
-        let value: f64 = float.from_int(TANTIVY_FIELDNORMS[middle])
-        let wanted: f64 = float.from_int(length)
-        if value <= wanted {
+        let value: u64 = int.widen(TANTIVY_FIELDNORMS[middle])
+        if value <= length {
             low = middle + 1u64
         } else {
             high = middle
