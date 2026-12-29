@@ -47,7 +47,7 @@ fn check_heap(k: u64, rows: bool) {
         let mut grouped = 0u64
         for slot in 0u64 .. list.len(best.hits) {
             if slot > 0 {
-                assert(ranked(best.hits[slot], best.hits[(slot - 1) / 2]) != Greater)
+                assert(!ranks_worse(best.hits[slot], best.hits[(slot - 1) / 2]))
             }
             if let Group(group) = view best.hits[slot].member {
                 grouped += 1

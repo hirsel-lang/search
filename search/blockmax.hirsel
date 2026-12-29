@@ -565,6 +565,34 @@ fn masked[K, V](
     Ok(hidden)
 }
 
+type NormCache {
+    has: bool,
+    len: u64,
+    k1_norm: f64,
+    scale: f64,
+    k1_over_scale: f64,
+    b: f64,
+    mean: f64
+}
+
+fn refresh_norm(mut cache: NormCache, length: u64) -> f64 noalloc {
+    cache.has = true
+    cache.len = length
+    let size: f64 = float.from_int(length)
+    let norm = cache.k1_over_scale * (1.0 - cache.b + cache.b * (size / cache.mean))
+    cache.k1_norm = norm
+    norm
+}
+
+fn posting_score(mut cache: NormCache, length: u64, tf: u64, weight: f64) -> f64 noalloc {
+    let k1_norm = if cache.has && length == cache.len {
+        cache.k1_norm
+    } else {
+        refresh_norm(mut cache, length)
+    }
+    contribution_scaled(cache.scale, k1_norm, weight, tf)
+}
+
 // Whether (`raw`, `passage`) is at or past the worst retained hit.
 fn at_or_past[K](best: HitHeap[K], raw: RawKey, passage: u64) -> bool {
     !precedes_raw(raw, passage, best.hits[0].raw, best.hits[0].hit.passage)
@@ -625,10 +653,15 @@ fn block_max_generation[K, V](
     )
     let mut key_buf: Bytes = std.list.filled(8, 0u8)
     let scale = scoring.params.k1 + 1.0
-    let k1_over_scale = scoring.params.k1 / scale
-    let mut has_norm = false
-    let mut last_len = 0u64
-    let mut last_k1_norm: f64 = 0.0
+    let mut norm_cache = NormCache(
+        has: false,
+        len: 0u64,
+        k1_norm: 0.0,
+        scale: scale,
+        k1_over_scale: scoring.params.k1 / scale,
+        b: scoring.params.b,
+        mean: scoring.mean,
+    )
     let may_mask = at + 1 < list.len(generations) || !std.set.is_empty(tail)
     let has_phrases = list.len(scoring.phrases) > 0
     // The last docID asked about masking, and its answer.
@@ -808,15 +841,12 @@ fn block_max_generation[K, V](
                 }
                 m = single_lead
                 let c = view cursors[m]
-                let length = c.run.lengths[c.pos]
-                if !has_norm || length != last_len {
-                    has_norm = true
-                    last_len = length
-                    last_k1_norm = k1_over_scale * length_norm(scoring, length)
-                }
-                let frequency: f64 = float.from_int(c.run.tfs[c.pos])
-                lead_score = scoring.terms[m].weight
-                    * (frequency / (frequency / scale + last_k1_norm))
+                lead_score = posting_score(
+                    mut norm_cache,
+                    c.run.lengths[c.pos],
+                    c.run.tfs[c.pos],
+                    scoring.terms[m].weight,
+                )
                 if has_non_lead {
                     held[m] = true
                     lead_contribs[m] = lead_score
@@ -839,15 +869,12 @@ fn block_max_generation[K, V](
                     held[i] = is_held
                     if is_held {
                         let c = view cursors[i]
-                        let length = c.run.lengths[c.pos]
-                        if !has_norm || length != last_len {
-                            has_norm = true
-                            last_len = length
-                            last_k1_norm = k1_over_scale * length_norm(scoring, length)
-                        }
-                        let frequency: f64 = float.from_int(c.run.tfs[c.pos])
-                        let contrib = scoring.terms[i].weight
-                            * (frequency / (frequency / scale + last_k1_norm))
+                        let contrib = posting_score(
+                            mut norm_cache,
+                            c.run.lengths[c.pos],
+                            c.run.tfs[c.pos],
+                            scoring.terms[i].weight,
+                        )
                         if has_non_lead {
                             lead_contribs[i] = contrib
                         } else {
@@ -925,15 +952,12 @@ fn block_max_generation[K, V](
                                 score += lead_contribs[i]
                             } else {
                                 let c = view cursors[i]
-                                let length = c.run.lengths[c.pos]
-                                if !has_norm || length != last_len {
-                                    has_norm = true
-                                    last_len = length
-                                    last_k1_norm = k1_over_scale * length_norm(scoring, length)
-                                }
-                                let frequency: f64 = float.from_int(c.run.tfs[c.pos])
-                                score += scoring.terms[i].weight
-                                    * (frequency / (frequency / scale + last_k1_norm))
+                                score += posting_score(
+                                    mut norm_cache,
+                                    c.run.lengths[c.pos],
+                                    c.run.tfs[c.pos],
+                                    scoring.terms[i].weight,
+                                )
                             }
                         } else if scoring.terms[i].required {
                             matches = false

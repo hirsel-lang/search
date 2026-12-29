@@ -377,7 +377,7 @@ fn key_head(raw: Bytes) -> u64 noalloc {
     head
 }
 
-fn compare_u32(left: u32, right: u32) -> Order {
+fn compare_u32(left: u32, right: u32) -> Order noalloc {
     if left < right {
         Less
     } else if left > right {
@@ -387,7 +387,7 @@ fn compare_u32(left: u32, right: u32) -> Order {
     }
 }
 
-fn compare_u64(left: u64, right: u64) -> Order {
+fn compare_u64(left: u64, right: u64) -> Order noalloc {
     if left < right {
         Less
     } else if left > right {
@@ -397,7 +397,7 @@ fn compare_u64(left: u64, right: u64) -> Order {
     }
 }
 
-fn compare_doc_keys(a: Bytes, b: Bytes) -> Order {
+fn compare_doc_keys(a: Bytes, b: Bytes) -> Order noalloc {
     if list.len(a) == 8 && list.len(b) == 8 {
         compare_u64(list.word_be(a, 0), list.word_be(b, 0))
     } else {
@@ -407,7 +407,7 @@ fn compare_doc_keys(a: Bytes, b: Bytes) -> Order {
 
 // Primary key bytes in a heap or cursor bound: 8-byte keys stay unboxed as
 // a big-endian word so query hot paths avoid per-hit heap allocations.
-type RawKey = Word(u64) | Variable(Bytes)
+pub type RawKey = Word(u64) | Variable(Bytes)
 
 fn raw_key(take b: Bytes) -> RawKey {
     if list.len(b) == 8 {
@@ -424,50 +424,56 @@ fn clone_raw_key(raw: RawKey) -> RawKey {
     }
 }
 
-fn raw_key_eq(a: RawKey, b: RawKey) -> bool {
-    match a {
-        Word(x) => match b {
-            Word(y) => x == y,
-            Variable(y) => list.len(y) == 8 && x == list.word_be(y, 0),
-        },
-        Variable(x) => match b {
-            Word(y) => list.len(x) == 8 && list.word_be(x, 0) == y,
-            Variable(y) => x == y,
-        },
+fn flip_order(ord: Order) -> Order noalloc {
+    match ord {
+        Less => Greater,
+        Greater => Less,
+        Equal => Equal,
     }
 }
 
-fn compare_raw_keys(a: RawKey, b: RawKey) -> Order {
+fn compare_word_bytes(w: u64, b: Bytes) -> Order noalloc {
+    let mut buf: Inline[u8, 8] = [0; 8]
+    inline.set_word_be(mut buf, 0, w)
+    list.compare_bytes(inline.as_list(buf), b)
+}
+
+fn compare_raw_slow(a: RawKey, b: RawKey) -> Order noalloc {
     match a {
         Word(x) => match b {
             Word(y) => compare_u64(x, y),
-            Variable(y) => {
-                let mut buf: Inline[u8, 8] = [0; 8]
-                inline.set_word_be(mut buf, 0, x)
-                list.compare_bytes(inline.as_list(buf), y)
-            },
+            Variable(y) => compare_word_bytes(x, y),
         },
         Variable(x) => match b {
-            Word(y) => {
-                let mut buf: Inline[u8, 8] = [0; 8]
-                inline.set_word_be(mut buf, 0, y)
-                list.compare_bytes(x, inline.as_list(buf))
-            },
+            Word(y) => flip_order(compare_word_bytes(y, x)),
             Variable(y) => compare_doc_keys(x, y),
         },
     }
 }
 
-// Whether (raw, passage) comes before (other, other_passage): key bytes
-// first, then passage.
-fn precedes(raw: Bytes, passage: u64, other: Bytes, other_passage: u64) -> bool {
-    let order = compare_doc_keys(raw, other)
-    order == Less || (order == Equal && passage < other_passage)
+pub fn compare_raw_keys(a: RawKey, b: RawKey) -> Order noalloc {
+    if let (Word(x), Word(y)) = (view a, view b) {
+        return compare_u64(x, y)
+    }
+    compare_raw_slow(a, b)
 }
 
-fn precedes_raw(raw: RawKey, passage: u64, other: RawKey, other_passage: u64) -> bool {
-    let order = compare_raw_keys(raw, other)
-    order == Less || (order == Equal && passage < other_passage)
+fn compare_bytes_raw(a: Bytes, b: RawKey) -> Order noalloc {
+    match b {
+        Word(y) => if list.len(a) == 8 {
+            compare_u64(list.word_be(a, 0), y)
+        } else {
+            flip_order(compare_word_bytes(y, a))
+        },
+        Variable(y) => compare_doc_keys(a, y),
+    }
+}
+
+// Whether (raw, passage) comes before (other, other_passage): key bytes
+// first, then passage.
+fn precedes_raw(raw: RawKey, passage: u64, other: RawKey, other_passage: u64) -> bool noalloc {
+    let ord = compare_raw_keys(raw, other)
+    ord == Less || (ord == Equal && passage < other_passage)
 }
 
 fn decode_raw_key[K](
@@ -1005,28 +1011,40 @@ fn column_values(b: Bytes, p: Packed, n: u64) -> Result[List[u64], store.Error] 
     Ok(take values)
 }
 
-// Appends the `n` values of column `p` of block `b` (each increased by
-// `add_wrap` modulo 2^64 after overflow checking `least + offset`) onto `out`.
-fn append_column(
-    mut out: List[u64],
+// Unpacks the `n` values of column `p` of block `b`, pushing `convert(value)`
+// onto `out` for each value.
+fn append_packed[T](
+    mut out: List[T],
     b: Bytes,
     p: Packed,
     n: u64,
-    add_wrap: u64,
+    convert: scoped fn(u64) -> T,
 ) -> Result[(), store.Error] {
     let width = p.width
     let least = p.least
     if list.is_empty(p.exceptions) {
         if width == 0 {
-            list.fill(mut out, n, int.wrapping_add(least, add_wrap))
+            for _ in 0u64 .. n {
+                list.push(mut out, convert(least))
+            }
             return Ok(())
         }
         let mask = low_mask(width)
         let safe = least <= int.U64_MAX - mask
         let base = p.bits
         let blen = list.len(b)
+        let mut i = 0u64
         let mut bit = 0u64
-        for _ in 0u64 .. n {
+        if safe && width <= 56 && blen >= 8 && base <= blen - 8 {
+            let limit = (blen - base - 8) << 3
+            while i < n && bit <= limit {
+                let offset = (list.word_le(b, base + (bit >> 3)) >> (bit & 7)) & mask
+                bit += width
+                list.push(mut out, convert(least + offset))
+                i += 1
+            }
+        }
+        while i < n {
             let byte_at = base + (bit >> 3)
             let off = bit & 7
             let offset = if off + width <= 64 && byte_at + 8 <= blen {
@@ -1043,7 +1061,8 @@ fn append_column(
                 }
                 v
             }
-            list.push(mut out, int.wrapping_add(value, add_wrap))
+            list.push(mut out, convert(value))
+            i += 1
         }
         return Ok(())
     }
@@ -1058,9 +1077,85 @@ fn append_column(
         let Some(value) = int.checked_add(least, offset) else {
             return Error(MigrationFault)
         }
-        list.push(mut out, int.wrapping_add(value, add_wrap))
+        list.push(mut out, convert(value))
     }
     Ok(())
+}
+
+// Appends the `n` values of column `p` of block `b` (each increased by
+// `add_wrap` modulo 2^64 after overflow checking `least + offset`) onto `out`.
+fn append_column(
+    mut out: List[u64],
+    b: Bytes,
+    p: Packed,
+    n: u64,
+    add_wrap: u64,
+) -> Result[(), store.Error] {
+    if list.is_empty(p.exceptions) && p.width == 0 {
+        list.fill(mut out, n, int.wrapping_add(p.least, add_wrap))
+        return Ok(())
+    }
+    append_packed(
+        mut out,
+        b,
+        p,
+        n,
+        scoped fn(value: u64) -> u64 {
+            int.wrapping_add(value, add_wrap)
+        },
+    )
+}
+
+// Appends `count` delta-encoded docIDs onto `out` starting after `first_doc`,
+// returning the last docID.
+fn append_docs(
+    mut out: List[u32],
+    first_doc: u64,
+    b: Bytes,
+    doc_col: Packed,
+    count: u64,
+) -> Result[u64, store.Error] {
+    if list.is_empty(doc_col.exceptions) && doc_col.width == 0 {
+        let Some(step) = int.checked_add(doc_col.least, 1u64) else {
+            return Error(MigrationFault)
+        }
+        let Some(span) = int.checked_mul(step, count) else {
+            return Error(MigrationFault)
+        }
+        let Some(final_doc) = int.checked_add(first_doc, span) else {
+            return Error(MigrationFault)
+        }
+        if final_doc > 0xffffffffu64 {
+            return Error(MigrationFault)
+        }
+        let mut cur_doc = first_doc
+        for _ in 0u64 .. count {
+            cur_doc += step
+            list.push(mut out, int.truncate(cur_doc))
+        }
+        return Ok(cur_doc)
+    }
+    let mut cur_doc = first_doc
+    let mut overflow = false
+    append_packed(
+        mut out,
+        b,
+        doc_col,
+        count,
+        scoped fn(delta: u64) -> u32 {
+            if overflow || delta >= 0xffffffffu64 - cur_doc {
+                overflow = true
+                0u32
+            } else {
+                cur_doc += 1 + delta
+                int.truncate(cur_doc)
+            }
+        },
+    )?
+    if overflow {
+        return Error(MigrationFault)
+    }
+    Ok(cur_doc)
 }
 
 // Appends `block`'s postings to `r`, refusing a block that does not decode
@@ -1152,71 +1247,7 @@ fn decode_kept(
         list.push(mut r.units, int.truncate(cur_doc))
         if units > 1 {
             let doc_col = take_column(b, units - 1, mut at)?
-            let width = doc_col.width
-            let least = doc_col.least
-            if list.is_empty(doc_col.exceptions) {
-                if width == 0 {
-                    let Some(step) = int.checked_add(least, 1u64) else {
-                        return Error(MigrationFault)
-                    }
-                    let Some(span) = int.checked_mul(step, units - 1) else {
-                        return Error(MigrationFault)
-                    }
-                    let Some(final_doc) = int.checked_add(cur_doc, span) else {
-                        return Error(MigrationFault)
-                    }
-                    if final_doc > 0xffffffffu64 {
-                        return Error(MigrationFault)
-                    }
-                    for _ in 1u64 .. units {
-                        cur_doc += step
-                        list.push(mut r.units, int.truncate(cur_doc))
-                    }
-                } else {
-                    let mask = low_mask(width)
-                    let base = doc_col.bits
-                    let blen = list.len(b)
-                    let mut bit = 0u64
-                    for _ in 1u64 .. units {
-                        let byte_at = base + (bit >> 3)
-                        let off = bit & 7
-                        let offset = if off + width <= 64 && byte_at + 8 <= blen {
-                            (list.word_le(b, byte_at) >> off) & mask
-                        } else {
-                            get_bits(b, base, bit, width)
-                        }
-                        bit += width
-                        let Some(delta) = int.checked_add(least, offset) else {
-                            return Error(MigrationFault)
-                        }
-                        let Some(after) = int.checked_add(cur_doc, 1u64) else {
-                            return Error(MigrationFault)
-                        }
-                        let Some(next_doc) = int.checked_add(after, delta) else {
-                            return Error(MigrationFault)
-                        }
-                        if next_doc > 0xffffffffu64 {
-                            return Error(MigrationFault)
-                        }
-                        cur_doc = next_doc
-                        list.push(mut r.units, int.truncate(cur_doc))
-                    }
-                }
-            } else {
-                for delta in column_values(b, doc_col, units - 1)? {
-                    let Some(after) = int.checked_add(cur_doc, 1u64) else {
-                        return Error(MigrationFault)
-                    }
-                    let Some(next_doc) = int.checked_add(after, delta) else {
-                        return Error(MigrationFault)
-                    }
-                    if next_doc > 0xffffffffu64 {
-                        return Error(MigrationFault)
-                    }
-                    cur_doc = next_doc
-                    list.push(mut r.units, int.truncate(cur_doc))
-                }
-            }
+            cur_doc = append_docs(mut r.units, cur_doc, b, doc_col, units - 1)?
         }
         let tf_column = take_column(b, n, mut at)?
         let length_column = take_column(b, n, mut at)?
@@ -1241,19 +1272,7 @@ fn decode_kept(
     list.push(mut docs, int.truncate(cur_doc))
     if units > 1 {
         let doc_col = take_column(b, units - 1, mut at)?
-        for delta in column_values(b, doc_col, units - 1)? {
-            let Some(after) = int.checked_add(cur_doc, 1u64) else {
-                return Error(MigrationFault)
-            }
-            let Some(next_doc) = int.checked_add(after, delta) else {
-                return Error(MigrationFault)
-            }
-            if next_doc > 0xffffffffu64 {
-                return Error(MigrationFault)
-            }
-            cur_doc = next_doc
-            list.push(mut docs, int.truncate(cur_doc))
-        }
+        cur_doc = append_docs(mut docs, cur_doc, b, doc_col, units - 1)?
     }
     let mut counts: List[u64] = list.new()
     if multi {
@@ -3790,10 +3809,14 @@ fn inverse_frequency(documents: u64, df: u64) -> f64 {
     float.log1p((absent + 0.5) / (found + 0.5))
 }
 
-fn contribution(params: Bm25, norm: f64, weight: f64, tf: u64) -> f64 {
+fn contribution_scaled(scale: f64, k1_norm: f64, weight: f64, tf: u64) -> f64 noalloc {
     let frequency: f64 = float.from_int(tf)
+    weight * (frequency / (frequency / scale + k1_norm))
+}
+
+fn contribution(params: Bm25, norm: f64, weight: f64, tf: u64) -> f64 noalloc {
     let scale = params.k1 + 1.0
-    weight * (frequency / (frequency / scale + (params.k1 / scale) * norm))
+    contribution_scaled(scale, (params.k1 / scale) * norm, weight, tf)
 }
 
 // Rank a small corpus without materializing an index. A hit's key is its
@@ -4066,25 +4089,9 @@ type RankedHit[K] {
     id: u64
 }
 
-// Ranked first is the greater score, then the smaller key bytes, then the
-// smaller passage.
-fn ranked[K](left: RankedHit[K], right: RankedHit[K]) -> Order {
-    if float.gt(left.hit.score, right.hit.score) {
-        Less
-    } else if float.lt(left.hit.score, right.hit.score) {
-        Greater
-    } else {
-        let order = compare_raw_keys(left.raw, right.raw)
-        if order != Equal {
-            order
-        } else {
-            compare_u64(left.hit.passage, right.hit.passage)
-        }
-    }
-}
-
-// Whether `left` ranks strictly after `right` (i.e. `ranked(left, right) == Greater`).
-fn ranks_worse[K](left: RankedHit[K], right: RankedHit[K]) -> bool {
+// Whether `left` ranks strictly after `right`: lesser score, then greater key
+// bytes, then greater passage.
+fn ranks_worse[K](left: RankedHit[K], right: RankedHit[K]) -> bool noalloc {
     if float.lt(left.hit.score, right.hit.score) {
         return true
     }
@@ -4094,8 +4101,8 @@ fn ranks_worse[K](left: RankedHit[K], right: RankedHit[K]) -> bool {
     if let (Word(x), Word(y)) = (view left.raw, view right.raw) {
         return x > y || (x == y && left.hit.passage > right.hit.passage)
     }
-    let order = compare_raw_keys(left.raw, right.raw)
-    order == Greater || (order == Equal && left.hit.passage > right.hit.passage)
+    let ord = compare_raw_slow(left.raw, right.raw)
+    ord == Greater || (ord == Equal && left.hit.passage > right.hit.passage)
 }
 
 fn position_order(left: Hit[u64], right: Hit[u64]) -> Order {
@@ -4137,6 +4144,60 @@ fn heap_with_capacity[K](k: u64) -> HitHeap[K] {
     )
 }
 
+fn index_group[K](mut best: HitHeap[K], slot: u64) {
+    if let Group(group) = view best.hits[slot].member {
+        map.insert(mut best.groups, clone(group), best.hits[slot].id)
+    }
+}
+
+fn index_hit[K](mut best: HitHeap[K], slot: u64) {
+    match view best.hits[slot].member {
+        PerRow => {
+            best.row_id = Some(best.hits[slot].id)
+        },
+        Group(_) => index_group(mut best, slot),
+        Excluded | Individual => {},
+    }
+}
+
+fn swap_hits[K](mut hits: List[RankedHit[K]], mut slots: List[u64], a: u64, b: u64) {
+    list.swap(mut hits, a, b)
+    let (at_a, at_b) = (hits[a].id, hits[b].id)
+    slots[at_a] = a
+    slots[at_b] = b
+}
+
+fn sink_hits[K](mut hits: List[RankedHit[K]], mut slots: List[u64], start: u64, end: u64) {
+    let tracked = !list.is_empty(slots)
+    let mut at = start
+    let half = end / 2
+    while at < half {
+        let mut child = 2 * at + 1
+        if child + 1 < end && ranks_worse(hits[child + 1], hits[child]) {
+            child += 1
+        }
+        if tracked {
+            if !ranks_worse(hits[child], hits[at]) {
+                return
+            }
+            swap_hits(mut hits, mut slots, at, child)
+        } else {
+            list.swap(mut hits, at, child)
+        }
+        at = child
+    }
+    if !tracked {
+        while at > start {
+            let parent = (at - 1) / 2
+            if !ranks_worse(hits[at], hits[parent]) {
+                break
+            }
+            list.swap(mut hits, at, parent)
+            at = parent
+        }
+    }
+}
+
 fn keep_hit[K](mut best: HitHeap[K], k: u64, take offered: RankedHit[K]) {
     let mut hit = take offered
     let n = list.len(best.hits)
@@ -4153,7 +4214,7 @@ fn keep_hit[K](mut best: HitHeap[K], k: u64, take offered: RankedHit[K]) {
     if let (PerRow, Some(id)) = (view hit.member, best.row_id) {
         let prior = best.slots[id]
         if let PerRow = best.hits[prior].member {
-            if raw_key_eq(best.hits[prior].raw, hit.raw) {
+            if compare_raw_keys(best.hits[prior].raw, hit.raw) == Equal {
                 slot = prior
                 same_group = true
             }
@@ -4163,66 +4224,26 @@ fn keep_hit[K](mut best: HitHeap[K], k: u64, take offered: RankedHit[K]) {
         hit.id = n
         list.push(mut best.slots, n)
         list.push(mut best.hits, take hit)
-        if let Group(group) = view best.hits[n].member {
-            map.insert(mut best.groups, clone(group), n)
-        } else if let PerRow = best.hits[n].member {
-            best.row_id = Some(n)
-        }
+        index_hit(mut best, n)
         let mut child = n
         while child != 0 {
             let parent = (child - 1) / 2
-            let cs = best.hits[child].hit.score
-            let ps = best.hits[parent].hit.score
-            if float.gt(cs, ps)
-                || (float.eq(cs, ps) && !ranks_worse(best.hits[child], best.hits[parent])) {
+            if !ranks_worse(best.hits[child], best.hits[parent]) {
                 break
             }
-            list.swap(mut best.hits, child, parent)
-            let (at_c, at_p) = (best.hits[child].id, best.hits[parent].id)
-            best.slots[at_c] = child
-            best.slots[at_p] = parent
+            swap_hits(mut best.hits, mut best.slots, child, parent)
             child = parent
         }
-    } else if float.gt(hit.hit.score, best.hits[slot].hit.score)
-        || (
-            float.eq(hit.hit.score, best.hits[slot].hit.score) && ranks_worse(best.hits[slot], hit)
-        ) {
+    } else if ranks_worse(best.hits[slot], hit) {
         hit.id = best.hits[slot].id
         let old = list.set(mut best.hits, slot, take hit)
         if !same_group {
             if let Group(group) = view old.member {
                 let _ = map.remove(mut best.groups, group)
             }
-            if let Group(group) = view best.hits[slot].member {
-                map.insert(mut best.groups, clone(group), best.hits[slot].id)
-            } else if let PerRow = best.hits[slot].member {
-                best.row_id = Some(best.hits[slot].id)
-            }
+            index_hit(mut best, slot)
         }
-        let mut parent = slot
-        let half = n / 2
-        while parent < half {
-            let mut child = 2 * parent + 1
-            let mut cs = best.hits[child].hit.score
-            if child + 1 < n {
-                let rs = best.hits[child + 1].hit.score
-                if float.lt(rs, cs)
-                    || (float.eq(rs, cs) && ranks_worse(best.hits[child + 1], best.hits[child])) {
-                    child += 1
-                    cs = rs
-                }
-            }
-            let ps = best.hits[parent].hit.score
-            if float.gt(cs, ps)
-                || (float.eq(cs, ps) && !ranks_worse(best.hits[child], best.hits[parent])) {
-                break
-            }
-            list.swap(mut best.hits, parent, child)
-            let (at_p, at_c) = (best.hits[parent].id, best.hits[child].id)
-            best.slots[at_p] = parent
-            best.slots[at_c] = child
-            parent = child
-        }
+        sink_hits(mut best.hits, mut best.slots, slot, n)
     }
 }
 
@@ -4295,7 +4316,7 @@ fn clauses_hold(scoring: Scoring, analysis: Analysis, ordinal: u64) -> Result[bo
     Ok(true)
 }
 
-fn length_norm(scoring: Scoring, length: u64) -> f64 {
+fn length_norm(scoring: Scoring, length: u64) -> f64 noalloc {
     let size: f64 = float.from_int(length)
     1.0 - scoring.params.b + scoring.params.b * (size / scoring.mean)
 }
@@ -4361,7 +4382,7 @@ fn passage_scores(scoring: Scoring, analysis: Analysis) -> List[(u64, f64)] {
 }
 
 // Whether a hit of `score` at (`raw`, `passage`) would enter the heap.
-fn enters_raw[K](best: HitHeap[K], k: u64, raw: RawKey, passage: u64, score: f64) -> bool {
+fn enters_raw[K](best: HitHeap[K], k: u64, raw: RawKey, passage: u64, score: f64) -> bool noalloc {
     if list.len(best.hits) < k {
         return true
     }
@@ -4373,8 +4394,19 @@ fn enters_raw[K](best: HitHeap[K], k: u64, raw: RawKey, passage: u64, score: f64
         )
 }
 
-fn enters[K](best: HitHeap[K], k: u64, raw: Bytes, passage: u64, score: f64) -> bool {
-    enters_raw(best, k, raw_key(clone(raw)), passage, score)
+fn enters[K](best: HitHeap[K], k: u64, raw: Bytes, passage: u64, score: f64) -> bool noalloc {
+    if list.len(best.hits) < k {
+        return true
+    }
+    let worst = view best.hits[0]
+    if float.gt(score, worst.hit.score) {
+        return true
+    }
+    if !float.eq(score, worst.hit.score) {
+        return false
+    }
+    let ord = compare_bytes_raw(raw, worst.raw)
+    ord == Less || (ord == Equal && passage < worst.hit.passage)
 }
 
 // Offers each scored passage of the row at `raw` to the heap.
@@ -5503,34 +5535,14 @@ fn query_ranked[K, V](
     Ok(ranked_hits(take best))
 }
 
-fn sink_sorted[K](mut hits: List[RankedHit[K]], start: u64, end: u64) {
-    let mut at = start
-    let half = end / 2
-    while at < half {
-        let mut child = 2 * at + 1
-        if child + 1 < end && ranks_worse(hits[child + 1], hits[child]) {
-            child += 1
-        }
-        list.swap(mut hits, at, child)
-        at = child
-    }
-    while at > start {
-        let parent = (at - 1) / 2
-        if !ranks_worse(hits[at], hits[parent]) {
-            break
-        }
-        list.swap(mut hits, at, parent)
-        at = parent
-    }
-}
-
 fn ranked_hits[K](take best: HitHeap[K]) -> List[Hit[K]] {
     let HitHeap(hits: mut sorted, ..) = take best
+    let mut no_slots: List[u64] = list.new()
     let mut end = list.len(sorted)
     while end > 1 {
         end -= 1
         list.swap(mut sorted, 0, end)
-        sink_sorted(mut sorted, 0, end)
+        sink_hits(mut sorted, mut no_slots, 0, end)
     }
     let mut hits: List[Hit[K]] = list.with_capacity(list.len(sorted))
     for take RankedHit(hit: take hit, ..) in take sorted {
