@@ -24,10 +24,10 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/collections",
                 major: 1,
-                root: "sha256:b845c2b267a533c870c2ee4507cbe3bb5eadf24c0613068dd698db0e5f9fbda6",
+                root: "sha256:83a665428fc1f8de02a8d6aee8d08dc4bf2c84bc7dc915f197db61e13e09c45a",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/collections",
-                    rev: "ccf78e4d35e9551e7e8d29cb8f7d71d7c2c0ef34",
+                    rev: "90920e388852651f050f228523fd852cbf963500",
                 ),
                 authority: [],
             ),
