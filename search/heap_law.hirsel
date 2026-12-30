@@ -6,7 +6,50 @@ fn grouped_heap_matches_sorted_candidates() -> Result[(), ()] {
         check_heap(k, false)
         check_heap(k, true)
     }
+    check_unlucky_medians(4096)
     Ok(())
+}
+
+// Scores that hand `sort_words` the two best remaining keys as its first and
+// middle samples, so each partition strips two keys. The hits must come out
+// by score within a multiple of n log n steps; stripping takes n * n / 4.
+fn check_unlucky_medians(n: u64) {
+    let mut home: List[u64] = list.new()
+    for i in 0u64 .. n {
+        list.push(mut home, i)
+    }
+    let mut ranks: List[u64] = list.new()
+    list.fill(mut ranks, n, 0u64)
+    let mut lo = 0u64
+    let mut rank = 0u64
+    while lo + 2 < n {
+        let mid = lo + (n - 1 - lo) / 2
+        ranks[home[lo]] = rank
+        ranks[home[mid]] = rank + 1
+        home[mid] = home[lo + 1]
+        lo += 2
+        rank += 2
+    }
+    while lo < n {
+        ranks[home[lo]] = rank
+        lo += 1
+        rank += 1
+    }
+    let mut best: HitHeap[u64] = empty_heap()
+    for key in 0u64 .. n {
+        let score: f64 = float.from_int(n - ranks[key])
+        keep_hit(mut best, n + 1, Word(key), key, 0, score, Individual)
+    }
+    let sorted: Result[List[Hit[u64]], OutOfTime] = bound steps 100 * n {
+        ranked_hits(take best)
+    }
+    let Ok(take hits) = take sorted else {
+        fail("the sort walked too many keys")
+    }
+    assert(list.len(hits) == n)
+    for at in 0u64 .. n {
+        assert(ranks[hits[at].key] == at)
+    }
 }
 
 fn check_heap(k: u64, rows: bool) {

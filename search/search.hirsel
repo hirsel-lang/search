@@ -4487,17 +4487,24 @@ fn heap_with_capacity[K](k: u64) -> HitHeap[K] {
 
 // Sorts fixed 8-byte HeapKeys best-first (higher ord_score, smaller word,
 // smaller passage) in place with iterative median-of-3 quicksort + insertion sort.
-fn sort_words(mut order: List[HeapKey]) noalloc {
+// Gives up and returns false, with `order` permuted, once the partitions have
+// walked 2 n log n keys.
+fn sort_words(mut order: List[HeapKey]) -> bool noalloc {
     let n = list.len(order)
     if n <= 1 {
-        return
+        return true
     }
+    let mut budget = 2 * n * (64 - int.widen(int.leading_zeros(n)))
     let mut stack: Inline[u64, 128] = [0; 128]
     let mut sp = 0u64
     let mut lo = 0u64
     let mut hi = n - 1
     loop {
         while hi - lo >= 16 {
+            if budget < hi - lo {
+                return false
+            }
+            budget -= hi - lo
             let mid = lo + (hi - lo) / 2
             let a = order[lo]
             let b = order[mid]
@@ -4621,6 +4628,7 @@ fn sort_words(mut order: List[HeapKey]) noalloc {
         }
         order[at] = item
     }
+    true
 }
 
 fn sink_general(
@@ -4791,14 +4799,7 @@ fn keep_hit[K](
                 },
             }
             let n = list.len(best.order)
-            let b = float.to_bits64(score)
-            let ord_score = if b == 0x8000000000000000u64 {
-                0x8000000000000000u64
-            } else if (b >> 63) != 0 {
-                ~b
-            } else {
-                b ^ 0x8000000000000000u64
-            }
+            let ord_score = score_key(score)
             if is_per_row && best.has_row && word == best.row_word {
                 let entry_slot = best.row_entry
                 let heap_idx = if best.row_pos < n && best.order[best.row_pos].slot == entry_slot {
@@ -6370,23 +6371,19 @@ fn ranked_hits[K](take best: HitHeap[K]) -> List[Hit[K]] {
     ) = take best
     let mut no_pos: List[u64] = list.new()
     let n = list.len(sorted)
-    if n > 1 {
-        if !has_variable {
-            sort_words(mut sorted)
-        } else {
-            if !heapified {
-                let mut root = n / 2
-                while root != 0 {
-                    root -= 1
-                    let _ = sink_general(mut sorted, var_raws, true, mut no_pos, root, n)
-                }
+    if has_variable || !sort_words(mut sorted) {
+        if !has_variable || !heapified {
+            let mut root = n / 2
+            while root != 0 {
+                root -= 1
+                let _ = sink_general(mut sorted, var_raws, has_variable, mut no_pos, root, n)
             }
-            let mut end = n
-            while end > 1 {
-                end -= 1
-                list.swap(mut sorted, 0, end)
-                let _ = sink_general(mut sorted, var_raws, true, mut no_pos, 0, end)
-            }
+        }
+        let mut end = n
+        while end > 1 {
+            end -= 1
+            list.swap(mut sorted, 0, end)
+            let _ = sink_general(mut sorted, var_raws, has_variable, mut no_pos, 0, end)
         }
     }
     let mut hits: List[Hit[K]] = list.with_capacity(n)
