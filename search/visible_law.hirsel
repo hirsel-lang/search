@@ -1,6 +1,6 @@
 type Answers = (List[List[search.Hit[u64]]], List[(String, f64)])
 
-fn visible_cases(db: store.Db, s: search.Text[u64, Doc], isolated: bool) -> Answers waits {
+fn visible_cases(db: store.Db, s: search.Text[u64, Doc], isolated: bool) -> Answers {
     let Seen(
         take found,
     ) = result
@@ -196,7 +196,7 @@ fn visible_cases(db: store.Db, s: search.Text[u64, Doc], isolated: bool) -> Answ
 /// bug: unrelated rows affect scoring, top-k, term expansion or refusal.
 /// oracle: an independent database containing only the admitted rows.
 @test
-fn visible_corpus(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn visible_corpus(clock: Clock, random: Random) -> Result[(), ()] {
     let (take base, docs, s) = open_docs(clock, random, stop_the())
     let (take twin, only, index) = open_docs(clock, random, stop_the())
     let mut shared = take base

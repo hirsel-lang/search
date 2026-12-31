@@ -56,7 +56,7 @@ fn open_docs(
     clock: Clock,
     random: Random,
     take stop_words: List[String],
-) -> (store.Db, Docs, search.Text[u64, Doc]) waits {
+) -> (store.Db, Docs, search.Text[u64, Doc]) {
     let mut db = result
         .unwrap(store.memory(
         clock,
@@ -89,7 +89,7 @@ fn expect_hit(hits: List[search.Hit[u64]], rank: u64, id: u64, score: f64) {
     }
 }
 
-fn load_fixture(mut db: store.Db, docs: Docs) -> () waits {
+fn load_fixture(mut db: store.Db, docs: Docs) -> () {
     let loaded = result
         .unwrap(store.run(
         mut db,
@@ -122,7 +122,7 @@ fn look_query(
     k: u64,
     params: search.Bm25,
     filter: Filter,
-) -> Found waits {
+) -> Found {
     let read_handle = result.unwrap(store.reader(db))
     let env = (
         store.copy_env(docs),
@@ -202,7 +202,7 @@ fn put_search_batch(
     docs: Docs,
     low: u64,
     high: u64,
-) -> Result[(), store.Error] waits {
+) -> Result[(), store.Error] {
     let outcome = store.run(
         mut db,
         None,
@@ -244,7 +244,7 @@ fn check_read_only_search(
     source: store.ReadOnly,
     expected: List[search.Hit[u64]],
     tail_count: u64,
-) -> Result[(), store.Error] waits {
+) -> Result[(), store.Error] {
     let (take docs, take text, take projection) = store.bind_read_only(source, disk_search_schema)?
     let reads = store.read_only_reader(source, 0)?
     let snap = store.read_only_snapshot(source)
@@ -316,7 +316,7 @@ fn read_only_search_form_b_law(
     clock: Clock,
     random: Random,
     tasks: Tasks,
-) -> Result[(), store.Error] waits {
+) -> Result[(), store.Error] {
     let mut name = string.with_capacity(64)
     string.push(mut name, "search-read-only-")
     let directory = result.unwrap(host.mkdtemp(d, mut name))
@@ -390,7 +390,7 @@ fn read_only_search_form_b_law(
 }
 
 @test
-fn snapshot_bm25(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn snapshot_bm25(clock: Clock, random: Random) -> Result[(), ()] {
     let mut stop_words: List[String] = list.new()
     list.push(mut stop_words, string.from("THE"))
     let analyzer = search.tokenizer(clone(stop_words))
@@ -534,7 +534,7 @@ fn mask_contains(mask: u64, id: u64) -> bool {
 }
 
 @test
-fn filtered_top_k(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn filtered_top_k(clock: Clock, random: Random) -> Result[(), ()] {
     let (take opened, docs, text) = open_docs(clock, random, stop_the())
     let mut db = take opened
     load_fixture(mut db, docs)
@@ -604,7 +604,7 @@ fn run_query(
     take steps: List[Step],
     q: String,
     k: u64,
-) -> Found waits {
+) -> Found {
     let ran = result
         .unwrap(store.run(
         mut db,
@@ -901,7 +901,7 @@ fn has_terms(body: String) -> bool {
 // row) and queries, inside that transaction or through a look after it
 // commits. Some rounds rebuild both records or step their build: until the
 // build ends a query may answer NotReady, and any answer it gives is exact.
-fn history(clock: Clock, random: Random, seed: u64, mut tally: Tally) waits {
+fn history(clock: Clock, random: Random, seed: u64, mut tally: Tally) {
     let (take opened, docs, text) = open_docs(clock, random, stop_the())
     let mut db = take opened
     let mut model: List[Option[String]] = list.new()
@@ -987,7 +987,7 @@ fn history(clock: Clock, random: Random, seed: u64, mut tally: Tally) waits {
 /// differently from the model's brute-force BM25 over its rows.
 /// oracle: brute-force BM25 over the test's model rows, with ties broken in key order.
 @test
-fn bm25_histories(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn bm25_histories(clock: Clock, random: Random) -> Result[(), ()] {
     let mut tally = Tally(straddles: 0, not_ready: 0, empty_rows: 0, queries: 0)
     for seed in 0u64 .. 6 {
         history(clock, random, seed * 7919 + 1, mut tally)
@@ -1047,7 +1047,7 @@ fn step_body(
     rounds: u64,
     replay_odds: u64,
     mut tally: Diff,
-) -> bool waits {
+) -> bool {
     for _ in 0u64 .. rounds {
         if draw(mut state) % replay_odds == 0 {
             let limit = 1 + draw(mut state) % 300
@@ -1165,7 +1165,7 @@ fn diff_run(
     q: String,
     k: u64,
     m: u64,
-) -> Found waits {
+) -> Found {
     let ran = result
         .unwrap(store.run(
         mut db,
@@ -1202,7 +1202,7 @@ fn diff_run(
     clone(done.value)
 }
 
-fn diff_look(db: store.Db, text: search.Text[u64, Doc], q: String, k: u64, m: u64) -> Found waits {
+fn diff_look(db: store.Db, text: search.Text[u64, Doc], q: String, k: u64, m: u64) -> Found {
     let read_handle = result.unwrap(store.reader(db))
     let looked = result
         .unwrap(store.look(
@@ -1251,7 +1251,7 @@ fn tiered_look(
     k: u64,
     m: u64,
     mut tally: Diff,
-) -> Found waits {
+) -> Found {
     let read_handle = result.unwrap(store.reader(db))
     let looked = result
         .unwrap(store.look(
@@ -1364,7 +1364,7 @@ fn replay(
     limit: u64,
     postings: u64,
     mut tally: Diff,
-) waits {
+) {
     let ran = result
         .unwrap(store.run(
         mut db,
@@ -1387,7 +1387,7 @@ fn replay(
 // generations after it, so at rest each generation holds more rows than all
 // newer ones together: G generations hold at least 2^G - 1 rows, and
 // G <= floor(log2(R + 1)) for R rows folded, unless one generation stands.
-fn check_index(mut db: store.Db, text: search.Text[u64, Doc]) waits {
+fn check_index(mut db: store.Db, text: search.Text[u64, Doc]) {
     let ran = result
         .unwrap(store.run(
         mut db,
@@ -1449,7 +1449,7 @@ fn twin_options() -> store.Opening {
     store.writer_opening(Directory, 2147483648u64, settings)
 }
 
-fn open_twin(d: Dir, tasks: Tasks, clock: Clock, random: Random, mut name: String) -> Twin waits {
+fn open_twin(d: Dir, tasks: Tasks, clock: Clock, random: Random, mut name: String) -> Twin {
     let directory = result.unwrap(host.mkdtemp(d, mut name))
     let options = twin_options()
     let mut db = result.unwrap(store.open(tasks, directory, clock, random, options))
@@ -1461,7 +1461,7 @@ fn open_twin(d: Dir, tasks: Tasks, clock: Clock, random: Random, mut name: Strin
 // page and block it reads next comes Cold from its packs: without the cut,
 // open would replay the journal into the Tiered tables and leave their
 // pages in the cache.
-fn reopen_twin(tasks: Tasks, clock: Clock, random: Random, take twin: Twin) -> Twin waits {
+fn reopen_twin(tasks: Tasks, clock: Clock, random: Random, take twin: Twin) -> Twin {
     let Twin(db: take closing, directory: directory, options: options, ..) = take twin
     let mut db = take closing
     let _ = result.unwrap(store.checkpoint(mut db))
@@ -1507,7 +1507,7 @@ fn deepen(
     mut model: List[Option[String]],
     mut state: u64,
     mut tally: Diff,
-) waits {
+) {
     let mut steps: List[Step] = list.new()
     for key in 0u64 .. KEYS {
         let mut body = string.from("red")
@@ -1561,7 +1561,7 @@ fn diff_history(
     seed: u64,
     deep: bool,
     mut tally: Diff,
-) waits {
+) {
     let (take opened, docs, text) = open_docs(clock, random, stop_the())
     let mut db = take opened
     let mut name = string.with_capacity(64)
@@ -1745,7 +1745,7 @@ fn block_max_differential(
     clock: Clock,
     random: Random,
     tasks: Tasks,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let mut tally = new_diff()
     for seed in 0u64 .. 3 {
         diff_history(d, tasks, clock, random, seed * 104729 + 17, seed == 0, mut tally)
@@ -1782,7 +1782,7 @@ fn block_max_differential(
 }
 
 @test
-fn search_merge_page(clock: Clock, random: Random) -> Result[(), store.Error] waits {
+fn search_merge_page(clock: Clock, random: Random) -> Result[(), store.Error] {
     let (take opened, _, take text) = open_docs(clock, random, stop_the())
     let mut db = take opened
     search.check_merge_page(mut db, text)?
@@ -1830,7 +1830,7 @@ fn expect_snippet(
 /// Over the fixture's six rows, red and blue each lie in four and green in
 /// three, so green weighs ln 2 and red and blue ln(1 + 2.5/4.5) each.
 @test
-fn snippet_weighs_terms_by_inverse_frequency(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn snippet_weighs_terms_by_inverse_frequency(clock: Clock, random: Random) -> Result[(), ()] {
     let (take opened, docs, text) = open_docs(clock, random, stop_the())
     let mut db = take opened
     load_fixture(mut db, docs)
@@ -1937,7 +1937,7 @@ fn analyzed_terms(_id: u64, row: Analyzed) -> Result[search.Terms, Capacity] {
 fn open_analyzed(
     clock: Clock,
     random: Random,
-) -> (store.Db, store.Table[u64, Analyzed], search.Text[u64, Analyzed]) waits {
+) -> (store.Db, store.Table[u64, Analyzed], search.Text[u64, Analyzed]) {
     let mut db = result
         .unwrap(store.memory(
         clock,
@@ -1959,7 +1959,7 @@ fn open_analyzed(
     (take db, docs, take text)
 }
 
-fn project_idle(mut db: store.Db) waits {
+fn project_idle(mut db: store.Db) {
     loop {
         match store.tend(mut db, store.Limits(rows: 256, byte_limit: 1048576, postings: 4096)) {
             Ok(debt) if store.idle(debt) => break,
@@ -2083,7 +2083,7 @@ fn extreme_rows() -> List[Analyzed] {
 /// ranks equal scores out of key order.
 /// oracle: brute-force BM25 over the rows' own analyses, ties in key order.
 @test
-fn packed_scores_rank_parity(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn packed_scores_rank_parity(clock: Clock, random: Random) -> Result[(), ()] {
     let (take opened, docs, text) = open_analyzed(clock, random)
     let mut db = take opened
     let rows = extreme_rows()
@@ -2221,7 +2221,7 @@ fn bounded_query(tx: store.Tx, s: search.Text[u64, Doc], text: String, rarest: b
 /// oracle: hand-derived tokens and postings, and brute-force BM25 over the
 /// analyses written out by hand without the dropped terms.
 @test
-fn term_bound_drops_long_terms(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn term_bound_drops_long_terms(clock: Clock, random: Random) -> Result[(), ()] {
     // `ǰab` is 4 bytes but folds to 5 (`j`, U+030C, `ab`); `ǰ` folds to 3.
     let tokens = search.tokenize(
         search.max_term_bytes(search.tokenizer(list.new()), 4),
@@ -2403,7 +2403,7 @@ fn fold_batch(
     docs: store.Table[u64, Analyzed],
     first: u64,
     rows: List[Analyzed],
-) waits {
+) {
     let held: List[Analyzed] = clone(rows)
     let wrote = result
         .unwrap(store.run(
@@ -2461,7 +2461,7 @@ fn one_term(take term: String, tf: u64, length: u64) -> Analyzed {
 /// block is passed over and the best row is lost.
 /// oracle: brute-force BM25 over the rows' own analyses.
 @test
-fn a_block_bound_covers_scores_that_round_up(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn a_block_bound_covers_scores_that_round_up(clock: Clock, random: Random) -> Result[(), ()] {
     let (take opened, docs, text) = open_analyzed(clock, random)
     let mut db = take opened
     let mut rows: List[Analyzed] = list.new()
@@ -2511,7 +2511,7 @@ fn a_block_bound_covers_scores_that_round_up(clock: Clock, random: Random) -> Re
 /// oracle: brute-force BM25 over the rows' own analyses; the low
 /// generations' rows score below every row of the high one by construction.
 @test
-fn ceiling_skips_generations(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn ceiling_skips_generations(clock: Clock, random: Random) -> Result[(), ()] {
     let (take opened, docs, text) = open_analyzed(clock, random)
     let mut db = take opened
     let mut rows: List[Analyzed] = list.new()
@@ -2592,7 +2592,7 @@ fn ceiling_skips_generations(clock: Clock, random: Random) -> Result[(), ()] wai
 /// restricted to the filter's keys; the term's block rows, counted from the
 /// store.
 @test
-fn sparse_filter_ranks_filtered_rows(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn sparse_filter_ranks_filtered_rows(clock: Clock, random: Random) -> Result[(), ()] {
     let (take opened, docs, text) = open_analyzed(clock, random)
     let mut db = take opened
     let mut rows: List[Analyzed] = list.new()
@@ -2838,7 +2838,7 @@ fn fuzzy_look[V](
     edits: u64,
     prefix: u64,
     expansions: u64,
-) -> Result[List[search.Hit[u64]], search.FuzzyError] waits {
+) -> Result[List[search.Hit[u64]], search.FuzzyError] {
     let read = result.unwrap(store.reader(db))
     let env = (store.copy_env(text), store.copy_env(query), k, edits, prefix, expansions)
     let looked = result
@@ -2872,7 +2872,7 @@ fn fuzzy_look[V](
 /// bug: a non-viable prefix seek skips a viable sibling, a transposition
 /// leaf or a multibyte term, or expansion stops silently at its budget.
 @test
-fn fuzzy_prefix_seeks_match_full_osa_matrix(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn fuzzy_prefix_seeks_match_full_osa_matrix(clock: Clock, random: Random) -> Result[(), ()] {
     let (take opened, docs, text) = open_docs(clock, random, stop_the())
     let mut db = take opened
     let mut terms: List[String] = list.new()
@@ -2983,7 +2983,7 @@ fn fuzzy_prefix_seeks_match_full_osa_matrix(clock: Clock, random: Random) -> Res
 /// The 1-edit row has higher term frequency and the earlier primary key.
 /// A row matching both tiers must appear once, among the exact hits.
 @test
-fn fuzzy_exact_beats_higher_bm25_one_edit(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn fuzzy_exact_beats_higher_bm25_one_edit(clock: Clock, random: Random) -> Result[(), ()] {
     let (take opened, docs, text) = open_analyzed(clock, random)
     let mut db = take opened
     let loaded = result
@@ -3056,7 +3056,7 @@ fn hand_row(length: u64, terms: List[(String, u64)]) -> Analyzed {
 fn bm25f_field_boosts_rank_as_hand_counted_analyses(
     clock: Clock,
     random: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let mut db = result
         .unwrap(store.memory(
         clock,
@@ -3160,7 +3160,7 @@ fn prefix_look(
     text: search.Text[u64, Doc],
     query: String,
     expansions: u64,
-) -> Result[List[search.Hit[u64]], search.FuzzyError] waits {
+) -> Result[List[search.Hit[u64]], search.FuzzyError] {
     let read = result.unwrap(store.reader(db))
     let looked = result
         .unwrap(store.look(
@@ -3192,7 +3192,7 @@ fn plain_look(
     db: store.Db,
     text: search.Text[u64, Doc],
     query: String,
-) -> List[search.Hit[u64]] waits {
+) -> List[search.Hit[u64]] {
     let read = result.unwrap(store.reader(db))
     let looked = result
         .unwrap(store.look(
@@ -3241,7 +3241,7 @@ fn same_ranking(actual: List[search.Hit[u64]], expected: List[search.Hit[u64]]) 
 fn query_prefix_matches_spelled_out_completions(
     clock: Clock,
     random: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (take opened, docs, text) = open_docs(clock, random, stop_the())
     let mut db = take opened
     let loaded = result
@@ -3321,7 +3321,7 @@ fn query_prefix_matches_spelled_out_completions(
 fn posting_block_varint_refuses_tenth_octet_overflow(
     clock: Clock,
     random: Random,
-) -> Result[(), store.Error] waits {
+) -> Result[(), store.Error] {
     let (take opened, docs, text) = open_docs(clock, random, list.new())
     let mut db = take opened
     put_search_batch(mut db, docs, 0, 1)?
@@ -3393,7 +3393,7 @@ fn note_terms(_id: String, row: Doc) -> Result[search.Terms, Capacity] {
     Ok(search.passages(search.tokenizer(stop_the()), body_lines(row.body)))
 }
 
-fn open_notes(clock: Clock, random: Random) -> (store.Db, Notes, search.Text[String, Doc]) waits {
+fn open_notes(clock: Clock, random: Random) -> (store.Db, Notes, search.Text[String, Doc]) {
     let mut db = result
         .unwrap(store.memory(
         clock,
@@ -3452,7 +3452,7 @@ fn long_key(i: u64) -> String {
 }
 
 // Commits the steps over long keys: Some(body) puts row i, None deletes it.
-fn write_notes(mut db: store.Db, notes: Notes, take steps: List[(u64, Option[String])]) waits {
+fn write_notes(mut db: store.Db, notes: Notes, take steps: List[(u64, Option[String])]) {
     let wrote = result
         .unwrap(store.run(
         mut db,
@@ -3481,7 +3481,7 @@ fn check_notes(
     mut db: store.Db,
     text: search.Text[String, Doc],
     model: List[Option[String]],
-) -> List[u32] waits {
+) -> List[u32] {
     let queries: Inline[
         String,
         5,
@@ -3547,7 +3547,7 @@ fn note_rows(
     text: search.Text[String, Doc],
     g: u32,
     term: String,
-) -> (u64, u64) waits {
+) -> (u64, u64) {
     let ran = result
         .unwrap(store.run(
         mut db,
@@ -3574,7 +3574,7 @@ fn note_rows(
 /// about ten keys, past the nine fences a fences page holds), each `soloI`
 /// is one row's, and the deletes leave `shrink` two rows.
 @test
-fn inline_split_crossings(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn inline_split_crossings(clock: Clock, random: Random) -> Result[(), ()] {
     let (take opened, notes, text) = open_notes(clock, random)
     let mut db = take opened
     let mut model: List[Option[String]] = list.new()
@@ -3733,7 +3733,7 @@ fn win8_draw_body(mut state: u64) -> String {
     take body
 }
 
-fn win8_check_inline[K, V](mut db: store.Db, text: search.Text[K, V], tag: String) waits {
+fn win8_check_inline[K, V](mut db: store.Db, text: search.Text[K, V], tag: String) {
     let ran = result
         .unwrap(store.run(
         mut db,
@@ -3760,7 +3760,7 @@ fn win8_look_bool(
     text: search.Text[u64, Doc],
     q: String,
     k: u64,
-) -> List[search.Hit[u64]] waits {
+) -> List[search.Hit[u64]] {
     let read = result.unwrap(store.reader(db))
     let looked = result
         .unwrap(store.look(
@@ -3798,7 +3798,7 @@ fn win8_look_filtered(
     q: String,
     k: u64,
     bits: std.bitset.BitSet,
-) -> List[search.Hit[u64]] waits {
+) -> List[search.Hit[u64]] {
     let read = result.unwrap(store.reader(db))
     let looked = result
         .unwrap(store.look(
@@ -3835,7 +3835,7 @@ fn win8_look_prefix(
     text: search.Text[u64, Doc],
     q: String,
     k: u64,
-) -> List[search.Hit[u64]] waits {
+) -> List[search.Hit[u64]] {
     let read = result.unwrap(store.reader(db))
     let looked = result
         .unwrap(store.look(
@@ -3869,7 +3869,7 @@ fn win8_look_fuzzy(
     text: search.Text[u64, Doc],
     q: String,
     k: u64,
-) -> List[search.Hit[u64]] waits {
+) -> List[search.Hit[u64]] {
     let read = result.unwrap(store.reader(db))
     let looked = result
         .unwrap(store.look(
@@ -3906,7 +3906,7 @@ fn win8_check_snapshot(
     text: search.Text[u64, Doc],
     model: List[Option[String]],
     tag: String,
-) waits {
+) {
     // 1. Plain single-term, multi-term, stop-word, and missing-term queries
     // across exact tie-breaking cutoffs k = 1, 3, 7, 100.
     for q in ["red", "red blue", "alpha beta gamma", "gold delta bold", "the", "missing"] {
@@ -4091,7 +4091,7 @@ fn win8_check_articles(
     text: search.Text[u64, Article],
     model: List[Option[Article]],
     tag: String,
-) waits {
+) {
     let read = result.unwrap(store.reader(db))
     for q in ["red fox cat", "dog", "cat red", "alpha beta"] {
         let ranking = win8_article_ranking(model, q)
@@ -4134,7 +4134,7 @@ fn win8_check_articles(
 /// 754 score, key, and passage parity) plus `check_inline_block_sizes` and
 /// `check_integrity`.
 @test
-fn win8_differential_oracle_law(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn win8_differential_oracle_law(clock: Clock, random: Random) -> Result[(), ()] {
     let (take opened, docs, text) = open_docs(clock, random, stop_the())
     let mut db = take opened
     let mut state = 0x51a7c0deu64

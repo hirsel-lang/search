@@ -150,14 +150,14 @@ fn schema(mut d: store.Declare) -> Result[Handles, store.Error] {
     Ok(Handles(pages: take pages, text: take text, flat: take flat, ivf: take ivf))
 }
 
-fn open(tasks: Tasks, dir: Dir, clock: Clock, random: Random) -> (store.Db, Handles) waits {
+fn open(tasks: Tasks, dir: Dir, clock: Clock, random: Random) -> (store.Db, Handles) {
     let opening = store.writer_opening(Directory, 1073741824, store.default_settings())
     let mut db = result.unwrap(store.open(tasks, dir, clock, random, opening))
     let h = result.unwrap(store.bind_declaration(mut db, Migrate, schema))
     (take db, take h)
 }
 
-fn load(mut db: store.Db, h: Handles, clock: Clock, rows: u64) -> String waits {
+fn load(mut db: store.Db, h: Handles, clock: Clock, rows: u64) -> String {
     let began = host.mono_ns(clock)
     let mut making = 0u64
     let mut from = 0u64
@@ -230,14 +230,14 @@ fn note_schema(mut d: store.Declare) -> Result[Notes, store.Error] {
     Ok(Notes(rows: take rows, text: take text))
 }
 
-fn open_notes(tasks: Tasks, dir: Dir, clock: Clock, random: Random) -> (store.Db, Notes) waits {
+fn open_notes(tasks: Tasks, dir: Dir, clock: Clock, random: Random) -> (store.Db, Notes) {
     let opening = store.writer_opening(Directory, 1073741824, store.default_settings())
     let mut db = result.unwrap(store.open(tasks, dir, clock, random, opening))
     let h = result.unwrap(store.bind_declaration(mut db, Migrate, note_schema))
     (take db, take h)
 }
 
-fn load_notes(mut db: store.Db, h: Notes, rows: u64, words: u64) waits {
+fn load_notes(mut db: store.Db, h: Notes, rows: u64, words: u64) {
     let mut from = 0u64
     while from < rows {
         let until = order.min(from + BATCH, rows)
@@ -285,7 +285,7 @@ fn phrase_time(
     rows: u64,
     words: u64,
     mut answers: String,
-) -> (u64, String) waits {
+) -> (u64, String) {
     string.push(mut answers, "\(op) \(words)\n")
     let mut times: List[u64] = list.with_capacity(QUERIES)
     let mut total = 0u64
@@ -362,7 +362,7 @@ fn phrases(
     rows: u64,
     words: u64,
     mut answers: String,
-) -> (u64, String) waits {
+) -> (u64, String) {
     let fresh = result.is_ok(host.mkdir(root, "notes"))
     let dir = result.unwrap(std.dir.narrow(root, "notes"))
     let (take opened, h) = open_notes(tasks, dir, clock, random)
@@ -516,7 +516,7 @@ fn found(tx: store.Tx, h: Handles, op: String, q: Query) -> List[u64] {
     take out
 }
 
-fn ask(db: store.Db, h: Handles, op: String, q: Query) -> List[u64] waits {
+fn ask(db: store.Db, h: Handles, op: String, q: Query) -> List[u64] {
     let looked = result
         .unwrap(store.look_scoped(
         result.unwrap(store.reader(db)),
@@ -545,7 +545,7 @@ fn time(
     keys: u64,
     queries: u64,
     mut answers: String,
-) -> (u64, String) waits {
+) -> (u64, String) {
     string.push(mut answers, "\(op) \(keys)\n")
     let mut times: List[u64] = list.with_capacity(queries)
     let mut total = 0u64
@@ -588,7 +588,7 @@ fn filtered_hits(
     text: String,
     filter: search.Filter,
     stride: u64,
-) -> List[search.Hit[u64]] waits {
+) -> List[search.Hit[u64]] {
     let looked = result
         .unwrap(store.look_scoped(
         result.unwrap(store.reader(db)),
@@ -626,7 +626,7 @@ fn pair_time(
     keys: u64,
     stride: u64,
     mut answers: String,
-) -> (u64, String) waits {
+) -> (u64, String) {
     assert(rows > 0 && keys >= 3 && keys <= rows && stride > 0 && rows <= 4294967296u64 / stride)
     let mut dense: List[u64] = []
     let mut sparse: List[u64] = []
@@ -705,7 +705,7 @@ pub fn main(
     err: Stderr,
     out: Stdout,
     tasks: Tasks,
-) -> Result[(), WriteError] waits {
+) -> Result[(), WriteError] {
     let op = option.unwrap(args.get(argv, 0))
     let rows = result.unwrap(int.parse_uint(option.unwrap(args.get(argv, 1)), 10))
     if op == "phrases" {

@@ -1573,7 +1573,7 @@ type Derived[K, V]: shareable + send {
     positions: store.Table[(u32, Bytes), Positions],
     positional: bool,
     primary: std.codec.Key[K],
-    terms: StaticFn[fn(K, V) -> Result[Terms, Capacity]]
+    terms: StaticFn[fn(K, V) -> Result[Terms, Capacity] nowait]
 }
 
 pub opaque type Text[K, V]: shareable + send {
@@ -2266,11 +2266,11 @@ pub fn declare[K: inert, V](
     mut t: store.TableDecl[K, V],
     name: String,
     take analyzer: Tokenizer,
-    terms: StaticFn[fn(K, V) -> Result[Terms, Capacity]],
+    terms: StaticFn[fn(K, V) -> Result[Terms, Capacity] nowait],
 ) -> Result[Text[K, V], store.Error] {
     let docs = store.declared_table(t)?
     let stats = store.aggregate(mut d, mut t, suffixed(name, ".stats"), terms, group_key())?
-    let tail_by: StaticFn[fn(K, V) -> Result[List[K], Capacity]] = code.describe(tail_row_key)
+    let tail_by: StaticFn[fn(K, V) -> Result[List[K], Capacity] nowait] = code.describe(tail_row_key)
     let tail = store.covering(
         mut d,
         mut t,
@@ -2305,7 +2305,7 @@ pub fn declare[K: inert, V](
         terms: terms,
     )
     let applier: StaticFn[
-        fn(mut store.Tx, Derived[K, V], mut store.FoldPage[K, V]) -> Result[(), store.Error],
+        fn(mut store.Tx, Derived[K, V], mut store.FoldPage[K, V]) -> Result[(), store.Error] nowait,
     ] = code.describe(fold_apply)
     let merger: StaticFn[
         fn(
@@ -2313,10 +2313,10 @@ pub fn declare[K: inert, V](
             Derived[K, V],
             store.Merge,
             store.Limits,
-        ) -> Result[Option[Bytes], store.Error],
+        ) -> Result[Option[Bytes], store.Error] nowait,
     ] = code.describe(fold_merge)
     let dropper: StaticFn[
-        fn(mut store.Tx, Derived[K, V], u32, store.Limits) -> Result[bool, store.Error],
+        fn(mut store.Tx, Derived[K, V], u32, store.Limits) -> Result[bool, store.Error] nowait,
     ] = code.describe(fold_drop)
     let fold: store.Fold[
         Derived[K, V],
@@ -2353,7 +2353,7 @@ pub fn set_residency[K, V](
     mut db: store.Db,
     s: Text[K, V],
     r: store.Residency,
-) -> Result[(), store.Error] waits {
+) -> Result[(), store.Error] {
     let (_, stats) = store.aggregate_identity(s.stats)
     let (_, meta) = store.table_identity(s.derived.meta)
     let (_, fences) = store.table_identity(s.derived.fences)
@@ -2372,7 +2372,7 @@ pub fn set_residency[K, V](
 /// rebuild of the postings' generations. Queries answer NotReady until
 /// `store.index_build_step` finishes the statistics; until the projector's
 /// rebuild publishes, they read the old generations and the tail.
-pub fn rebuild[K, V](mut db: store.Db, s: Text[K, V]) -> Result[(), store.Error] waits {
+pub fn rebuild[K, V](mut db: store.Db, s: Text[K, V]) -> Result[(), store.Error] {
     store.rebuild_aggregate(mut db, s.stats)?
     let _ = store.rebuild(mut db, s.name)?
     Ok(())

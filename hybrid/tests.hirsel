@@ -392,7 +392,7 @@ fn rrf_fraction(c: u64, wl: u64, wv: u64, l: u64, v: u64) -> (u64, u64) {
 /// at least one checked case (one of them calibrated at k = 26, where the
 /// 101st to 104th rows move the leg's lowest score).
 @test
-fn dual_leg_query_fuses_oversampled_legs(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn dual_leg_query_fuses_oversampled_legs(clock: Clock, random: Random) -> Result[(), ()] {
     let mut db = result
         .unwrap(store.memory(
         clock,
@@ -629,7 +629,7 @@ fn page_query(
 /// bug: leg truncation changes earlier pages, stale vectors rank, or citations outlive edits.
 /// oracle: text ranks 2,3,4 and dot ranks 3,2,5. RRF gives 3/2 to 2,3 and 1/3 to 4,5.
 @test
-fn visible_pages(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn visible_pages(clock: Clock, random: Random) -> Result[(), ()] {
     let mut db = result
         .unwrap(store.memory(
         clock,

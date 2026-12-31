@@ -1,6 +1,6 @@
 // A page resumed after "a" must emit its extension, including a winning
 // tombstone. Reading the winning mention a second time adds a Point.
-pub fn check_merge_page[K, V](mut db: store.Db, s: Text[K, V]) -> Result[(), store.Error] waits {
+pub fn check_merge_page[K, V](mut db: store.Db, s: Text[K, V]) -> Result[(), store.Error] {
     let Committed(
         _,
     ) = store.run(
@@ -310,7 +310,7 @@ pub fn replace_packed[K, V](
     s: Text[K, V],
     term: String,
     take packed: Bytes,
-) -> Result[(), store.Error] waits {
+) -> Result[(), store.Error] {
     let Committed(
         _,
     ) = store.run(

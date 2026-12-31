@@ -8,7 +8,7 @@ fn recipe_terms(_id: u64, r: Recipe) -> Result[search.Terms, Capacity] {
 }
 
 @test
-fn find_document(clock: Clock, random: Random) -> Result[(), store.Error] waits {
+fn find_document(clock: Clock, random: Random) -> Result[(), store.Error] {
     let options = store.writer_opening(Memory, 1074790400u64, store.default_settings())
     let mut db = result.unwrap(store.memory(clock, random, options))
     let mut declaration = store.declare(db, Migrate)?

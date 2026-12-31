@@ -11,10 +11,10 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/collections",
                 major: 1,
-                root: "sha256:37ae2f1ea5864a79592855e47a46cd2b9dd5b0c1bb530da6ce15efff7c047155",
+                root: "sha256:ecc248d4753da489732216cb177779e162471cc7d4774fd37ef1fadc1e5fd31c",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/collections",
-                    rev: "3e1c85d7814f7c1f79d91cf1c7e6816832912dde",
+                    rev: "cb04a16d936caae9db034bbdc1e82bd9f0956cbb",
                 ),
                 authority: [],
             ),
@@ -44,10 +44,10 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/vector",
                 major: 1,
-                root: "sha256:1824868979228429ff4443ee2370fb9882f8a11d645f727c643e9006c50821b5",
+                root: "sha256:1ab62a2f3e736c6678af17b779dcc8a92317304d25ad88144b6f5190c93e5665",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/vector",
-                    rev: "432310161aaf7f5612cab50d5cfabefb009b6a0c",
+                    rev: "e5996ce7a6f4245e11f191d27c726584fd002c74",
                 ),
                 authority: [Dir, Clock, Random, Tasks],
             ),

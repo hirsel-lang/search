@@ -7,7 +7,7 @@ type CutDisk: send {
     ops: Latest[std.sim.fs.GateCounts],
 }
 
-fn serve_cut_disk(take job: CutDisk) -> std.sim.fs.Fs waits {
+fn serve_cut_disk(take job: CutDisk) -> std.sim.fs.Fs {
     let CutDisk(
         image: take saved,
         port: take port,
@@ -40,7 +40,7 @@ fn put_durably(
     mut db: store.Db,
     docs: Docs,
     take steps: List[Step],
-) -> Result[(), store.Error] waits {
+) -> Result[(), store.Error] {
     let ran = store.run(
         mut db,
         None,
@@ -68,7 +68,7 @@ fn cut_answers(
     text: search.Text[u64, Doc],
     model: List[Option[String]],
     what: String,
-) waits {
+) {
     for q in ["red", "blue green", "+red -green", "\"red,blue\""] {
         let found = diff_look(db, text, q, 1000, 0)
         let Ok(hits) = take found else {
@@ -82,7 +82,7 @@ fn cut_answers(
 
 // Stops the disk before write or barrier number `stop` of a fold, merge and
 // checkpoint. Returns whether they got that far.
-fn cut_once(clock: Clock, random: Random, tasks: Tasks, stop: u64, seed: u64) -> bool waits {
+fn cut_once(clock: Clock, random: Random, tasks: Tasks, stop: u64, seed: u64) -> bool {
     let what = "power cut before write \(stop), plan \(seed)"
     let (directory, port) = provide.dir(bytes 262144)
     let (
@@ -246,7 +246,7 @@ fn cut_once(clock: Clock, random: Random, tasks: Tasks, stop: u64, seed: u64) ->
 /// oracle: brute-force BM25 over the committed rows, keys, passages and score
 /// bits, on reopening and after the build finishes.
 @test
-fn index_power_cut(clock: Clock, random: Random, tasks: Tasks) -> Result[(), ()] waits {
+fn index_power_cut(clock: Clock, random: Random, tasks: Tasks) -> Result[(), ()] {
     let mut stop = 0u64
     while cut_once(clock, random, tasks, stop, stop + 1) {
         stop += 1
