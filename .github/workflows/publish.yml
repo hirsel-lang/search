@@ -30,10 +30,15 @@ jobs:
           sha256: f5fd260944fcc4983cb5f7dc2e37b1dd50940adbcf2d210cf785aa9cec512a1c
       - id: store
         uses: hirsel-lang/.github/.github/actions/hirsel-package-store@2539bbe784d09a2adb3938eebacefaf711d8a0f7
-      - name: Run the package tests
+      - name: Verify the packages
         run: |
+          hirsel fmt --check search hybrid
+          hirsel check search --frozen --package-store "${{ steps.store.outputs.path }}"
+          hirsel check hybrid --frozen --package-store "${{ steps.store.outputs.path }}"
           hirsel test hybrid --all --frozen --package-store "${{ steps.store.outputs.path }}" --grant Clock --grant Random --rerun --test-timeout 300 -j 2
-          hirsel test search --all --frozen --package-store "${{ steps.store.outputs.path }}" --grant Clock --grant Random --grant Tasks --grant Fs --rerun --test-timeout 300 -j 2
+          hirsel test search --all --frozen --package-store "${{ steps.store.outputs.path }}" --grant Clock --grant Random --grant Tasks --rerun --test-timeout 300 -j 2
+          hirsel pack search --frozen --package-store "${{ steps.store.outputs.path }}" -o "$RUNNER_TEMP/search.hirselpkg"
+          hirsel pack hybrid --frozen --package-store "${{ steps.store.outputs.path }}" -o "$RUNNER_TEMP/hybrid.hirselpkg"
       - name: Publish the workspace
         env:
           DRY_RUN: ${{ inputs.dry_run }}

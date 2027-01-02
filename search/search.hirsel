@@ -281,23 +281,15 @@ fn put_varint(mut out: Bytes, x: u64) {
 
 // The LEB128 varint at `at`, which moves past it.
 fn take_varint(b: Bytes, mut at: u64) -> Result[u64, store.Error] {
-    let mut value = 0u64
-    let mut shift = 0u64
-    loop {
-        if at >= list.len(b) || shift > 63 {
-            return Error(MigrationFault)
-        }
-        let byte: u64 = int.widen(b[at])
-        at += 1
-        if shift == 63 && byte > 1 {
-            return Error(MigrationFault)
-        }
-        value = value | ((byte & 0x7f) << shift)
-        if byte < 0x80 {
-            return Ok(value)
-        }
-        shift += 7
+    let mut c = match bitpack.cursor(b, at, list.len(b)) {
+        Ok(take cur) => take cur,
+        Error(_) => return Error(MigrationFault),
     }
+    let Ok(value) = bitpack.take_uleb128(mut c, VARINT) else {
+        return Error(MigrationFault)
+    }
+    at = bitpack.position(c)
+    Ok(value)
 }
 
 // Appends the low `width` bits of `value` to the bitstream whose last

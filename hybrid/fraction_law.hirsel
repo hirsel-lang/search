@@ -82,7 +82,7 @@ fn exact_rank_fractions() -> Result[(), ()] {
         [m, m - 1],
         [m, m],
     ]
-    let mut scratch = Scratch(left: list.new(), right: list.new())
+    let mut scratch = Scratch(left: bigint.biguint.zero(), right: bigint.biguint.zero())
     for c in [0u64, 60u64, 4294967294u64, m / 2, m - 1, m] {
         for weights in pairs {
             for a in pairs {

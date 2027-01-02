@@ -36,10 +36,17 @@ fn check_unlucky_medians(n: u64) {
         rank += 1
     }
     let mut best: HitHeap[u64] = empty_heap()
+    let mut raw_keys: List[HeapKey] = list.with_capacity(n)
     for key in 0u64 .. n {
         let score: f64 = float.from_int(n - ranks[key])
         keep_hit(mut best, n + 1, Word(key), key, 0, score, Individual)
+        list.push(
+            mut raw_keys,
+            HeapKey(ord_score: score_key(score), word: key, passage: 0, slot: key),
+        )
     }
+    // Verify the median-of-3 killer actually exhausts sort_words's budget and triggers fallback.
+    assert(!sort_words(mut raw_keys))
     let sorted: Result[List[Hit[u64]], OutOfTime] = bound steps 100 * n {
         ranked_hits(take best)
     }

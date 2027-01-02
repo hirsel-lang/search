@@ -5,9 +5,9 @@
 
 [`bench`](bench/) times ingest and queries. It is not published.
 
-Run both packages' laws offline against the vendored store.
+Run both packages' laws.
 
 ```sh
-hirsel test search --all --frozen --package-store vendor --grant Clock --grant Random --grant Tasks --grant Fs -j 2
-hirsel test hybrid --all --frozen --package-store vendor --grant Clock --grant Random -j 2
+hirsel test search --all --frozen --grant Clock --grant Random --grant Tasks -j 2
+hirsel test hybrid --all --frozen --grant Clock --grant Random -j 2
 ```

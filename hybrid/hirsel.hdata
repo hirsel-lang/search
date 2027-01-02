@@ -10,6 +10,16 @@ pkg_v1.Package(
     sources: [("hybrid.hirsel", "hybrid")],
     dependencies: [
         (
+            "bigint",
+            Published(
+                package: "hirsel.ai/bigint",
+                major: 1,
+                root: "sha256:6bfb2ac06a6ad0477ebb6647a588d89f728feda16436cdc008988f93eef60354",
+                locator: Registry("https://pkg.hirsel.ai"),
+                authority: [],
+            ),
+        ),
+        (
             "search",
             Path(
                 package: "hirsel.ai/search",
@@ -25,10 +35,10 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/vector",
                 major: 1,
-                root: "sha256:1ab62a2f3e736c6678af17b779dcc8a92317304d25ad88144b6f5190c93e5665",
+                root: "sha256:4d2f1dc9f630dc15253842fe2dee991bb54632d4804c20f4a25ffbeaa6e9f6fc",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/vector",
-                    rev: "e5996ce7a6f4245e11f191d27c726584fd002c74",
+                    rev: "9dc538583fbfe510356463508afccb39a736a128",
                 ),
                 authority: [Dir, Clock, Random, Tasks],
             ),

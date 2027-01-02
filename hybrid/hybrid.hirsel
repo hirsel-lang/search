@@ -14,112 +14,37 @@ pub type Hit[K] {
     ranks: List[u64]
 }
 
-// A natural number as little-endian u64 limbs with no high zero limb, so
-// zero is the empty list and a longer number is a larger one.
-type Nat = List[u64]
+// Exact arbitrary-precision natural numbers backed by hirsel.ai/bigint.
+type Nat = bigint.biguint.BigUint
 
 fn nat(lo: u64, hi: u64) -> Nat {
-    let mut n: Nat = list.new()
-    if hi != 0 {
-        list.push(mut n, lo)
-        list.push(mut n, hi)
-    } else if lo != 0 {
-        list.push(mut n, lo)
+    if hi == 0 {
+        return bigint.biguint.from_u64(lo)
     }
-    take n
-}
-
-fn trim(mut n: Nat) {
-    while list.len(n) > 0 && n[list.len(n) - 1] == 0 {
-        list.truncate(mut n, list.len(n) - 1)
-    }
+    bigint
+        .biguint
+        .from_limbs([
+        int.truncate(lo),
+        int.truncate(lo >> 32),
+        int.truncate(hi),
+        int.truncate(hi >> 32),
+    ])
 }
 
 fn add(a: Nat, b: Nat) -> Nat {
-    let width = if list.len(a) > list.len(b) {
-        list.len(a)
-    } else {
-        list.len(b)
-    }
-    let mut sum: Nat = list.with_capacity(width + 1)
-    let mut carry = false
-    for i in 0u64 .. width {
-        let x = if i < list.len(a) {
-            a[i]
-        } else {
-            0u64
-        }
-        let y = if i < list.len(b) {
-            b[i]
-        } else {
-            0u64
-        }
-        let (limb, next) = int.add_carry(x, y, carry)
-        list.push(mut sum, limb)
-        carry = next
-    }
-    if carry {
-        list.push(mut sum, 1u64)
-    }
-    take sum
+    bigint.biguint.add(a, b)
 }
 
 fn mul(a: Nat, b: Nat) -> Nat {
-    let mut out: Nat = list.new()
-    multiply(mut out, a, b)
-    take out
+    bigint.biguint.mul(a, b)
 }
 
 fn multiply(mut product: Nat, a: Nat, b: Nat) {
-    list.clear(mut product)
-    if list.len(a) == 0 || list.len(b) == 0 {
-        return
-    }
-    list.fill(mut product, list.len(a) + list.len(b), 0u64)
-    for i in 0u64 .. list.len(a) {
-        let mut carry = 0u64
-        for j in 0u64 .. list.len(b) {
-            let (hi, lo) = int.mul_wide(a[i], b[j])
-            let with_limb = int.wrapping_add(lo, product[i + j])
-            let first: u64 = if with_limb < lo {
-                1
-            } else {
-                0
-            }
-            let limb = int.wrapping_add(with_limb, carry)
-            let second: u64 = if limb < with_limb {
-                1
-            } else {
-                0
-            }
-            let _ = list.set(mut product, i + j, limb)
-            carry = hi + first + second
-        }
-        let _ = list.set(mut product, i + list.len(b), carry)
-    }
-    trim(mut product)
+    bigint.biguint.mul_to(mut product, a, b)
 }
 
 fn compare(a: Nat, b: Nat) -> Order {
-    if list.len(a) != list.len(b) {
-        return if list.len(a) < list.len(b) {
-            Less
-        } else {
-            Greater
-        }
-    }
-    let mut i = list.len(a)
-    while i > 0 {
-        i -= 1
-        if a[i] != b[i] {
-            return if a[i] < b[i] {
-                Less
-            } else {
-                Greater
-            }
-        }
-    }
-    Equal
+    bigint.biguint.cmp(a, b)
 }
 
 // c + rank as a Nat; the sum can pass 2^64 - 1.
@@ -217,18 +142,16 @@ fn score_key(x: f64) -> u64 noalloc {
 }
 
 fn limbs_to_nat(x: Limbs) -> Nat {
-    let mut out: Nat = list.with_capacity(3)
-    if x[2] != 0 {
-        list.push(mut out, x[0])
-        list.push(mut out, x[1])
-        list.push(mut out, x[2])
-    } else if x[1] != 0 {
-        list.push(mut out, x[0])
-        list.push(mut out, x[1])
-    } else if x[0] != 0 {
-        list.push(mut out, x[0])
-    }
-    take out
+    bigint
+        .biguint
+        .from_limbs([
+        int.truncate(x[0]),
+        int.truncate(x[0] >> 32),
+        int.truncate(x[1]),
+        int.truncate(x[1] >> 32),
+        int.truncate(x[2]),
+        int.truncate(x[2] >> 32),
+    ])
 }
 
 fn word_table_shape(count: u64) -> (u64, u64) noalloc {
@@ -563,7 +486,7 @@ pub fn fuse[K](key: std.codec.Key[K], c: u64, take lists: List[List[K]], k: u64)
     let count = list.len(keys)
     let mut top: List[RankKey] = list.with_capacity(order.min(k, count))
     let mut wide: List[(Nat, Nat)] = list.new()
-    let mut scratch = Scratch(left: list.new(), right: list.new())
+    let mut scratch = Scratch(left: bigint.biguint.zero(), right: bigint.biguint.zero())
     for slot in 0u64 .. count {
         let cand = match fraction_slice(c, ranks, slot * width, width) {
             Compact(n, d) => RankKey(num: n, den: d, word: row_words[slot], slot: slot),
@@ -1020,7 +943,7 @@ fn finish_calibrated[K](
     let keep_cap = order.min(k, total)
     let mut top: List[RankKey] = list.with_capacity(keep_cap)
     let wide: List[(Nat, Nat)] = list.new()
-    let mut scratch = Scratch(left: list.new(), right: list.new())
+    let mut scratch = Scratch(left: bigint.biguint.zero(), right: bigint.biguint.zero())
     let mut hits: List[Fused[K]] = list.with_capacity(keep_cap)
     let mut low: f64 = 0.0
     let mut high: f64 = 0.0
@@ -1228,7 +1151,7 @@ fn combine[K](
             let keep_cap = order.min(k, total)
             let mut top: List[RankKey] = list.with_capacity(keep_cap)
             let mut wide: List[(Nat, Nat)] = list.new()
-            let mut scratch = Scratch(left: list.new(), right: list.new())
+            let mut scratch = Scratch(left: bigint.biguint.zero(), right: bigint.biguint.zero())
             let mut hits: List[Fused[K]] = list.with_capacity(keep_cap)
             for slot in 0u64 .. total {
                 let l = rows[slot].lexical

@@ -23,7 +23,7 @@ jobs:
         search
         hybrid
       tests: |
-        search --grant Clock --grant Random --grant Tasks --grant Fs
+        search --grant Clock --grant Random --grant Tasks
         hybrid --grant Clock --grant Random
       required: |
         hirsel.ai/search@1/example/find_document
@@ -67,4 +67,4 @@ jobs:
         hirsel.ai/search@1/search/packed_single_matches_joined_passages
         hirsel.ai/hybrid@1/hybrid/exact_rank_fractions
         hirsel.ai/hybrid@1/hybrid/mixed_encoded_key_ties
-      floors: '{"search --grant Clock --grant Random --grant Tasks --grant Fs": 36, "hybrid --grant Clock --grant Random": 5}'
+      floors: '{"search --grant Clock --grant Random --grant Tasks": 36, "hybrid --grant Clock --grant Random": 5}'

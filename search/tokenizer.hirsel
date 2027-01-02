@@ -308,7 +308,7 @@ fn next_word(text: String, mut at: u64, mut word: String) -> Option[(u64, u64)] 
         }
         if kind == Extend {
             if prior != Other {
-                push_folded(mut word, scalar)
+                string.push_case_fold(mut word, string.slice(text, at, next))
             }
             at = next
             continue
@@ -322,12 +322,12 @@ fn next_word(text: String, mut at: u64, mut word: String) -> Option[(u64, u64)] 
             || kind == HebrewQuote {
             joined = bridge(prior, kind, next_base(text, next))
             if joined {
-                push_folded(mut word, scalar)
+                string.push_case_fold(mut word, string.slice(text, at, next))
                 at = next
                 continue
             }
             if prior == Hebrew && kind == Quote {
-                push_folded(mut word, scalar)
+                string.push_case_fold(mut word, string.slice(text, at, next))
                 prior = Single
                 at = next
                 continue
@@ -344,9 +344,10 @@ fn next_word(text: String, mut at: u64, mut word: String) -> Option[(u64, u64)] 
             std.string.clear(mut word)
             start = at
         }
+        let scalar_start = at
         at = next
         if regular(kind) || kind == Single || kind == Connector {
-            push_folded(mut word, scalar)
+            string.push_case_fold(mut word, string.slice(text, scalar_start, next))
             has_word = has_word || kind != Connector
             prior = kind
             if kind == Letter || kind == Number {
@@ -520,46 +521,4 @@ fn word_class(c: char) -> WordClass noalloc {
     } else {
         Other
     }
-}
-
-fn push_folded(mut out: String, c: char) {
-    let code = char.to_u32(c)
-    if code < 128 {
-        string.push_char(mut out, char.to_ascii_lower(c))
-        return
-    }
-    let mut lo: u64 = 0
-    let mut hi = FOLD_RUNS_COUNT
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        let (start, end, delta) = FOLD_RUNS[mid]
-        if code < start {
-            hi = mid
-        } else if code > end {
-            lo = mid + 1
-        } else {
-            let mapped = int.wrapping_add(code, int.truncate(delta))
-            string.push_char(mut out, option.unwrap(char.from_u32(mapped)))
-            return
-        }
-    }
-    lo = 0
-    hi = FOLD_EXPANSIONS_COUNT
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        let (source, first, second, third) = FOLD_EXPANSIONS[mid]
-        if code < source {
-            hi = mid
-        } else if code > source {
-            lo = mid + 1
-        } else {
-            string.push_char(mut out, option.unwrap(char.from_u32(first)))
-            string.push_char(mut out, option.unwrap(char.from_u32(second)))
-            if third != 0 {
-                string.push_char(mut out, option.unwrap(char.from_u32(third)))
-            }
-            return
-        }
-    }
-    string.push_char(mut out, c)
 }
