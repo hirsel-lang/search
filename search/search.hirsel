@@ -2324,7 +2324,7 @@ pub fn declare[K: inert, V](
         V,
         store.Error,
     ] = store.Fold(env: clone(derived), apply: applier, merge: merger, drop: dropper)
-    store.projector(mut d, projection, docs, Local, fold, CADENCE, FOLD_STEPS)?
+    store.local_projector(mut d, projection, docs, fold, CADENCE, FOLD_STEPS)?
     Ok(Text(
         docs: take docs,
         stats: take stats,
