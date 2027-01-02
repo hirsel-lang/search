@@ -2270,7 +2270,9 @@ pub fn declare[K: inert, V](
 ) -> Result[Text[K, V], store.Error] {
     let docs = store.declared_table(t)?
     let stats = store.aggregate(mut d, mut t, suffixed(name, ".stats"), terms, group_key())?
-    let tail_by: StaticFn[fn(K, V) -> Result[List[K], Capacity] nowait] = code.describe(tail_row_key)
+    let tail_by: StaticFn[
+        fn(K, V) -> Result[List[K], Capacity] nowait,
+    ] = code.describe(tail_row_key)
     let tail = store.covering(
         mut d,
         mut t,

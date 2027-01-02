@@ -36,11 +36,7 @@ fn cut_options() -> store.Opening {
     store.writer_opening(Directory, 2147483648u64, store.default_settings())
 }
 
-fn put_durably(
-    mut db: store.Db,
-    docs: Docs,
-    take steps: List[Step],
-) -> Result[(), store.Error] {
+fn put_durably(mut db: store.Db, docs: Docs, take steps: List[Step]) -> Result[(), store.Error] {
     let ran = store.run(
         mut db,
         None,

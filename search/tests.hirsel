@@ -197,12 +197,7 @@ const TAIL_DOCS: u64 = 50
 // unpublished look tokenizes the whole corpus in about 1.4M.
 const FORM_B_STEPS: u64 = 300000
 
-fn put_search_batch(
-    mut db: store.Db,
-    docs: Docs,
-    low: u64,
-    high: u64,
-) -> Result[(), store.Error] {
+fn put_search_batch(mut db: store.Db, docs: Docs, low: u64, high: u64) -> Result[(), store.Error] {
     let outcome = store.run(
         mut db,
         None,
@@ -1740,12 +1735,7 @@ fn diff_history(
 /// oracle (O3 faults): the query's own trace of the index rows it read and
 /// the fixture's tree height; never the counter.
 @test
-fn block_max_differential(
-    d: Dir,
-    clock: Clock,
-    random: Random,
-    tasks: Tasks,
-) -> Result[(), ()] {
+fn block_max_differential(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(), ()] {
     let mut tally = new_diff()
     for seed in 0u64 .. 3 {
         diff_history(d, tasks, clock, random, seed * 104729 + 17, seed == 0, mut tally)
@@ -3188,11 +3178,7 @@ fn prefix_look(
     clone(found.value)
 }
 
-fn plain_look(
-    db: store.Db,
-    text: search.Text[u64, Doc],
-    query: String,
-) -> List[search.Hit[u64]] {
+fn plain_look(db: store.Db, text: search.Text[u64, Doc], query: String) -> List[search.Hit[u64]] {
     let read = result.unwrap(store.reader(db))
     let looked = result
         .unwrap(store.look(
@@ -3238,10 +3224,7 @@ fn same_ranking(actual: List[search.Hit[u64]], expected: List[search.Hit[u64]]) 
 /// word expands; or the cap is off by one or truncates instead of refusing.
 /// The oracle is plain BM25 over the completions the fixture spells out.
 @test
-fn query_prefix_matches_spelled_out_completions(
-    clock: Clock,
-    random: Random,
-) -> Result[(), ()] {
+fn query_prefix_matches_spelled_out_completions(clock: Clock, random: Random) -> Result[(), ()] {
     let (take opened, docs, text) = open_docs(clock, random, stop_the())
     let mut db = take opened
     let loaded = result
@@ -3542,12 +3525,7 @@ fn check_notes(
     take ids
 }
 
-fn note_rows(
-    mut db: store.Db,
-    text: search.Text[String, Doc],
-    g: u32,
-    term: String,
-) -> (u64, u64) {
+fn note_rows(mut db: store.Db, text: search.Text[String, Doc], g: u32, term: String) -> (u64, u64) {
     let ran = result
         .unwrap(store.run(
         mut db,

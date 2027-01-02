@@ -153,7 +153,9 @@ fn schema(mut d: store.Declare) -> Result[Handles, store.Error] {
 fn open(tasks: Tasks, dir: Dir, clock: Clock, random: Random) -> (store.Db, Handles) {
     let opening = store.writer_opening(Directory, 1073741824, store.default_settings())
     let mut db = result.unwrap(store.open(tasks, dir, clock, random, opening))
-    let h = result.unwrap(store.bind_declaration(mut db, Migrate, schema))
+    let mut d = result.unwrap(store.declare_migrate(mut db))
+    let h = result.unwrap(schema(mut d))
+    let _ = result.unwrap(store.seal(mut db, take d))
     (take db, take h)
 }
 
